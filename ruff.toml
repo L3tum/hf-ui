@@ -1,0 +1,10 @@
+# Pins the de-facto conventions the themed review observed (E501@100,
+# import sorting, bugbear, pyupgrade). Run:  ruff check hf_ui/ tests/
+line-length = 100
+
+[lint]
+select = ["E", "F", "I", "B", "UP", "SIM"]
+ignore = ["BLE001"]  # broad Exception in job wrappers is deliberate (UI tool)
+
+[lint.per-file-ignores]
+"tests/*" = ["S101"]

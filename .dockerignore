@@ -1,0 +1,18 @@
+# Keep the image slim: no host-side dev artifacts (Linting M3: the image
+# used to bake in the host's __pycache__).
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+.git/
+.gitignore
+tests/
+docs/
+scripts/
+ruff.toml
+.dockerignore
+Dockerfile
+*.md

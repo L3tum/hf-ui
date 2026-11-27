@@ -1,0 +1,242 @@
+# hf-ui
+
+A small web UI + FastAPI backend for managing model downloads from
+**Hugging Face** and **Civitai** (civitai.com + civitai.red), designed to run
+inside the existing `hf-downloader` Docker container.
+
+Plain and small on purpose: FastAPI + a JSON state file + one static
+`index.html` (vanilla JS, no frameworks, no build step). No database, no
+over-engineering. Optional HTTP Basic auth (`HF_UI_USERNAME` /
+`HF_UI_PASSWORD`) — required whenever port 8080 is reachable beyond your
+LAN.
+
+## Features
+
+- **Add models** from Hugging Face (`org/repo`, optional `local_dir`
+  materialized dir + include patterns) or Civitai (name search, numeric id,
+  or `https://civitai.com/models/<id>/...` URL; ambiguous names show a
+  candidate picker).
+- **Download jobs** run in the background, at most 2 concurrent (same as the
+  old `--max-workers 2` workflow). HF downloads use
+  `huggingface_hub.snapshot_download` against the cold HF cache
+  (`$HF_HOME_COLD`); Civitai files stream to `$MODEL_ROOT/civitai/<id>-<slug>/`
+  (`.part` file + atomic rename).
+- **Make hot**: copies the model into the hot roots
+  (`$HF_HOME_HOT` / `$HOT_MODEL_ROOT/civitai`) and, for Hugging Face,
+  **repairs shared-blob symlinks** (the Xet `../../blobs/73/<hash>` case)
+  and then **re-runs `snapshot_download` against the hot cache**
+  (`cache_dir=$HF_HOME_HOT/hub`) so anything missing or corrupt gets
+  (re)downloaded there — this fixes the "hot copy sometimes incomplete"
+  problem of plain rsync.
+- **Remove from hot** (hot copy only, cold keeps).
+- **Update check**: HF compares the remote head commit (`HfApi.repo_info().sha`)
+  against the commit recorded at download time; Civitai compares file
+  SHA256/size and version `updatedAt`. Network failures mark the model
+  "unknown" (`—`) and do **not** refresh the 6 h throttle stamp.
+  "Check all" runs as a tracked background job, skips models checked within
+  the last 6 h (UI force checkbox / POST body `{"force": true}` overrides).
+- **Update**: re-downloads the current remote state.
+- **Discovered models**: models already on disk (cold/hot HF cache
+  `models--*` dirs, civitai dirs) but not tracked are listed under
+  *Unmanaged on disk* with **Import** — so models downloaded by the old bash
+  script can be imported and managed without re-downloading.
+- **Delete**: removes cold + hot copies (guarded to `$MODEL_ROOT` /
+  `$HOT_MODEL_ROOT`) and the state record.
+- **Torrent**: registered as a source but **planned, not implemented**
+  (the UI lists "Torrent (planned)" disabled; `POST /api/models` with
+  `source: "torrent"` returns 400). See `hf_ui/sources/torrent.py` for the
+  planned approach (aria2c daemon RPC / libtorrent).
+
+## The old workflow keeps working
+
+The image's `ENTRYPOINT` stays `huggingface-cli`, so
+
+```
+docker compose run --rm hf-downloader download <repo> --local-dir ... --include ... --max-workers 2
+```
+
+is completely unchanged. `hf-ui` is a separate service that only *adds* the
+UI.
+
+## Building the image
+
+```bash
+cd hf-ui
+docker build -t registry.mortimer.website/l3tum/hf-downloader:1.1.0 .
+docker push registry.mortimer.website/l3tum/hf-downloader:1.1.0
+```
+
+## Deploying
+
+Add the `hf-ui` service to your existing compose file
+(**`docker-compose.snippet.yml` in this repo is ready to paste**):
+
+```yaml
+  hf-ui:
+    image: registry.mortimer.website/l3tum/hf-downloader:1.1.0
+    entrypoint: ["/usr/local/bin/hf-ui-server"]
+    container_name: hf-ui
+    ports:
+      - "8080:8080"
+    deploy:
+      resources:
+        limits:
+          memory: 16G
+    # The container runs as uid 1000 (user `hfui`); your bind-mount dirs must
+    # be writable by that uid (build with --build-arg HFUI_UID=<uid> to match).
+    volumes:
+      - /mnt/apps/cache/open-webui/models:/hot_models
+      - /mnt/cold/models:/models
+    environment:
+      HF_TOKEN: "${HF_TOKEN}"
+      HF_HOME: /models/huggingface/.cache
+      # REQUIRED if 8080 is reachable beyond your LAN:
+      HF_UI_USERNAME: "${HF_UI_USERNAME}"
+      HF_UI_PASSWORD: "${HF_UI_PASSWORD}"
+      # CIVITAI_API_KEY: "..."   # optional, needed only for gated Civitai downloads
+    restart: unless-stopped
+```
+
+The existing `hf-downloader` service is untouched. Then `docker compose up -d
+hf-ui` and open `http://<host>:8080`.
+
+### Authentication
+
+Set `HF_UI_USERNAME` and `HF_UI_PASSWORD` to enable HTTP Basic auth for the
+entire API **and** the UI (the browser will prompt). This is required if port
+8080 is reachable from beyond your LAN: the API can download, delete, and
+re-arrange your model storage. When both variables are unset the app runs
+unauthenticated and logs a loud warning at startup.
+
+## Environment variables
+
+All paths are env-overridable (defaults match the container setup):
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `MODEL_ROOT` | `/models` | cold models root |
+| `HOT_MODEL_ROOT` | `/hot_models` | hot models root |
+| `HF_HOME_COLD` | `$MODEL_ROOT/huggingface/.cache` | cold HF cache |
+| `HF_HOME_HOT` | `$HOT_MODEL_ROOT/huggingface/.cache` | hot HF cache |
+| `HF_TOKEN` | `""` | HF Hub token (gated repos) |
+| `CIVITAI_API_KEY` | `""` | Civitai API key (optional; only needed for gated downloads) |
+| `STATE_FILE` | `$MODEL_ROOT/.hf-ui/state.json` | JSON state file |
+| `HF_UI_PORT` | `8080` | UI port |
+| `HF_UI_USERNAME` | `""` | HTTP Basic auth user (auth is OFF when unset) |
+| `HF_UI_PASSWORD` | `""` | HTTP Basic auth password |
+| `HF_UI_CHECK_INTERVAL` | `21600` | seconds before `check-updates` (all) re-checks a model again |
+
+Civitai files live in `$MODEL_ROOT/civitai/<modelId>-<slug>/` (cold) and
+`$HOT_MODEL_ROOT/civitai/...` (hot).
+
+> **Single-process assumption.** `state.json` is written atomically but has
+> **no file lock**; run **one** server instance per `STATE_FILE` (the default
+> compose/Dockerfile setup does). Running `uvicorn --workers N` against the
+> same state file can silently lose concurrent writes (Arch m13).
+
+## How update-checking / make-hot work
+
+- **HF update check**: `GET https://huggingface.co/api/models/{id}`
+  (`HfApi.repo_info(repo_id).sha`) → remote head commit vs the commit
+  recorded at download time (`remote_sha`; recorded from local `refs/main` in
+  cache mode and from the API in `local_dir` mode, where `refs/main` does not
+  exist). Different → "new version" badge; *Update* re-runs
+  `snapshot_download` (only changed files are fetched).
+- **HF make-hot**: `copytree(cold_repo_dir → hot_repo_dir, symlinks=True)` →
+  fix shared-blob symlinks whose target resolves outside the repo dir (copy
+  the matching file from the cold hub root) → verify/complete with
+  `snapshot_download(repo_id, cache_dir=$HF_HOME_HOT/hub)` in-process.
+- **Civitai update check**: `GET {base}/api/v1/model-versions/{versionId}` →
+  compare each file's SHA256/size (matched by raw API file name) and the
+  version `updatedAt` against the recorded values.
+- civitai.com and civitai.red expose the identical API v1 with the same
+  model IDs; only the `downloadUrl` host differs, so a model downloaded from
+  one domain is tracked under the other equally well.
+
+## API overview
+
+| Method | Path | Notes |
+|---|---|---|
+| GET | `/` | the UI |
+| GET | `/api/health` | `{"ok": true}` |
+| GET | `/api/models` | tracked models (+computed sizes) and `discovered` on-disk models |
+| POST | `/api/models` | add + queue download → 202; 409 with `candidates` for ambiguous Civitai names |
+| GET | `/api/models/{id}` | full record (live progress) |
+| POST | `/api/models/{id}/hot` | queue make-hot → 202 |
+| POST | `/api/models/{id}/unhot` | remove hot copy only |
+| POST | `/api/models/{id}/update` | re-download current remote state → 202 |
+| DELETE | `/api/models/{id}` | queue delete → 202 |
+| POST | `/api/models/{id}/check-updates` | check this model now |
+| POST | `/api/models/check-updates` | check all → 202 background job (`{"queued": true}`) |
+| POST | `/api/discovered/import` | track an existing on-disk model without downloading |
+
+Notes on the API:
+
+- **Paths are validated.** `local_dir` must resolve under `$MODEL_ROOT` or
+  `$HOT_MODEL_ROOT` (400 otherwise) — huggingface_hub applies no sandboxing
+  to `local_dir` and the remote repo controls file names + content.
+  `model_dir` on import must be an existing single directory directly under
+  `$MODEL_ROOT/civitai`. Destructive operations additionally verify
+  `realpath` containment before touching anything.
+- **Concurrency**: at most 2 jobs overall; operations on the same model are
+  serialized (one job key per model). Delete/hot/update refuse with 409
+  while the model has a running job.
+- **Failed delete**: if the delete job fails partway (e.g. a path guard
+  refusal or an IO error), the record stays in `status: "error"` with the
+  reason in `message`/`error` so the files are not abandoned untracked;
+  fix the cause and retry DELETE.
+
+## State file
+
+`state.json` = `{"version": 1, "models": {<id>: <record>}}` — plain JSON,
+written atomically (temp file + `os.replace`) under a lock. You can read it
+by hand; records carry `source`, `repo_id` / `civitai_model_id`,
+`files[]`, `hot`, `status`, `remote_sha`, `update_available`, etc.
+
+## Notes / limitations
+
+- Civitai **anonymous** downloads work for public files; gated/restricted
+  files need `CIVITAI_API_KEY`. (If your network/region blocks anonymous
+  Civitai downloads entirely, search/metadata still work and the download
+  step will report the error in the model's `message`.)
+- Without `HF_UI_USERNAME`/`HF_UI_PASSWORD` the API is unauthenticated —
+  only expose the port to a trusted LAN.
+- The container runs as unprivileged user `hfui` (uid 1000 by default).
+  Bind-mounted model dirs must be writable by that uid; build with
+  `--build-arg HFUI_UID=<your uid>` if yours differs.
+- `record_size()` reports **cold/managed bytes only**; the hot copy size is
+  `hot_size_bytes` (the UI shows `+ N hot`).
+- Torrent support is a planned slot-in (see `hf_ui/sources/torrent.py`).
+- `fastapi`/`starlette` are pinned (`requirements.txt`) to versions that
+  fix the HTTP request-smuggling advisory (GHSA-69ws-p67w-cgmm, needing
+  `starlette >=0.47.2`). `starlette` is pinned explicitly so a future
+  `fastapi` bump cannot silently regress it.
+- **Startup reconciliation:** on boot, any record left in a busy status by
+  a previously-dead process (crash / OOM / `SIGTERM` mid-download) is
+  marked `error` ("interrupted by server restart") so `DELETE`/`unhot` are
+  not stuck returning `409` forever, and stale `*.part` Civitai downloads
+  are removed (CRIT-2).
+- **Secret scrubbing:** the Civitai API key is redacted out of download
+  errors before they are logged or persisted to `state.json` (HP-1).
+
+## Tests
+
+```bash
+pip install -r requirements-dev.txt     # = requirements.txt + pytest/respx/ruff
+python3 -m pytest tests/ -v            # security gate + unit tests, no network needed
+ruff check hf_ui/ tests/               # lint (repo standard: zero findings)
+```
+
+The suite is offline by design: the source's HTTP sessions are monkeypatched
+where needed (respx alone cannot intercept `requests`).
+
+## Development / smoke test
+
+```bash
+pip install -r requirements.txt
+bash scripts/smoke_test.sh     # end-to-end against temp roots + live network
+```
+
+The smoke test uses `MODEL_ROOT=/tmp/hf-ui-test/models`,
+`HOT_MODEL_ROOT=/tmp/hf-ui-test/hot_models`, live Hugging Face + Civitai
+network, and cleans up after itself.

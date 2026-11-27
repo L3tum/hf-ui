@@ -1,0 +1,97 @@
+# Build and Push Docker Image
+#
+# Same shape as doc-worker's .github/workflows/docker.yaml, adapted for
+# hf-ui:
+#   - `test` gates every push/PR (offline suite: pytest + ruff, no network
+#     and no system libraries needed — the app's deps are pure Python).
+#   - `should-push` reports true only for `release: published` events.
+#   - `publish` uses the shared l3tum/reusable-workflows publish-forgejo.yml:
+#     on push/PR it builds the image WITHOUT pushing (build gate); on a
+#     published release it tags from the release tag name, pushes it plus
+#     :latest to the internal registry.
+#
+# No filter/e2e jobs (unlike doc-worker): the expensive e2e there is OCR
+# inference; hf-ui's CI analog (docker build) already happens inside the
+# publish job, so a separate path-filter + gated build job would add
+# nothing.
+#
+# Forgejo notes carried over from doc-worker:
+#   - No third-party actions (dorny/paths-filter et al. are not mirrored
+#     on data.forgejo.org) — only actions/checkout + actions/setup-python,
+#     both available there.
+#   - `if:` only where doc-worker proved it safe on Forgejo release
+#     events (server_url comparison + success()); no `needs.*` references
+#     inside `if:` (Forgejo drops such jobs on release events, see
+#     Forgejo issue #14684).
+
+name: Build and Push Docker Image
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  release:
+    types:
+      - published
+
+jobs:
+  test:
+    name: Test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      # requirements-dev.txt = requirements.txt + pytest/respx/ruff
+      # (all pinned), so this one step covers app deps + test tooling.
+      - name: Install dependencies
+        run: pip install -r requirements-dev.txt
+
+      # The suite is offline by design (the sources' HTTP sessions are
+      # monkeypatched where needed); no network or apt packages required.
+      - name: Run unit tests
+        run: python -m pytest -q tests/
+
+      # ruff 0.16.1 comes from requirements-dev.txt (repo standard: zero
+      # findings).
+      - name: Lint with ruff
+        run: ruff check hf_ui/ tests/
+
+      - name: Validate syntax
+        run: python -m compileall -q hf_ui tests scripts
+
+  should-push:
+    runs-on: ubuntu-latest
+    outputs:
+      should_push: ${{ steps.push_check.outputs.should_push }}
+    steps:
+      - id: push_check
+        run: |
+          if [ "${{github.event_name}}" = "release" ] && [ "${{github.event.action}}" = "published" ]; then
+            echo "should_push=true"
+            echo "should_push=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "should_push=false"
+            echo "should_push=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  # IMAGE_NAME keeps the deployed image name (l3tum/hf-downloader) for
+  # continuity with the old `docker compose run hf-downloader download ...`
+  # workflow — the default would tag the image after this repo
+  # (l3tum/hf-ui), which existing compose files do not reference.
+  # Tag on release = the release's tag name (e.g. v1.2.0); PUSH_LATEST
+  # defaults to true. On non-release runs PUSH=false → build-only gate.
+  publish:
+    needs: [test, should-push]
+    if: success() && github.server_url != 'https://github.com'
+    uses: l3tum/reusable-workflows/.github/workflows/publish-forgejo.yml@main
+    with:
+      PUSH: ${{ needs.should-push.outputs.should_push }}
+      IMAGE_NAME: "l3tum/hf-downloader"
+    secrets:
+      PACKAGE_TOKEN: ${{ secrets.PACKAGE_TOKEN }}

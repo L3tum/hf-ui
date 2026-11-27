@@ -1,0 +1,552 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>hf-ui — model download manager</title>
+<style>
+  :root {
+    --bg: #0c0f14;
+    --panel: #131924;
+    --panel2: #0f141d;
+    --border: #232c3b;
+    --text: #d6dde8;
+    --muted: #7d8a9c;
+    --accent: #f5a623;
+    --accent-dim: #7a5a14;
+    --ok: #3fb950;
+    --warn: #e3b341;
+    --err: #f85149;
+    --blue: #4da3ff;
+    --mono: ui-monospace, "SF Mono", "Cascadia Code", Menlo, Consolas, monospace;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--text);
+    font: 14px/1.45 -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  }
+  header {
+    display: flex; align-items: baseline; gap: 12px;
+    padding: 18px 24px 14px;
+    border-bottom: 1px solid var(--border);
+    background: linear-gradient(180deg, #111623 0%, var(--bg) 100%);
+  }
+  header h1 {
+    margin: 0; font-size: 20px; font-weight: 700; letter-spacing: .5px;
+    font-family: var(--mono);
+  }
+  header h1 .dot { color: var(--accent); }
+  header .sub { color: var(--muted); font-size: 13px; }
+  main { max-width: 1280px; margin: 0 auto; padding: 20px 24px 60px; }
+
+  .panel {
+    background: var(--panel); border: 1px solid var(--border);
+    border-radius: 10px; padding: 14px 16px; margin-bottom: 18px;
+  }
+  .panel h2 {
+    margin: 0 0 10px; font-size: 12px; font-weight: 600;
+    text-transform: uppercase; letter-spacing: 1.2px; color: var(--muted);
+  }
+
+  /* add form */
+  .add-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  input, select {
+    background: var(--panel2); border: 1px solid var(--border); color: var(--text);
+    border-radius: 6px; padding: 8px 10px; font-size: 13px; outline: none;
+  }
+  input:focus, select:focus { border-color: var(--accent-dim); }
+  input::placeholder { color: #55617a; }
+  #add-name { flex: 2 1 320px; }
+  #add-dir, #add-include { flex: 1 1 180px; }
+  button {
+    background: #1b2433; color: var(--text); border: 1px solid var(--border);
+    border-radius: 6px; padding: 8px 14px; font-size: 13px; cursor: pointer;
+    transition: background .12s ease, border-color .12s ease;
+  }
+  button:hover:not(:disabled) { background: #232f44; border-color: #33405a; }
+  button:disabled { opacity: .45; cursor: default; }
+  button.primary { background: var(--accent-dim); border-color: var(--accent-dim); color: #ffe6b3; }
+  button.primary:hover:not(:disabled) { background: #8a6616; }
+  button.danger { color: #ffb4ae; }
+  button.danger:hover:not(:disabled) { background: #3a1d1c; border-color: #6e2a26; }
+  button.small { padding: 4px 9px; font-size: 12px; }
+
+  /* filter row */
+  .filter-row { display: flex; gap: 8px; margin-bottom: 12px; }
+  .filter-row button.active { background: var(--accent-dim); border-color: var(--accent-dim); color: #ffe6b3; }
+
+  /* table */
+  table { width: 100%; border-collapse: collapse; }
+  th {
+    text-align: left; font-size: 11px; text-transform: uppercase; letter-spacing: 1px;
+    color: var(--muted); padding: 6px 8px; border-bottom: 1px solid var(--border);
+  }
+  td { padding: 9px 8px; border-bottom: 1px solid #1a2231; vertical-align: top; }
+  tr:last-child td { border-bottom: none; }
+  tr.empty td { color: var(--muted); text-align: center; padding: 22px; }
+  .name-cell .nm { font-weight: 600; }
+  .name-cell a { color: var(--blue); text-decoration: none; }
+  .name-cell a:hover { text-decoration: underline; }
+  .name-cell .rid { display: block; font-family: var(--mono); font-size: 11px; color: var(--muted); margin-top: 2px; }
+  .badge {
+    display: inline-block; padding: 2px 7px; border-radius: 99px;
+    font-size: 11px; font-weight: 600; letter-spacing: .3px;
+    background: #26303f; color: var(--muted); border: 1px solid var(--border);
+    white-space: nowrap;
+  }
+  .badge.src-hf { color: #9ecbff; background: #12233a; border-color: #1d3a5c; }
+  .badge.src-civitai { color: #ff9ecf; background: #2a1526; border-color: #4a2340; }
+  .badge.hot { color: #ffd08a; background: #33270e; border-color: #6b521c; }
+  .badge.st-done { color: var(--ok); background: #102815; border-color: #265433; }
+  .badge.st-downloading, .badge.st-updating { color: var(--blue); background: #10203a; border-color: #24467a; }
+  .badge.st-making_hot { color: #ffd08a; background: #33270e; border-color: #6b521c; }
+  .badge.st-error { color: var(--err); background: #331313; border-color: #6e2a26; }
+  .badge.st-pending, .badge.st-deleting { color: var(--muted); }
+  .badge.upd-new { color: #ffd08a; background: #33270e; border-color: #6b521c; }
+  .badge.upd-ok { color: var(--ok); background: #102815; border-color: #265433; }
+  .msg { display: block; font-size: 11px; color: var(--muted); margin-top: 3px; max-width: 320px; word-break: break-word; }
+  .sz { font-family: var(--mono); font-size: 13px; white-space: nowrap; }
+  .dt { font-family: var(--mono); font-size: 12px; color: #a8b3c4; white-space: nowrap; }
+  .act-cell { white-space: nowrap; display: flex; gap: 6px; flex-wrap: wrap; }
+
+  /* discovered */
+  .disc-item {
+    display: flex; align-items: center; gap: 12px;
+    padding: 8px 10px; border: 1px solid #1a2231; border-radius: 8px; margin-bottom: 8px;
+    background: var(--panel2);
+  }
+  .disc-item .nm { flex: 1; font-weight: 600; }
+  .disc-item .nm small { display: block; font-weight: 400; color: var(--muted); font-family: var(--mono); font-size: 11px; }
+  .disc-empty { color: var(--muted); font-size: 13px; }
+
+  /* modal */
+  .modal-backdrop {
+    position: fixed; inset: 0; background: rgba(4, 7, 12, .72);
+    display: none; align-items: center; justify-content: center; z-index: 50;
+  }
+  .modal-backdrop.open { display: flex; }
+  .modal {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 12px;
+    width: min(560px, 92vw); max-height: 80vh; overflow: auto; padding: 18px 20px;
+    box-shadow: 0 18px 60px rgba(0,0,0,.5);
+  }
+  .modal h3 { margin: 0 0 12px; font-size: 15px; }
+  .modal .cand {
+    display: flex; align-items: center; gap: 10px; padding: 9px 10px;
+    border: 1px solid var(--border); border-radius: 8px; margin-bottom: 8px; cursor: pointer;
+  }
+  .modal .cand:hover { border-color: var(--accent-dim); }
+  .modal .cand.sel { border-color: var(--accent); background: #1c1a12; }
+  .modal .cand .nm { flex: 1; }
+  .modal .cand .meta { font-size: 11px; color: var(--muted); font-family: var(--mono); }
+  .modal .foot { display: flex; justify-content: flex-end; gap: 8px; margin-top: 14px; }
+  .del-list { font-family: var(--mono); font-size: 12px; color: var(--muted); margin: 8px 0 4px; padding-left: 18px; }
+  .del-list li { margin-bottom: 3px; word-break: break-all; }
+
+  .hint { font-size: 11px; color: var(--muted); margin-top: 8px; }
+  .toast {
+    position: fixed; bottom: 18px; right: 18px; z-index: 60;
+    background: #1b2433; border: 1px solid var(--border); border-radius: 8px;
+    padding: 10px 14px; font-size: 13px; max-width: 380px;
+    box-shadow: 0 8px 30px rgba(0,0,0,.45);
+    display: none;
+  }
+  .toast.err { border-color: #6e2a26; color: #ffb4ae; }
+</style>
+</head>
+<body>
+<header>
+  <h1>hf<span class="dot">-</span>ui</h1>
+  <span class="sub">model download manager &mdash; Hugging Face + Civitai</span>
+</header>
+<main>
+
+  <div class="panel">
+    <h2>Add model</h2>
+    <div class="add-row">
+      <select id="add-source" title="source">
+        <option value="huggingface">Hugging Face</option>
+        <option value="civitai.com">Civitai (civitai.com)</option>
+        <option value="civitai.red">Civitai Red (civitai.red)</option>
+        <option value="torrent" disabled>Torrent (planned)</option>
+      </select>
+      <input id="add-name" placeholder="Paste a model name, org/repo, or Civitai URL">
+      <input id="add-dir" placeholder="destination dir (HF local_dir, optional)">
+      <input id="add-include" placeholder="include patterns, comma-separated (HF only)">
+      <button class="primary" id="add-btn">Add</button>
+    </div>
+    <div class="hint">Hugging Face: <code>org/repo</code>. Civitai: model name, numeric id, or <code>https://civitai.com/models/12345/...</code></div>
+  </div>
+
+  <div class="panel">
+    <h2>Models</h2>
+    <div class="filter-row">
+      <button data-filter="all" class="active">All</button>
+      <button data-filter="hot">Hot</button>
+      <button data-filter="not-hot">Not hot</button>
+      <span style="flex:1"></span>
+      <label class="hint" style="display:flex;align-items:center;gap:5px;margin:0">
+        <input type="checkbox" id="check-force"> force (ignore 6&nbsp;h throttle)
+      </label>
+      <button class="small" id="check-all-btn">Check all for updates</button>
+    </div>
+    <table>
+      <thead>
+        <tr>
+          <th>Name</th><th>Status</th><th>Size</th><th>Downloaded</th>
+          <th>Published</th><th>Update</th><th>Hot</th><th></th>
+        </tr>
+      </thead>
+      <tbody id="rows"><tr class="empty"><td colspan="8">loading...</td></tr></tbody>
+    </table>
+  </div>
+
+  <div class="panel">
+    <h2>Unmanaged on disk (import to track)</h2>
+    <div id="discovered"><span class="disc-empty">none</span></div>
+  </div>
+
+</main>
+
+<!-- candidates picker (409 on add) -->
+<div class="modal-backdrop" id="cand-modal">
+  <div class="modal">
+    <h3>Select a model</h3>
+    <div id="cand-list"></div>
+    <div class="foot">
+      <button id="cand-cancel">Cancel</button>
+      <button class="primary" id="cand-confirm">Download selected</button>
+    </div>
+  </div>
+</div>
+
+<!-- delete confirm -->
+<div class="modal-backdrop" id="del-modal">
+  <div class="modal">
+    <h3>Delete model?</h3>
+    <div>This will remove:</div>
+    <ul class="del-list" id="del-list"></ul>
+    <div class="foot">
+      <button id="del-cancel">Cancel</button>
+      <button class="danger" id="del-confirm">Delete</button>
+    </div>
+  </div>
+</div>
+
+<div class="toast" id="toast"></div>
+
+<script>
+"use strict";
+
+const $ = (id) => document.getElementById(id);
+let lastData = { models: [], discovered: [] };
+let lastRenderKey = null;
+let filter = "all";
+let candPayload = null;   // {source, include, local_dir} from the add form
+let candListData = [];    // candidate objects from the 409 response
+let candChoice = null;
+let delId = null;
+
+function esc(s) {
+  return String(s ?? "").replace(/[&<>"']/g, (c) => (
+    { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]
+  ));
+}
+function humanSize(n) {
+  if (!n) return "0 B";
+  const u = ["B", "KB", "MB", "GB", "TB"];
+  let i = 0; n = Number(n);
+  while (n >= 1024 && i < u.length - 1) { n /= 1024; i++; }
+  return i === 0 ? `${Math.round(n)} B` : `${n.toFixed(1)} ${u[i]}`;
+}
+function fmtDate(s) {
+  if (!s) return "—";
+  const d = new Date(s);
+  return isNaN(d) ? esc(s) : d.toLocaleDateString();
+}
+function toast(msg, isErr) {
+  const t = $("toast");
+  t.textContent = msg;
+  t.className = "toast" + (isErr ? " err" : "");
+  t.style.display = "block";
+  clearTimeout(t._h);
+  t._h = setTimeout(() => (t.style.display = "none"), 4000);
+}
+
+async function api(path, opts) {
+  const r = await fetch(path, opts);
+  let body = null;
+  try { body = await r.json(); } catch (e) { /* non-json */ }
+  return { status: r.status, body };
+}
+const post = (path, body) =>
+  api(path, { method: "POST", headers: { "Content-Type": "application/json" },
+              body: body ? JSON.stringify(body) : undefined });
+
+// --------------------------------------------------------------- refresh
+let refreshing = false;  // HP-3: in-flight guard (no overlapping polls)
+async function refresh() {
+  if (document.hidden) return;   // HP-3: hidden tabs must not drive server-side walks
+  if (refreshing) return;
+  refreshing = true;
+  try {
+    const data = (await api("/api/models")).body;
+    if (!data) return;
+    // Skip the re-render entirely when nothing changed (perf: the table used
+    // to be fully re-written every 5 s even for an idle library).
+    const key = JSON.stringify(data);
+    if (key !== lastRenderKey) {
+      lastRenderKey = key;
+      lastData = data;
+      render();
+    }
+  } catch (e) { /* server briefly unreachable; keep old data */ }
+  finally { refreshing = false; }
+}
+setInterval(refresh, 5000);
+
+// --------------------------------------------------------------- render
+function srcBadge(m) {
+  if (m.source === "huggingface") return '<span class="badge src-hf">HF</span>';
+  if (m.source && m.source.startsWith("civitai"))
+    return `<span class="badge src-civitai">${esc(m.source)}</span>`;
+  return `<span class="badge">${esc(m.source || "?")}</span>`;
+}
+function nameLink(m) {
+  if (m.source === "huggingface" && m.repo_id)
+    return `<a href="https://huggingface.co/${esc(m.repo_id)}" target="_blank" rel="noopener">${esc(m.name)}</a>`;
+  if (m.source && m.source.startsWith("civitai") && m.civitai_model_id)
+    return `<a href="https://${m.source}/models/${m.civitai_model_id}" target="_blank" rel="noopener">${esc(m.name)}</a>`;
+  return esc(m.name);
+}
+function rowHtml(m) {
+  // `busy` comes from the API (single source of truth = BUSY_STATUSES in
+  // server.py; the JS no longer mirrors that list — Ponytail N1).
+  const busy = !!m.busy;
+  const canAct = !busy;
+  const rid = m.repo_id ? esc(m.repo_id)
+            : (m.civitai_model_id ? `${esc(m.source)} model #${esc(m.civitai_model_id)}` : esc(m.id));
+  const updateCell =
+    m.update_available === true
+      ? `<span class="badge upd-new">new version</span> ${canAct ? `<button class="small" data-action="update" data-id="${esc(m.id)}">Update</button>` : ""}`
+      : m.update_available === false
+        ? `<span class="badge upd-ok">up to date</span>`
+        : `<span class="badge">?</span>`;
+  const hotCell = m.hot
+    ? `<span class="badge hot">HOT</span> ${canAct ? `<button class="small danger" data-action="unhot" data-id="${esc(m.id)}">Remove</button>` : ""}`
+    : (canAct ? `<button class="small" data-action="make-hot" data-id="${esc(m.id)}">Make Hot</button>` : `<span class="badge">—</span>`);
+  // size_bytes = cold/managed bytes only; the hot copy size is additive.
+  const sizeTxt = m.hot && m.hot_size_bytes
+    ? `${humanSize(m.size_bytes)}<span class="msg">+ ${humanSize(m.hot_size_bytes)} hot</span>`
+    : humanSize(m.size_bytes);
+  return `<tr>
+    <td class="name-cell"><span class="nm">${nameLink(m)}</span> ${srcBadge(m)}
+        <span class="rid">${rid}</span></td>
+    <td><span class="badge st-${esc(m.status)}">${esc(m.status)}</span>
+        ${m.message ? `<span class="msg">${esc(m.message)}</span>` : ""}
+        ${m.error ? `<span class="msg" style="color:var(--err)">${esc(m.error)}</span>` : ""}</td>
+    <td class="sz">${sizeTxt}</td>
+    <td class="dt">${fmtDate(m.downloaded_at)}</td>
+    <td class="dt">${fmtDate(m.publish_date)}</td>
+    <td><div class="act-cell">${updateCell}
+        <button class="small" data-action="check-one" data-id="${esc(m.id)}" ${busy ? "disabled" : ""}>check</button></div></td>
+    <td><div class="act-cell">${hotCell}</div></td>
+    <td><button class="small danger" data-action="delete" data-id="${esc(m.id)}" ${busy ? "disabled" : ""}>Delete</button></td>
+  </tr>`;
+}
+function discItemHtml(d) {
+  const isHf = d.source === "huggingface";
+  const nm = isHf ? d.repo_id : (d.model_id ? `Civitai #${d.model_id}` : d.cache_dir);
+  const sub = isHf ? `cache: ${esc(d.cache_dir)}` : `dir: ${esc(d.cache_dir)}`;
+  const body = isHf
+    ? { source: "huggingface", repo_id: d.repo_id }
+    : { source: "civitai.com", model_dir: d.cache_dir };
+  return `<div class="disc-item">
+    <span class="nm">${esc(nm)} ${d.hot ? '<span class="badge hot">HOT</span>' : ""}
+      <small>${sub}</small></span>
+    <span class="sz">${humanSize(d.size_bytes)}</span>
+    <button class="small primary" data-action="import-disc" data-body='${esc(JSON.stringify(body))}'>Import</button>
+  </div>`;
+}
+function render() {
+  const models = lastData.models.filter((m) =>
+    filter === "hot" ? m.hot === true : filter === "not-hot" ? !m.hot : true);
+  $("rows").innerHTML = models.length
+    ? models.map(rowHtml).join("")
+    : '<tr class="empty"><td colspan="8">No models tracked yet. Add one above.</td></tr>';
+  const disc = lastData.discovered || [];
+  $("discovered").innerHTML = disc.length
+    ? disc.map(discItemHtml).join("")
+    : '<span class="disc-empty">none — every model on disk is tracked</span>';
+}
+
+// --------------------------------------------------------------- add model
+async function addModel() {
+  const source = $("add-source").value;
+  const name = $("add-name").value.trim();
+  const local_dir = $("add-dir").value.trim() || null;
+  const include = $("add-include").value.trim() || null;
+  if (!name) { toast("Enter a model name / org-repo / URL", true); return; }
+  $("add-btn").disabled = true;
+  try {
+    const { status, body } = await post("/api/models", { source, name, local_dir, include });
+    if (status === 409 && body && body.candidates) {
+      candPayload = { source, local_dir, include };
+      showCand(body.candidates);
+      return;
+    }
+    if (status >= 400) {
+      toast((body && (body.error || body.detail)) || `add failed (${status})`, true);
+      return;
+    }
+    $("add-name").value = ""; $("add-dir").value = ""; $("add-include").value = "";
+    toast(`Added: ${body.id} — download queued`);
+    refresh();
+  } finally {
+    $("add-btn").disabled = false;
+  }
+}
+
+// --------------------------------------------------------------- candidates modal
+function showCand(cands) {
+  candListData = cands;
+  candChoice = cands.length ? cands[0].id : null;
+  $("cand-list").innerHTML = cands.map((c, i) => `
+    <div class="cand" data-idx="${i}">
+      <input type="radio" name="cand" ${i === 0 ? "checked" : ""}>
+      <span class="nm">${esc(c.name)}</span>
+      <span class="meta">#${esc(c.id)} · ${esc(c.type || "?")} · ${esc(c.versions)} version(s)</span>
+    </div>`).join("");
+  $("cand-list").querySelectorAll(".cand")[0]?.classList.add("sel");
+  $("cand-modal").classList.add("open");
+}
+$("cand-list").addEventListener("click", (e) => {
+  const row = e.target.closest(".cand");
+  if (!row) return;
+  const i = Number(row.dataset.idx);
+  document.querySelectorAll("#cand-list .cand").forEach((el, j) => el.classList.toggle("sel", j === i));
+  row.querySelector('input[type=radio]').checked = true;
+  candChoice = candListData[i].id;
+});
+async function confirmCand() {
+  if (candChoice == null || !candPayload) return;
+  closeCand();
+  const body = { source: candPayload.source, name: String(candChoice) };
+  if (candPayload.local_dir) body.local_dir = candPayload.local_dir;
+  if (candPayload.include) body.include = candPayload.include;
+  const { status, body: rb } = await post("/api/models", body);
+  if (status >= 400) toast((rb && (rb.error || rb.detail)) || "add failed", true);
+  else toast(`Added: ${rb.id} — download queued`);
+  refresh();
+}
+function closeCand() { $("cand-modal").classList.remove("open"); }
+
+// --------------------------------------------------------------- row actions
+// Event delegation: data ids are esc()-ed attributes, never interpolated into
+// handler code, so record ids cannot break out of the markup (stored XSS fix).
+async function callOp(url, id) {
+  const { status, body } = await api(url, { method: "POST" });
+  if (status === 409) {
+    toast((body && body.error) || "model is busy", true);
+    return;
+  }
+  if (status >= 400) {
+    toast((body && (body.error || body.detail)) || `request failed (${status})`, true);
+    return;
+  }
+  if (body && body.queued === false) {
+    toast(`${id}: ${body.reason || "job already running"}`, true);
+    return;
+  }
+  toast(`Queued: ${id}`);
+  refresh();
+}
+async function checkOne(id) {
+  toast(`Checking ${id} for updates...`);
+  const { status, body } = await post(`/api/models/${encodeURIComponent(id)}/check-updates`);
+  if (status >= 400) toast((body && (body.error || body.detail)) || "check failed", true);
+  refresh();
+}
+async function checkAll() {
+  const force = $("check-force").checked;
+  const { status, body } = await post("/api/models/check-updates", { force });
+  if (status >= 400) toast((body && (body.error || body.detail)) || "check failed", true);
+  else if (body && body.queued === false) toast("update check already running", true);
+  else toast(`Update check queued${force ? " (forced)" : ""}`);
+  refresh();
+}
+document.addEventListener("click", async (e) => {
+  const el = e.target.closest("[data-action]");
+  if (!el || el.disabled) return;
+  const id = el.dataset.id;
+  switch (el.dataset.action) {
+    case "make-hot": await callOp(`/api/models/${encodeURIComponent(id)}/hot`, id); break;
+    case "unhot":    await callOp(`/api/models/${encodeURIComponent(id)}/unhot`, id); break;
+    case "update":   await callOp(`/api/models/${encodeURIComponent(id)}/update`, id); break;
+    case "check-one": await checkOne(id); break;
+    case "delete":   askDelete(id); break;
+    case "import-disc": {
+      let payload;
+      try { payload = JSON.parse(el.dataset.body); } catch (err) { payload = null; }
+      if (payload) await importDisc(payload);
+      break;
+    }
+  }
+});
+
+// --------------------------------------------------------------- delete
+function askDelete(id) {
+  const m = lastData.models.find((x) => x.id === id);
+  if (!m) return;
+  const items = [];
+  if (m.source === "huggingface") {
+    items.push(`cold cache: $HF_HOME_COLD/hub/models--${esc((m.repo_id || "").replace("/", "--"))}`);
+    if (m.hot) items.push(`hot cache: $HF_HOME_HOT/hub/models--${esc((m.repo_id || "").replace("/", "--"))}`);
+    if (m.local_dir) items.push(`materialized dir: ${esc(m.local_dir)}`);
+  } else if (m.source && m.source.startsWith("civitai")) {
+    items.push(`cold files: $MODEL_ROOT/civitai/${esc(m.civitai_dir || m.id)}`);
+    if (m.hot) items.push(`hot files: $HOT_MODEL_ROOT/civitai/${esc(m.civitai_dir || m.id)}`);
+  }
+  items.push(`the tracking record in state.json`);
+  $("del-list").innerHTML = items.map((i) => `<li>${i}</li>`).join("");
+  delId = id;
+  $("del-modal").classList.add("open");
+}
+async function confirmDelete() {
+  if (!delId) return;
+  const id = delId;
+  closeDel();
+  const { status, body } = await api(`/api/models/${encodeURIComponent(id)}`, { method: "DELETE" });
+  if (status >= 400) {
+    toast((body && (body.error || body.detail)) || `delete failed (${status})`, true);
+  } else toast(`Delete queued for ${id}`);
+  refresh();
+}
+function closeDel() { $("del-modal").classList.remove("open"); delId = null; }
+
+async function importDisc(body) {
+  const { status, body: rb } = await post("/api/discovered/import", body);
+  if (status >= 400) toast((rb && (rb.error || rb.detail)) || "import failed", true);
+  else toast(`Imported: ${rb && rb.id}`);
+  refresh();
+}
+
+// --------------------------------------------------------------- wiring
+$("add-btn").onclick = addModel;
+$("add-name").addEventListener("keydown", (e) => { if (e.key === "Enter") addModel(); });
+$("cand-confirm").onclick = confirmCand;
+$("cand-cancel").onclick = closeCand;
+$("del-confirm").onclick = confirmDelete;
+$("del-cancel").onclick = closeDel;
+$("check-all-btn").onclick = checkAll;
+document.querySelectorAll(".filter-row button[data-filter]").forEach((b) => {
+  b.onclick = () => {
+    filter = b.dataset.filter;
+    document.querySelectorAll(".filter-row button[data-filter]").forEach((x) => x.classList.toggle("active", x === b));
+    render();
+  };
+});
+refresh();
+</script>
+</body>
+</html>

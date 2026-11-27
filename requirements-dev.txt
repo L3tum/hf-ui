@@ -1,0 +1,8 @@
+# Dev/test extras on top of requirements.txt (Tests S4).
+# Pinned to the versions the offline suite was verified green against.
+# Install with: pip install -r requirements.txt -r requirements-dev.txt
+-r requirements.txt
+
+pytest==9.1.1
+respx==0.23.1
+ruff==0.16.1

@@ -1,0 +1,53 @@
+"""Shared fixtures: point hf_ui at throwaway roots before anything imports it."""
+import os
+import shutil
+import tempfile
+
+import pytest
+
+_TMP = tempfile.mkdtemp(prefix="hf-ui-test-")
+
+
+def _setup_env() -> None:
+    os.environ["MODEL_ROOT"] = os.path.join(_TMP, "models")
+    os.environ["HOT_MODEL_ROOT"] = os.path.join(_TMP, "hot_models")
+    os.environ.pop("HF_TOKEN", None)
+    os.environ.pop("CIVITAI_API_KEY", None)
+    os.environ.pop("HF_UI_USERNAME", None)
+    os.environ.pop("HF_UI_PASSWORD", None)
+    for p in (os.environ["MODEL_ROOT"], os.environ["HOT_MODEL_ROOT"]):
+        os.makedirs(p, exist_ok=True)
+
+
+_setup_env()
+
+from fastapi.testclient import TestClient  # noqa: E402
+
+from hf_ui import config  # noqa: E402,F401  (imported AFTER env setup)
+from hf_ui.server import app, runner  # noqa: E402
+
+
+@pytest.fixture()
+def client():
+    with TestClient(app) as c:
+        yield c
+
+
+@pytest.fixture(autouse=True)
+def _clean_state():
+    """Start each test with an empty state file."""
+    from hf_ui import state as state_mod
+
+    store = state_mod.store()
+    path = config.STATE_FILE
+    if os.path.exists(path):
+        os.remove(path)
+    store.load()
+    yield
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _teardown():
+    yield
+    runner.shutdown()
+    shutil.rmtree(_TMP, ignore_errors=True)

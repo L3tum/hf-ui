@@ -1,0 +1,34 @@
+# Paste this service alongside your existing `hf-downloader` service in your
+# compose file. The hf-downloader service stays untouched and keeps working
+# with `docker compose run --rm hf-downloader download ...`.
+#
+# First build + push the new image:
+#   docker build -t registry.mortimer.website/l3tum/hf-downloader:1.1.0 .
+#   docker push registry.mortimer.website/l3tum/hf-downloader:1.1.0
+
+services:
+  hf-ui:
+    image: registry.mortimer.website/l3tum/hf-downloader:1.1.0   # image with the UI baked in (build from this repo)
+    entrypoint: ["/usr/local/bin/hf-ui-server"]
+    container_name: hf-ui
+    ports:
+      - "8080:8080"
+    deploy:
+      resources:
+        limits:
+          memory: 16G   # standard compose form (legacy `mem_limit` is deprecated)
+    # The container runs as uid 1000 (user `hfui`). Your bind-mount dirs must
+    # be writable by that uid (build with --build-arg HFUI_UID=<uid> to match).
+    volumes:
+      - /mnt/apps/cache/open-webui/models:/hot_models
+      - /mnt/cold/models:/models
+    environment:
+      HF_TOKEN: "${HF_TOKEN}"
+      HF_HOME: /models/huggingface/.cache
+      # --- required if port 8080 is reachable beyond your LAN -------------
+      # HTTP Basic auth for the whole API + UI:
+      HF_UI_USERNAME: "${HF_UI_USERNAME}"
+      HF_UI_PASSWORD: "${HF_UI_PASSWORD}"
+      # ---------------------------------------------------------------------
+      # CIVITAI_API_KEY: "..."   # optional, needed only for gated Civitai downloads
+    restart: unless-stopped

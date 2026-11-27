@@ -1,0 +1,217 @@
+"""Security gate tests — the C1/H1 review findings and their fixes.
+
+Run:  python3 -m pytest tests/test_security.py -v
+"""
+import base64
+import os
+
+from hf_ui import config
+
+
+# ---------------------------------------------------------------- C1: civitai import/delete wipe
+class TestCivitaiImportWipe:
+    def test_dotdot_rejected(self, client):
+        r = client.post("/api/discovered/import",
+                        json={"source": "civitai.com", "model_dir": ".."})
+        assert r.status_code == 400
+        # The poison must not be tracked either:
+        assert "civitai-unknown-.." not in str(client.get("/api/models").json())
+
+    def test_slash_escape_rejected(self, client):
+        r = client.post("/api/discovered/import",
+                        json={"source": "civitai.com", "model_dir": "../../etc"})
+        assert r.status_code == 400
+
+    def test_dot_rejected(self, client):
+        r = client.post("/api/discovered/import",
+                        json={"source": "civitai.com", "model_dir": "."})
+        assert r.status_code == 400
+
+    def test_missing_dir_rejected(self, client):
+        r = client.post("/api/discovered/import",
+                        json={"source": "civitai.com", "model_dir": "42-ghost-model"})
+        assert r.status_code == 400
+
+    def test_valid_import_then_delete_only_touches_that_dir(self, client):
+        d = os.path.join(config.CIVITAI_DIR_COLD, "77-gate-test")
+        os.makedirs(d)
+        with open(os.path.join(d, "weights.safetensors"), "wb") as f:
+            f.write(b"fake-bytes")
+        sentinel = os.path.join(config.MODEL_ROOT, "sentinel.txt")
+        with open(sentinel, "w") as f:
+            f.write("must survive")
+
+        r = client.post("/api/discovered/import",
+                        json={"source": "civitai.com", "model_dir": "77-gate-test"})
+        assert r.status_code == 200, r.text
+        rec = r.json()
+        assert rec["civitai_dir"] == "77-gate-test"
+
+        r = client.delete(f"/api/models/{rec['id']}")
+        assert r.status_code == 202
+        import time
+
+        for _ in range(50):
+            if not os.path.isdir(d):
+                break
+            time.sleep(0.1)
+        assert not os.path.isdir(d), "model dir should be removed"
+        assert os.path.isfile(sentinel), "MODEL_ROOT content outside the model must survive"
+        assert os.path.isdir(config.MODEL_ROOT)
+
+
+# ---------------------------------------------------------------- H1: local_dir arbitrary write
+class TestLocalDirValidation:
+    def test_outside_roots_rejected(self, client):
+        r = client.post("/api/models", json={
+            "source": "huggingface", "name": "org/repo", "local_dir": "/tmp/evil-write"})
+        assert r.status_code == 400
+
+    def test_parent_escape_rejected(self, client):
+        r = client.post("/api/models", json={
+            "source": "huggingface", "name": "org/repo",
+            "local_dir": os.path.join(config.MODEL_ROOT, "..", "escaped")})
+        assert r.status_code == 400
+
+    def test_inside_model_root_accepted_by_validator(self):
+        from hf_ui.sources.base import is_safe_model_path
+        assert is_safe_model_path(os.path.join(config.MODEL_ROOT, "sub", "dir"))
+        assert is_safe_model_path(os.path.join(config.HOT_MODEL_ROOT, "x"))
+        assert not is_safe_model_path("/tmp/anything")
+        assert not is_safe_model_path(config.MODEL_ROOT + "-evil")  # prefix trick
+
+
+# ---------------------------------------------------------------- H2: auth middleware
+class TestAuth:
+    def test_open_when_unconfigured(self, client):
+        assert config.HF_UI_USERNAME in (None, "")
+        assert client.get("/api/models").status_code == 200
+
+    def test_401_without_credentials(self, client, monkeypatch):
+        monkeypatch.setattr(config, "HF_UI_USERNAME", "tom")
+        monkeypatch.setattr(config, "HF_UI_PASSWORD", "s3cret")
+        assert client.get("/api/models").status_code == 401
+        assert client.post("/api/models", json={"source": "huggingface",
+                                               "name": "org/repo"}).status_code == 401
+
+    def test_200_with_credentials(self, client, monkeypatch):
+        monkeypatch.setattr(config, "HF_UI_USERNAME", "tom")
+        monkeypatch.setattr(config, "HF_UI_PASSWORD", "s3cret")
+        creds = base64.b64encode(b"tom:s3cret").decode()
+        r = client.get("/api/models", headers={"Authorization": f"Basic {creds}"})
+        assert r.status_code == 200
+        bad = base64.b64encode(b"tom:wrong").decode()
+        r = client.get("/api/models", headers={"Authorization": f"Basic {bad}"})
+        assert r.status_code == 401
+
+
+# ---------------------------------------------------------------- H5: delete while busy
+class TestBusyGuard:
+    def test_delete_refused_while_downloading(self, client):
+        from hf_ui import state as state_mod
+
+        st = state_mod.store()
+        rec = state_mod.new_record(id="org--busy-repo", source="huggingface",
+                                   name="org/busy-repo", repo_id="org/busy-repo",
+                                   status="downloading")
+        st.upsert(rec)
+        r = client.delete("/api/models/org--busy-repo")
+        assert r.status_code == 409
+        # record still present
+        assert client.get("/api/models/org--busy-repo").status_code == 200
+
+
+# ---------------------------------------------------------------- F-6: check-all is background
+
+def test_check_all_returns_202_queued(client, monkeypatch):
+    """Tests M6: the check-all job itself is a NO-OP here — the old version
+    submitted the real job to the global runner, which could keep running
+    (and hit the network) during later tests."""
+    import time
+
+    import hf_ui.server as server_mod
+
+    calls = []
+    monkeypatch.setattr(server_mod, "_job_check_all",
+                        lambda force=False: calls.append(force))
+    r = client.post("/api/models/check-updates", json={"force": True})
+    assert r.status_code == 202
+    assert r.json().get("queued") is True
+    # Drain the (no-op) job so nothing leaks onto the global runner.
+    deadline = time.time() + 5
+    while server_mod.runner.is_running("check-all") and time.time() < deadline:
+        time.sleep(0.05)
+    assert not server_mod.runner.is_running("check-all")
+
+
+# ---------------------------------------------------------------- symlink escape (Tests B4)
+
+def test_import_discovered_rejects_symlink_escape(client):
+    """A model_dir that is a symlink pointing outside the civitai root must
+    be refused — string checks cannot catch this; the realpath containment
+    guard is the only defense, and model_dir feeds rmtree later."""
+    import shutil
+    import tempfile
+
+    outside = tempfile.mkdtemp(prefix="hf-ui-outside-")
+    link = os.path.join(config.CIVITAI_DIR_COLD, "999-evil-link")
+    os.makedirs(config.CIVITAI_DIR_COLD, exist_ok=True)
+    try:
+        os.symlink(outside, link)
+        r = client.post("/api/discovered/import",
+                        json={"source": "civitai.com", "model_dir": "999-evil-link"})
+        assert r.status_code == 400
+        assert "escapes" in r.json()["error"]
+    finally:
+        os.unlink(link)
+        shutil.rmtree(outside, ignore_errors=True)
+
+
+# ---------------------------------------------------------------- candidates 409 (Tests M3)
+
+def test_add_model_ambiguous_search_returns_candidates_409(client, monkeypatch):
+    """409 {"candidates": [...]} is the contract driving the UI
+    disambiguation modal. (respx can't intercept requests; the source's
+    shared session .get() is patched instead.)"""
+    import hf_ui.sources.civitai as civ
+
+    class _Resp:
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return {"items": [
+                {"id": 11, "name": "Ambig Model A", "type": "Checkpoint",
+                 "modelVersions": [1]},
+                {"id": 22, "name": "Ambig Model B", "type": "Checkpoint",
+                 "modelVersions": [1]},
+            ]}
+
+    monkeypatch.setattr(civ._session, "get", lambda *a, **k: _Resp())
+    r = client.post("/api/models",
+                    json={"source": "civitai.com", "name": "ambig model"})
+    assert r.status_code == 409
+    assert {c["id"] for c in r.json()["candidates"]} == {11, 22}
+
+
+# ---------------------------------------------------------------- auth edge (Tests m6)
+
+def test_username_without_password_stays_open(client, monkeypatch):
+    """Pin the documented open-by-default policy: auth engages only when
+    BOTH HF_UI_USERNAME and HF_UI_PASSWORD are set."""
+    monkeypatch.setattr(config, "HF_UI_USERNAME", "tom")
+    monkeypatch.setattr(config, "HF_UI_PASSWORD", "")
+    assert client.get("/api/models").status_code == 200
+
+
+# ---------------------------------------------------------------- Civitai path guard (unit)
+def test_is_safe_civitai_dir():
+    from hf_ui.sources.civitai import _is_safe_civitai_dir
+
+    base = config.CIVITAI_DIR_COLD
+    assert _is_safe_civitai_dir(os.path.join(base, "123-foo"))
+    assert not _is_safe_civitai_dir(base)          # the root itself is never a model dir
+    assert not _is_safe_civitai_dir(os.path.join(base, "."))  # "." == root
+    assert not _is_safe_civitai_dir(os.path.join(base, "..", "secret"))
+    assert not _is_safe_civitai_dir("/etc")
+    assert not _is_safe_civitai_dir(os.path.join(config.MODEL_ROOT, "not-civitai"))

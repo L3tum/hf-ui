@@ -1,0 +1,243 @@
+"""Size computation + HF/Civitai update checks."""
+import logging
+import os
+import threading
+import time
+
+import requests
+
+from . import config, state
+from .sources.base import CIVITAI_BASES
+from .util import dir_size, iso_value
+
+log = logging.getLogger("hf_ui.stats")
+
+CHECK_INTERVAL_SECONDS = int(os.environ.get("HF_UI_CHECK_INTERVAL", 6 * 3600))
+# All other tunables are env vars (Arch m15) — check throttle now too.
+
+# One HfApi client per process (Arch M2: check-all used to construct one
+# per model). Lazy so importing stats does not import huggingface_hub.
+_HF_API = None
+
+# One requests.Session for Civitai update checks (connection reuse, F6).
+_session = requests.Session()
+
+
+def _hf_api():
+    global _HF_API
+    if _HF_API is None:
+        from huggingface_hub import HfApi
+        _HF_API = HfApi(token=config.HF_TOKEN or None)
+    return _HF_API
+
+
+def hf_repo_cache_dir(home: str, repo_id: str) -> str:
+    return os.path.join(home, "hub", "models--" + repo_id.replace("/", "--"))
+
+
+def hf_head_commit(repo_id: str) -> str | None:
+    """Head commit of a repo in the cold cache (content of refs/main)."""
+    refs = os.path.join(hf_repo_cache_dir(config.HF_HOME_COLD, repo_id), "refs", "main")
+    if os.path.isfile(refs):
+        try:
+            with open(refs) as f:
+                return f.read().strip() or None
+        except OSError:
+            return None
+    return None
+
+
+def hf_repo_size(home: str, repo_id: str, head_commit: str | None) -> int:
+    """Sum the UNIQUE blob sizes referenced by snapshots/<head_commit>/,
+    following symlinks; shared blobs count once (deduped by (st_dev, st_ino)).
+
+    Perf F2: one syscall per file via os.scandir/entry.stat(), replacing
+    the old os.walk + realpath + isfile + getsize (~4 syscalls per file).
+    """
+    if not head_commit:
+        return 0
+    snap_dir = os.path.join(hf_repo_cache_dir(home, repo_id), "snapshots", head_commit)
+    if not os.path.isdir(snap_dir):
+        return 0
+    total = 0
+    seen = set()
+    stack = [snap_dir]
+    while stack:
+        try:
+            entries = list(os.scandir(stack.pop()))
+        except OSError:
+            continue
+        for entry in entries:
+            try:
+                if entry.is_dir(follow_symlinks=False):
+                    stack.append(entry.path)
+                    continue
+                if not entry.is_file(follow_symlinks=True):
+                    continue
+                st = entry.stat()   # follows symlinks (HF cache blob links)
+            except OSError:
+                continue
+            key = (st.st_dev, st.st_ino)
+            if key in seen:
+                continue
+            seen.add(key)
+            total += st.st_size
+    return total
+
+
+def record_size(record: dict) -> int:
+    """Computed size for a record (not persisted)."""
+    from .sources import SOURCES
+
+    try:
+        return int(SOURCES[record["source"]].record_size(record))
+    except Exception:
+        log.exception("record_size failed for %s", record.get("id"))
+        return 0
+
+
+# ---------------------------------------------------------------------------
+# TTL cache for _discover() sizes (HP-3: the UI polls every 5 s; untracked
+# model dirs used to be fully re-walked on every poll)
+# ---------------------------------------------------------------------------
+
+DISCOVER_TTL_SECONDS = 300  # 5 min is plenty for "what is on disk" answers
+_discover_cache: dict[tuple, tuple[float, int]] = {}
+_discover_cache_lock = threading.Lock()
+
+
+def _ttl_lookup(key: tuple) -> int | None:
+    with _discover_cache_lock:
+        ent = _discover_cache.get(key)
+        if ent is not None and time.time() - ent[0] < DISCOVER_TTL_SECONDS:
+            return ent[1]
+    return None
+
+
+def _ttl_store(key: tuple, value: int):
+    with _discover_cache_lock:
+        _discover_cache[key] = (time.time(), value)
+        if len(_discover_cache) > 512:  # bounded
+            oldest = min(_discover_cache, key=lambda k: _discover_cache[k][0])
+            del _discover_cache[oldest]
+
+
+def discover_repo_size(home: str, repo_id: str, head_commit: str | None) -> int:
+    """TTL-cached hf_repo_size for the poll hot path."""
+    key = ("hf", home, repo_id, head_commit)
+    cached = _ttl_lookup(key)
+    if cached is not None:
+        return cached
+    v = hf_repo_size(home, repo_id, head_commit)
+    _ttl_store(key, v)
+    return v
+
+
+def discover_dir_size(path: str) -> int:
+    """TTL-cached dir size for the poll hot path."""
+    key = ("dir", path)
+    cached = _ttl_lookup(key)
+    if cached is not None:
+        return cached
+    v = dir_size(path)
+    _ttl_store(key, v)
+    return v
+
+
+def hot_size(record: dict) -> int:
+    """Size of the hot copy of a record (0 when not hot)."""
+    src = record.get("source")
+    if src == "huggingface" and record.get("repo_id"):
+        head = record.get("remote_sha") or hf_head_commit(record["repo_id"])
+        return hf_repo_size(config.HF_HOME_HOT, record["repo_id"], head) if head else 0
+    if src in CIVITAI_BASES and record.get("civitai_dir"):
+        return dir_size(os.path.join(config.CIVITAI_DIR_HOT, record["civitai_dir"]))
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# Update checks
+# ---------------------------------------------------------------------------
+
+def check_record(record: dict) -> dict:
+    """Run the update check for one record, persist the result, return it.
+
+    Network failures set update_available=None and never raise.
+    """
+    st = state.store()
+    src_id = record.get("source")
+    if src_id == "huggingface":
+        _check_hf(record)
+    elif src_id in CIVITAI_BASES:
+        _check_civitai(record, CIVITAI_BASES[src_id])
+    else:
+        return record
+    fields = {
+        "update_available": record.get("update_available"),
+        "last_update_check": record.get("last_update_check"),
+        "remote_last_modified": record.get("remote_last_modified"),
+    }
+    return st.update(record["id"], **fields) or record
+
+
+def _check_hf(record: dict):
+    repo_id = record["repo_id"]
+    try:
+        info = _hf_api().repo_info(repo_id)
+    except Exception as e:
+        log.warning("%s: update check failed: %s", repo_id, e)
+        record["update_available"] = None
+        return
+    # Only stamp last_update_check on a successful check, so a failed check
+    # does not silence the 6 h throttle window.
+    record["last_update_check"] = state.now_iso()
+    baseline = record.get("remote_sha") or hf_head_commit(repo_id)
+    record["remote_last_modified"] = iso_value(getattr(info, "last_modified", None))
+    record["update_available"] = (info.sha != baseline) if baseline else None
+
+
+def _check_civitai(record: dict, base: str):
+    version_id = record.get("civitai_version_id")
+    if not version_id:
+        record["update_available"] = None
+        return
+    try:
+        r = _session.get(f"{base}/api/v1/model-versions/{version_id}",
+                         timeout=30)
+        r.raise_for_status()
+        v = r.json()
+    except Exception as e:
+        log.warning("civitai version %s: update check failed: %s", version_id, e)
+        record["update_available"] = None
+        return
+    # Only stamp last_update_check on a successful check.
+    record["last_update_check"] = state.now_iso()
+    changed = False
+    # Files are recorded with api_name = raw API file name (download time)
+    # plus name = sanitized on-disk name. Match on the raw name so a
+    # sanitized recorded name doesn't cause a permanent false positive.
+    recorded = {
+        (f.get("api_name") or f.get("name")): f for f in record.get("files", [])
+    }
+    for f in v.get("files", []):
+        if not (f.get("primary") or f.get("type") == "Model"):
+            continue
+        rec = recorded.get(f.get("name"))
+        if rec is None:
+            changed = True
+            continue
+        sha = (f.get("hashes") or {}).get("SHA256")
+        rec_sha = rec.get("sha256")
+        if sha and rec_sha and sha.lower() != rec_sha.lower():
+            changed = True
+        size_api = int(round((f.get("sizeKB") or 0) * 1024))
+        rec_size = rec.get("size_bytes") or 0
+        if size_api and rec_size and abs(size_api - rec_size) > 10240:
+            changed = True
+    if (
+        record.get("remote_version_updated_at")
+        and v.get("updatedAt")
+        and v["updatedAt"] != record["remote_version_updated_at"]
+    ):
+        changed = True
+    record["update_available"] = changed

@@ -1,0 +1,266 @@
+"""Civitai source, parameterized by base host (civitai.com / civitai.red).
+
+The two hosts expose the identical API v1 with the same model IDs; only the
+downloadUrl host differs.
+"""
+import contextlib
+import logging
+import os
+import re
+import shutil
+
+import requests
+
+from .. import config, state
+from ..util import dir_size
+from .base import CandidatesError, ModelSource, slugify
+
+log = logging.getLogger("hf_ui.civitai")
+
+# One Session for the lifetime of the process (connection reuse, HP/F6).
+_session = requests.Session()
+
+_URL_RE = re.compile(r"https?://(?:www\.)?civitai\.(?:com|red)/models/(\d+)")
+
+
+def _stream_to(url: str, dest: str):
+    """Stream GET url -> dest (written to dest.part first, then os.replace).
+
+    HP-1: on any failure the RuntimeError carries a redacted message and
+    breaks the exception chain (`from None`) so the original requests
+    exception — which embeds the full URL including token=... — never
+    reaches tracebacks, docker logs, or state.json.
+
+    Security L-1: the downloadUrl is remote-controlled, so we at least
+    refuse http:// (MITM downgrade) and log every redirect hop; a full
+    CDN host allowlist is intentionally not done (civitai.red CDNs vary).
+    """
+    if not url.startswith("https://"):
+        raise RuntimeError(f"refusing non-HTTPS download URL: {url[:80]}")
+    tmp = dest + ".part"
+    try:
+        with _session.get(url, stream=True, allow_redirects=True,
+                          timeout=(30, 1800)) as r:
+            r.raise_for_status()
+            for hop in r.history:
+                log.info("download redirected %s -> %s", hop.status_code, hop.url)
+            with open(tmp, "wb") as f:
+                for chunk in r.iter_content(chunk_size=1024 * 1024):
+                    f.write(chunk)
+    except requests.RequestException as e:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise RuntimeError(_redact(f"download failed: {e}")) from None
+    os.replace(tmp, dest)
+
+
+def _redact(s: str) -> str:
+    """Remove the Civitai API key from any string (HP-1: requests exceptions
+    embed the full download URL including token=...)."""
+    s = str(s or "")
+    if config.CIVITAI_API_KEY:
+        s = s.replace(config.CIVITAI_API_KEY, "[REDACTED]")
+    return s
+
+
+def _sanitize_filename(name: str) -> str | None:
+    """Remote-supplied Civitai file name -> on-disk file name.
+
+    Returns None for degenerate names (empty after sanitization, "." or
+    "..") which would place the stream outside the model directory
+    (Security L-2); callers fall back to `file-{i}`.
+    """
+    s = re.sub(r"[^\w.\-]+", "_", (name or "").strip())
+    s = s.lstrip(".")  # no leading dots ("..x" -> "x")
+    if s in ("", ".", ".."):
+        return None
+    return s
+
+
+def _is_safe_civitai_dir(path: str) -> bool:
+    """True when `path` (resolved) is strictly inside the civitai cold or hot
+    root (never the root itself). Guards rmtree/copytree against
+    client-influenced `civitai_dir` values (e.g. "../..", ".")."""
+    rp = os.path.realpath(path)
+    for base in (os.path.realpath(config.CIVITAI_DIR_COLD),
+                 os.path.realpath(config.CIVITAI_DIR_HOT)):
+        if rp.startswith(base + os.sep):
+            return True
+    return False
+
+
+class CivitaiSource(ModelSource):
+    def __init__(self, base_host: str, source_id: str):
+        self.base_host = base_host.rstrip("/")
+        self.source_id = source_id
+
+    @property
+    def name(self) -> str:
+        return self.source_id
+
+    # -- API helpers -------------------------------------------------------
+
+    def _api_get(self, path: str, params=None):
+        headers = {}
+        if config.CIVITAI_API_KEY:
+            headers["Authorization"] = f"Bearer {config.CIVITAI_API_KEY}"
+        r = _session.get(self.base_host + path, params=params or {},
+                         headers=headers, timeout=30)
+        r.raise_for_status()
+        return r.json()
+
+    def _fetch_model(self, model_id: int) -> dict:
+        return self._api_get(f"/api/v1/models/{model_id}")
+
+    def _search(self, query: str) -> dict:
+        data = self._api_get("/api/v1/models", params={"query": query, "limit": 5})
+        items = data.get("items", [])
+        if not items:
+            raise ValueError(f"no Civitai model found for '{query}'")
+        if len(items) == 1:
+            return items[0]
+        top = items[0]
+        if (top.get("name") or "").lower() == query.lower():
+            return top
+        candidates = [
+            {"id": m["id"], "name": m.get("name"), "type": m.get("type"),
+             "versions": len(m.get("modelVersions", []))}
+            for m in items[:5]
+        ]
+        raise CandidatesError(candidates)
+
+    # -- resolution ----------------------------------------------------------
+
+    def resolve(self, name, local_dir=None, include=None) -> dict:
+        name = (name or "").strip()
+        m = _URL_RE.match(name)
+        if m or name.isdigit():
+            model_id = int(m.group(1)) if m else int(name)
+            model = self._fetch_model(model_id)
+        else:
+            model = self._search(name)
+        return {
+            "name": model.get("name"),
+            "civitai_model_id": model["id"],
+            "civitai_dir": f"{model['id']}-{slugify(model.get('name', ''))}",
+        }
+
+    # -- download -------------------------------------------------------------
+
+    def _latest_version(self, model: dict) -> dict:
+        versions = model.get("modelVersions") or []
+        if not versions:
+            raise RuntimeError(f"Civitai model {model.get('id')} has no versions")
+        with_index = [v for v in versions if isinstance(v.get("index"), int)]
+        if with_index:
+            return max(with_index, key=lambda v: v["index"])
+        return versions[0]  # API lists latest first
+
+    def _version_files(self, version: dict) -> list:
+        files = [f for f in version.get("files", []) if f.get("primary")]
+        if not files:
+            files = [f for f in version.get("files", []) if f.get("type") == "Model"]
+        return files
+
+    def _model_dirname(self, record: dict) -> str:
+        return record.get("civitai_dir") or \
+            f"{record.get('civitai_model_id')}-{slugify(record.get('name', ''))}"
+
+    def _cold_dir(self, record: dict) -> str:
+        return os.path.join(config.CIVITAI_DIR_COLD, self._model_dirname(record))
+
+    def _hot_dir(self, record: dict) -> str:
+        return os.path.join(config.CIVITAI_DIR_HOT, self._model_dirname(record))
+
+    def _assert_safe(self, path: str) -> str:
+        """Containment guard before any destructive or copying operation."""
+        if not _is_safe_civitai_dir(path):
+            raise RuntimeError(f"unsafe civitai path refused: {path}")
+        return path
+
+    def start_download(self, record: dict):
+        model_id = record["civitai_model_id"]
+        model = self._fetch_model(model_id)
+        version = self._latest_version(model)
+        version_id = version["id"]
+        files = self._version_files(version)
+        if not files:
+            raise RuntimeError(
+                f"Civitai model {model_id} version {version_id}: "
+                f"no downloadable files")
+        dest_dir = self._cold_dir(record)
+        os.makedirs(dest_dir, exist_ok=True)
+        log.info("%s: downloading %d file(s) of version %s", model.get("name") or model_id,
+                 len(files), version_id)
+        recorded_files = []
+        used_names: set[str] = set()
+        for i, f in enumerate(files):
+            # Degenerate remote names (".", "..", empty) would place the
+            # stream outside the model dir; fall back to file-{i}.
+            fname = _sanitize_filename(f.get("name")) or f"file-{i}"
+            # Remote names sanitize to the same target ("a b" / "a_b" ->
+            # "a_b"): dedupe instead of silently overwriting (Arch m7).
+            base, n = fname, 2
+            while fname in used_names:
+                fname = f"{base}-{n}"
+                n += 1
+            used_names.add(fname)
+            dest = os.path.join(dest_dir, fname)
+            url = f.get("downloadUrl") or \
+                f"{self.base_host}/api/download/models/{version_id}"
+            if config.CIVITAI_API_KEY:
+                url += ("&" if "?" in url else "?") + \
+                    f"token={config.CIVITAI_API_KEY}"
+            state.store().update(record["id"],
+                                 message=f"downloading {fname} "
+                                         f"({i + 1}/{len(files)})...")
+            log.info("%s: fetching %s -> %s", model_id, fname, dest)
+            _stream_to(url, dest)
+            recorded_files.append({
+                "name": fname,
+                "api_name": f.get("name") or fname,
+                "size_bytes": os.path.getsize(dest),
+                "sha256": (f.get("hashes") or {}).get("SHA256") or None,
+            })
+        record["files"] = recorded_files
+        record["civitai_version_id"] = version_id
+        record["remote_version_updated_at"] = version.get("updatedAt")
+        record["publish_date"] = model.get("createdAt") or version.get("publishedAt")
+        record["status"] = "done"
+        record["downloaded_at"] = state.now_iso()
+        record["message"] = ""
+        log.info("%s: download done (version %s)", model_id, version_id)
+
+    # -- make hot / delete ------------------------------------------------------
+
+    def make_hot(self, record: dict):
+        cold = self._assert_safe(self._cold_dir(record))
+        hot = self._assert_safe(self._hot_dir(record))
+        if not os.path.isdir(cold) or not os.listdir(cold):
+            raise RuntimeError(f"cold civitai dir missing or empty: {cold}")
+        os.makedirs(os.path.dirname(hot), exist_ok=True)
+        shutil.copytree(cold, hot, dirs_exist_ok=True)
+        record["hot"] = True
+        record["status"] = "done"
+        record["message"] = ""
+
+    def unhot(self, record: dict):
+        hot = self._assert_safe(self._hot_dir(record))
+        if os.path.isdir(hot):
+            shutil.rmtree(hot)
+        record["hot"] = False
+        record["hot_size_bytes"] = 0
+
+    def start_delete(self, record: dict):
+        for d in (self._cold_dir(record), self._hot_dir(record)):
+            d = self._assert_safe(d)
+            if os.path.isdir(d):
+                shutil.rmtree(d)
+        record["hot"] = False
+
+    # -- size --------------------------------------------------------------------
+
+    def record_size(self, record: dict) -> int:
+        # Contract: record_size() = cold/managed bytes only. The hot copy
+        # size is reported separately via stats.hot_size() / hot_size_bytes.
+        return dir_size(self._cold_dir(record))
