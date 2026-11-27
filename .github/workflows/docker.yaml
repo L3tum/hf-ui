@@ -80,10 +80,7 @@ jobs:
             echo "should_push=false" >> "$GITHUB_OUTPUT"
           fi
 
-  # IMAGE_NAME keeps the deployed image name (l3tum/hf-downloader) for
-  # continuity with the old `docker compose run hf-downloader download ...`
-  # workflow — the default would tag the image after this repo
-  # (l3tum/hf-ui), which existing compose files do not reference.
+  # Image name defaults to the lower-cased repo name: l3tum/hf-ui.
   # Tag on release = the release's tag name (e.g. v1.2.0); PUSH_LATEST
   # defaults to true. On non-release runs PUSH=false → build-only gate.
   publish:
@@ -92,6 +89,5 @@ jobs:
     uses: l3tum/reusable-workflows/.github/workflows/publish-forgejo.yml@main
     with:
       PUSH: ${{ needs.should-push.outputs.should_push }}
-      IMAGE_NAME: "l3tum/hf-downloader"
     secrets:
       PACKAGE_TOKEN: ${{ secrets.PACKAGE_TOKEN }}
