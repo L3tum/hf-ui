@@ -62,9 +62,13 @@ UI.
 
 ```bash
 cd hf-ui
-docker build -t registry.mortimer.website/l3tum/hf-downloader:1.1.0 .
-docker push registry.mortimer.website/l3tum/hf-downloader:1.1.0
+docker build -t registry.mortimer.website/l3tum/hf-ui:1.1.0 .
+docker push registry.mortimer.website/l3tum/hf-ui:1.1.0
 ```
+
+Alternatively, publish a release on the repo and the CI workflow
+(`.github/workflows/docker.yaml`) pushes `l3tum/hf-ui:<release-tag>` plus
+`:latest` to the same registry.
 
 ## Deploying
 
@@ -73,7 +77,7 @@ Add the `hf-ui` service to your existing compose file
 
 ```yaml
   hf-ui:
-    image: registry.mortimer.website/l3tum/hf-downloader:1.1.0
+    image: registry.mortimer.website/l3tum/hf-ui:1.1.0
     entrypoint: ["/usr/local/bin/hf-ui-server"]
     container_name: hf-ui
     ports:

@@ -3,12 +3,12 @@
 # with `docker compose run --rm hf-downloader download ...`.
 #
 # First build + push the new image:
-#   docker build -t registry.mortimer.website/l3tum/hf-downloader:1.1.0 .
-#   docker push registry.mortimer.website/l3tum/hf-downloader:1.1.0
+#   docker build -t registry.mortimer.website/l3tum/hf-ui:1.1.0 .
+#   docker push registry.mortimer.website/l3tum/hf-ui:1.1.0
 
 services:
   hf-ui:
-    image: registry.mortimer.website/l3tum/hf-downloader:1.1.0   # image with the UI baked in (build from this repo)
+    image: registry.mortimer.website/l3tum/hf-ui:1.1.0   # image with the UI baked in (build from this repo, or a CI-published release tag)
     entrypoint: ["/usr/local/bin/hf-ui-server"]
     container_name: hf-ui
     ports:
