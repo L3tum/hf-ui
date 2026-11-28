@@ -1,4 +1,4 @@
-FROM python:3.12-slim
+FROM python:3.15-slim@sha256:08a4c22c92b79ec821a7ad49768480039ee5b7accac3955228e75366e30abc8e
 
 # The server writes to /models and /hot_models (bind mounts) and /app.
 # Run as an unprivileged user; match the host user's uid/gid at build time
