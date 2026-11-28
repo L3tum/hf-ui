@@ -1,6 +1,6 @@
 # Pinned to the versions the app was developed and smoke-tested against
 # (Python 3.12/3.13).
-huggingface-hub==1.31.0
+huggingface-hub==1.33.0
 fastapi==0.165.0
 # Explicit pin: starlette <0.47.2 is vulnerable to HTTP request smuggling
 # (GHSA-69ws-p67w-cgmm, plus two older starlette advisories); fastapi 0.165
