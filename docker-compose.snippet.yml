@@ -1,15 +1,12 @@
-# Paste this service alongside your existing `hf-downloader` service in your
-# compose file. The hf-downloader service stays untouched and keeps working
-# with `docker compose run --rm hf-downloader download ...`.
+# The hf-ui service — ready to paste into your compose file.
 #
-# First build + push the new image:
+# First build + push the image (or use a CI-published release tag):
 #   docker build -t registry.mortimer.website/l3tum/hf-ui:1.1.0 .
 #   docker push registry.mortimer.website/l3tum/hf-ui:1.1.0
 
 services:
   hf-ui:
     image: registry.mortimer.website/l3tum/hf-ui:1.1.0   # image with the UI baked in (build from this repo, or a CI-published release tag)
-    entrypoint: ["/usr/local/bin/hf-ui-server"]
     container_name: hf-ui
     ports:
       - "8080:8080"

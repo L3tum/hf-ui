@@ -18,12 +18,10 @@ WORKDIR /app
 
 RUN chown -R ${HFUI_UID}:${HFUI_GID} /app
 
-# Keep huggingface-cli available so the existing
-# `docker compose run hf-downloader download ...` workflow keeps working.
+# Entrypoint script: run the server on 0.0.0.0:${HF_UI_PORT:-8080}.
 RUN printf '#!/bin/sh\nset -e\nexec uvicorn hf_ui.server:app --host 0.0.0.0 --port "${HF_UI_PORT:-8080}"\n' > /usr/local/bin/hf-ui-server && chmod +x /usr/local/bin/hf-ui-server
 
 USER hfui
 
 EXPOSE 8080
-ENTRYPOINT ["huggingface-cli"]
-CMD ["--help"]
+ENTRYPOINT ["/usr/local/bin/hf-ui-server"]

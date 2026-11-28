@@ -1,8 +1,7 @@
 # hf-ui
 
 A small web UI + FastAPI backend for managing model downloads from
-**Hugging Face** and **Civitai** (civitai.com + civitai.red), designed to run
-inside the existing `hf-downloader` Docker container.
+**Hugging Face** and **Civitai** (civitai.com + civitai.red).
 
 Plain and small on purpose: FastAPI + a JSON state file + one static
 `index.html` (vanilla JS, no frameworks, no build step). No database, no
@@ -16,8 +15,7 @@ LAN.
   materialized dir + include patterns) or Civitai (name search, numeric id,
   or `https://civitai.com/models/<id>/...` URL; ambiguous names show a
   candidate picker).
-- **Download jobs** run in the background, at most 2 concurrent (same as the
-  old `--max-workers 2` workflow). HF downloads use
+- **Download jobs** run in the background, at most 2 concurrent. HF downloads use
   `huggingface_hub.snapshot_download` against the cold HF cache
   (`$HF_HOME_COLD`); Civitai files stream to `$MODEL_ROOT/civitai/<id>-<slug>/`
   (`.part` file + atomic rename).
@@ -38,25 +36,14 @@ LAN.
 - **Update**: re-downloads the current remote state.
 - **Discovered models**: models already on disk (cold/hot HF cache
   `models--*` dirs, civitai dirs) but not tracked are listed under
-  *Unmanaged on disk* with **Import** — so models downloaded by the old bash
-  script can be imported and managed without re-downloading.
+  *Unmanaged on disk* with **Import** — so models downloaded outside hf-ui can
+  be imported and managed without re-downloading.
 - **Delete**: removes cold + hot copies (guarded to `$MODEL_ROOT` /
   `$HOT_MODEL_ROOT`) and the state record.
 - **Torrent**: registered as a source but **planned, not implemented**
   (the UI lists "Torrent (planned)" disabled; `POST /api/models` with
   `source: "torrent"` returns 400). See `hf_ui/sources/torrent.py` for the
   planned approach (aria2c daemon RPC / libtorrent).
-
-## The old workflow keeps working
-
-The image's `ENTRYPOINT` stays `huggingface-cli`, so
-
-```
-docker compose run --rm hf-downloader download <repo> --local-dir ... --include ... --max-workers 2
-```
-
-is completely unchanged. `hf-ui` is a separate service that only *adds* the
-UI.
 
 ## Building the image
 
@@ -72,13 +59,12 @@ Alternatively, publish a release on the repo and the CI workflow
 
 ## Deploying
 
-Add the `hf-ui` service to your existing compose file
+Add the service to your compose file
 (**`docker-compose.snippet.yml` in this repo is ready to paste**):
 
 ```yaml
   hf-ui:
     image: registry.mortimer.website/l3tum/hf-ui:1.1.0
-    entrypoint: ["/usr/local/bin/hf-ui-server"]
     container_name: hf-ui
     ports:
       - "8080:8080"
@@ -101,8 +87,7 @@ Add the `hf-ui` service to your existing compose file
     restart: unless-stopped
 ```
 
-The existing `hf-downloader` service is untouched. Then `docker compose up -d
-hf-ui` and open `http://<host>:8080`.
+Then `docker compose up -d hf-ui` and open `http://<host>:8080`.
 
 ### Authentication
 
