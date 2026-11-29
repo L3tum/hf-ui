@@ -64,11 +64,12 @@ jobs:
 
       # ruff 0.16.1 comes from requirements-dev.txt (repo standard: zero
       # findings).
+      # (The former `python -m compileall` syntax step was removed in the
+      # review round: ruff already parses every .py file and pytest imports
+      # every module, so it validated nothing beyond the two gates above.)
+
       - name: Lint with ruff
         run: ruff check hf_ui/ tests/
-
-      - name: Validate syntax
-        run: python -m compileall -q hf_ui tests scripts
 
   docker-image:
     name: Build and smoke-run the Docker image

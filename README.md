@@ -30,7 +30,7 @@ LAN.
 - **Update check**: HF compares the remote head commit (`HfApi.repo_info().sha`)
   against the commit recorded at download time; Civitai compares file
   SHA256/size and version `updatedAt`. Network failures mark the model
-  "unknown" (`—`) and do **not** refresh the 6 h throttle stamp.
+  "unknown" (`?`) and do **not** refresh the 6 h throttle stamp.
   "Check all" runs as a tracked background job, skips models checked within
   the last 6 h (UI force checkbox / POST body `{"force": true}` overrides).
 - **Update**: re-downloads the current remote state.
@@ -155,8 +155,9 @@ Notes on the API:
 - **Paths are validated.** `local_dir` must resolve under `$MODEL_ROOT` or
   `$HOT_MODEL_ROOT` (400 otherwise) and must not fall inside hf-ui's own
   infrastructure sub-paths (`$MODEL_ROOT/civitai`, the state dir, the cold
-  HF cache — a hostile repo's file names would otherwise become a write
-  primitive there) — huggingface_hub applies no sandboxing to `local_dir`
+  HF cache, and the hot-side equivalents `$HOT_MODEL_ROOT/civitai` /
+  `$HF_HOME_HOT` — a hostile repo's file names would otherwise become a
+  write primitive there) — huggingface_hub applies no sandboxing to `local_dir`
   and the remote repo controls file names + content.
   `model_dir` on import must be an existing single directory directly under
   `$MODEL_ROOT/civitai`. Destructive operations additionally verify
@@ -225,11 +226,11 @@ by hand; records carry `source`, `repo_id` / `civitai_model_id`,
   "always remove the partial on failure" behavior: stale `.part` files
   are still swept at startup, so nothing survives a restart — resume
   only works within one server lifetime.
-- **Coalesced state writes:** high-frequency progress updates (download
-  "downloading x/y…" messages, size re-measures) are coalesced into at
-  most one `state.json` rewrite per second instead of one full rewrite
-  per update; status transitions, new records, and removes still write
-  immediately, and shutdown flushes anything pending.
+- **State writes:** every mutation rewrites `state.json` immediately
+  (temp file + `os.replace` + fsync). The former L-2/L-5 coalescing
+  machinery was removed (review High #8): its only remaining call site
+  was a per-file progress string, so at LAN state-file sizes immediate
+  writes are the simpler, lower-risk behavior.
 
 ## Tests
 

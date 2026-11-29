@@ -8,5 +8,5 @@ fastapi==0.165.0
 # keeping it explicit so a future fastapi bump cannot silently change the
 # security posture.
 starlette==1.10.0
-uvicorn[standard]==0.30.0
+uvicorn==0.30.0
 requests==2.34.2

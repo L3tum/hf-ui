@@ -88,3 +88,58 @@ def test_clean_stale_state_tmp_removes_leaked_temp_files():
     # the state file itself (if present) is untouched — only .state-*.tmp
     if os.path.exists(config.STATE_FILE):
         assert os.path.isfile(config.STATE_FILE)
+
+
+# ------------------------------------------------------------ GC of hot blobs
+def test_gc_removes_orphaned_blobs_and_keeps_referenced():
+    """Arch Minor 1 / review High #6: unhot/delete leave shared blobs under
+    $HF_HOME_HOT/hub/blobs/. GC keeps every blob still referenced by a
+    symlink inside a live hot repo and deletes the rest."""
+    hub = os.path.join(config.HF_HOME_HOT, "hub")
+    snap = os.path.join(hub, "models--org--x", "snapshots", "s1")
+    os.makedirs(snap)
+    blobs_root = os.path.join(hub, "blobs")
+    referenced = os.path.join(blobs_root, "ab", "cdef")
+    orphan = os.path.join(blobs_root, "ff", "ee")
+    os.makedirs(os.path.dirname(referenced))
+    os.makedirs(os.path.dirname(orphan))
+    with open(referenced, "wb") as f:
+        f.write(b"ref-blob")
+    with open(orphan, "wb") as f:
+        f.write(b"orphan-blob")
+    os.symlink(referenced, os.path.join(snap, "model.bin"))
+
+    server._gc_orphaned_hot_blobs()
+
+    assert os.path.exists(referenced), \
+        "a blob still referenced by a hot repo symlink must survive"
+    assert not os.path.exists(orphan), "an unreferenced blob must be GC'd"
+
+
+def test_gc_skips_symlinks_inside_blobs_dir():
+    """Conservative by design: files only inside hub/blobs/ — a symlink
+    there (even pointing outside, e.g. at /etc/hostname) is never
+    unlinked."""
+    blobs = os.path.join(config.HF_HOME_HOT, "hub", "blobs")
+    orphan = os.path.join(blobs, "ff", "ee")
+    os.makedirs(os.path.dirname(orphan))
+    with open(orphan, "wb") as f:
+        f.write(b"orphan-blob")
+    os.symlink("/etc/hostname", os.path.join(blobs, "evil-link"))
+
+    server._gc_orphaned_hot_blobs()
+
+    assert not os.path.exists(orphan), "regular orphan files are GC'd"
+    assert os.path.islink(os.path.join(blobs, "evil-link")), \
+        "symlinks inside the blobs dir must never be unlinked"
+
+
+def test_gc_noop_when_blobs_dir_missing():
+    """No hot cache at all -> GC is a silent no-op (no exception, nothing
+    created)."""
+    blobs = os.path.join(config.HF_HOME_HOT, "hub", "blobs")
+    assert not os.path.exists(blobs)
+
+    server._gc_orphaned_hot_blobs()   # must not raise
+
+    assert not os.path.exists(blobs), "GC must not create the blobs dir"

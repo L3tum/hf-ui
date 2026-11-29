@@ -342,6 +342,9 @@ function rowHtml(m) {
   // server.py; the JS no longer mirrors that list — Ponytail N1).
   const busy = !!m.busy;
   const canAct = !busy;
+  // Arch m10: an HF model downloaded with local_dir never lands in the
+  // cold cache, so make-hot would fail deterministically -- don't offer it.
+  const canMakeHot = canAct && !(m.source === "huggingface" && m.local_dir);
   const rid = m.repo_id ? esc(m.repo_id)
             : (m.civitai_model_id ? `${esc(m.source)} model #${esc(m.civitai_model_id)}` : esc(m.id));
   const updateCell =
@@ -352,7 +355,7 @@ function rowHtml(m) {
         : `<span class="badge">?</span>`;
   const hotCell = m.hot
     ? `<span class="badge hot">HOT</span> ${canAct ? `<button class="small danger" data-action="unhot" data-id="${esc(m.id)}">Remove</button>` : ""}`
-    : (canAct ? `<button class="small" data-action="make-hot" data-id="${esc(m.id)}">Make Hot</button>` : `<span class="badge">—</span>`);
+    : (canMakeHot ? `<button class="small" data-action="make-hot" data-id="${esc(m.id)}">Make Hot</button>` : `<span class="badge">—</span>`);
   // size_bytes = cold/managed bytes only; the hot copy size is additive.
   const sizeTxt = m.hot && m.hot_size_bytes
     ? `${humanSize(m.size_bytes)}<span class="msg">+ ${humanSize(m.hot_size_bytes)} hot</span>`

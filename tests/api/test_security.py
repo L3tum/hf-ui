@@ -1,6 +1,6 @@
 """Security gate tests — the C1/H1 review findings and their fixes.
 
-Run:  python3 -m pytest tests/test_security.py -v
+Run:  python3 -m pytest tests/api/test_security.py -v
 """
 import base64
 import os

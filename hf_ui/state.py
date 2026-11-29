@@ -16,20 +16,10 @@ def now_iso() -> str:
 
 
 class StateStore:
-    # L-2/L-5: rapid non-critical updates (download progress messages,
-    # size re-measures) used to each rewrite the whole pretty-printed
-    # state file + fsync — an N-file Civitai download meant N full
-    # rewrites. Now they are coalesced into one write at most
-    # _FLUSH_DELAY seconds apart; critical mutations (new records,
-    # terminal status transitions, removes) still write immediately.
-    _FLUSH_DELAY = 1.0
-
     def __init__(self, path: str):
         self.path = path
         self._lock = threading.RLock()
         self._data = {"version": 1, "models": {}}
-        self._flush_timer: threading.Timer | None = None
-        self._dirty = False
         self._load()
 
     def _load(self):
@@ -102,10 +92,6 @@ class StateStore:
     def load(self):
         """Re-read the state file from disk (replaces in-memory data)."""
         with self._lock:
-            if self._flush_timer is not None:
-                self._flush_timer.cancel()
-                self._flush_timer = None
-            self._dirty = False
             self._load()
 
     def get(self, mid: str):
@@ -116,64 +102,27 @@ class StateStore:
     def upsert(self, record: dict):
         with self._lock:
             self._data["models"][record["id"]] = dict(record)
-            self._dirty = False
             self._save_locked()
 
     def update(self, mid: str, **fields):
-        """Update fields on one record; returns the new record or None.
+        """Update fields of one record; writes immediately and returns the
+        new record or None.
 
-        `flush=False` marks the change for the coalesced background
-        write instead of writing immediately (L-2/L-5). Use it only for
-        non-critical progress fields (message, size_bytes): losing them
-        on a crash is harmless (a stale message / a re-walked size).
-        Status transitions must keep the default (flush=True)."""
-        flush = fields.pop("flush", True)
+        Review High #8: the L-2/L-5 coalescing machinery is gone -- every
+        write is immediate and durable.  Its only remaining call site was a
+        per-file progress string, so at LAN state-file sizes the simpler
+        immediate-write semantics win."""
         with self._lock:
             r = self._data["models"].get(mid)
             if not r:
                 return None
             r.update(fields)
-            if flush:
-                self._dirty = False
-                self._save_locked()
-            else:
-                self._schedule_flush_locked()
-            return dict(r)
-
-    def _schedule_flush_locked(self):
-        """(called with the lock held) one debounced background write."""
-        self._dirty = True
-        if self._flush_timer is not None:
-            self._flush_timer.cancel()
-        t = threading.Timer(self._FLUSH_DELAY, self._flush)
-        t.daemon = True
-        self._flush_timer = t
-        t.start()
-
-    def _flush(self):
-        with self._lock:
-            if not self._dirty:
-                return
-            self._dirty = False
             self._save_locked()
-
-    def flush(self):
-        """Force-write any coalesced updates now (and cancel the timer).
-
-        Called by tests and by shutdown paths so no update is left
-        pending."""
-        with self._lock:
-            if self._flush_timer is not None:
-                self._flush_timer.cancel()
-                self._flush_timer = None
-            if self._dirty:
-                self._dirty = False
-                self._save_locked()
+            return dict(r)
 
     def remove(self, mid: str):
         with self._lock:
             self._data["models"].pop(mid, None)
-            self._dirty = False
             self._save_locked()
 
 

@@ -63,8 +63,9 @@ def _stream_to(url: str, dest: str, expected_sha256: str | None = None,
     token).
 
     L-NEW-4 (defense-in-depth): when `expected_sha256` (the API's
-    SHA256) is given, `dest` is hashed after the rename and a mismatch
-    raises RuntimeError.
+    SHA256) is given, a running SHA-256 is maintained while writing
+    (the resume path hashes the existing prefix first), so a mismatch
+    after the rename raises RuntimeError with zero extra I/O.
 
     Security L-1: the downloadUrl is remote-controlled, so we at least
     refuse http:// (MITM downgrade) and log every redirect hop; a full
@@ -131,13 +132,26 @@ def _stream_to(url: str, dest: str, expected_sha256: str | None = None,
                     continue
                 r.raise_for_status()
                 for hop in r.history:
+                    # Security H-1: hop.url is the redirect SOURCE, i.e. the
+                    # download URL we augmented with ?token=<key> -- redact it
+                    # exactly like exception strings.
                     log.info("download redirected %s -> %s",
-                             hop.status_code, hop.url)
+                             hop.status_code, _redact(hop.url))
                 mode = ("ab" if (resume_from and r.status_code == 206)
                         else "wb")
+                # Review High #5 / L-NEW-4: maintain a running SHA-256 while
+                # writing so verification costs zero extra I/O. On resume the
+                # hash must also cover the prefix bytes a previous attempt
+                # already wrote.
+                hasher = hashlib.sha256()
+                if mode == "ab":
+                    with open(tmp, "rb") as pf:
+                        for chunk in iter(lambda: pf.read(1024 * 1024), b""):
+                            hasher.update(chunk)
                 with open(tmp, mode) as f:
                     for chunk in r.iter_content(chunk_size=1024 * 1024):
                         f.write(chunk)
+                        hasher.update(chunk)
                 break
     except requests.RequestException as e:
         _fail(e)
@@ -147,11 +161,11 @@ def _stream_to(url: str, dest: str, expected_sha256: str | None = None,
     with contextlib.suppress(OSError):
         os.unlink(meta_path)
     if expected_sha256:
-        actual = _sha256_file(dest)
+        actual = hasher.hexdigest()
         if actual.lower() != str(expected_sha256).lower():
             raise RuntimeError(
                 f"sha256 mismatch for {os.path.basename(dest)}: "
-                f"expected {str(expected_sha256)[:16]}..., got {actual[:16]}...")
+                f"expected {expected_sha256[:12]}..., got {actual[:12]}...")
 
 
 def _redact(s: str) -> str:
@@ -199,13 +213,21 @@ class CivitaiSource(ModelSource):
     # -- API helpers -------------------------------------------------------
 
     def _api_get(self, path: str, params=None):
+        """GET `path` on the Civitai API; returns parsed JSON (dict)."""
         headers = {}
         if config.CIVITAI_API_KEY:
             headers["Authorization"] = f"Bearer {config.CIVITAI_API_KEY}"
         r = _session.get(self.base_host + path, params=params or {},
                          headers=headers, timeout=30)
         r.raise_for_status()
-        return r.json()
+        data = r.json()
+        if not isinstance(data, dict):
+            # Review Bugs LOW-4: a valid-JSON-but-not-an-object response used
+            # to blow up later as AttributeError (500 on the add route).
+            # ValueError -> clean 400 there, readable status="error" on the
+            # job path.
+            raise ValueError("malformed upstream response: expected a JSON object")
+        return data
 
     def _fetch_model(self, model_id: int) -> dict:
         return self._api_get(f"/api/v1/models/{model_id}")
@@ -261,8 +283,8 @@ class CivitaiSource(ModelSource):
         return files
 
     def _model_dirname(self, record: dict) -> str:
-        return record.get("civitai_dir") or \
-            f"{record.get('civitai_model_id')}-{slugify(record.get('name', ''))}"
+        return (record.get("civitai_dir") or
+                f"{record.get('civitai_model_id')}-{slugify(record.get('name', ''))}")
 
     def _cold_dir(self, record: dict) -> str:
         return os.path.join(config.CIVITAI_DIR_COLD, self._model_dirname(record))
@@ -304,15 +326,14 @@ class CivitaiSource(ModelSource):
                 n += 1
             used_names.add(fname)
             dest = os.path.join(dest_dir, fname)
-            url = f.get("downloadUrl") or \
-                f"{self.base_host}/api/download/models/{version_id}"
+            url = (f.get("downloadUrl") or
+                   f"{self.base_host}/api/download/models/{version_id}")
             if config.CIVITAI_API_KEY:
-                url += ("&" if "?" in url else "?") + \
-                    f"token={config.CIVITAI_API_KEY}"
+                url += (("&" if "?" in url else "?") +
+                        f"token={config.CIVITAI_API_KEY}")
             state.store().update(record["id"],
                                  message=f"downloading {fname} "
-                                         f"({i + 1}/{len(files)})...",
-                                 flush=False)   # L-2/L-5: coalesce progress writes
+                                         f"({i + 1}/{len(files)})...")
             log.info("%s: fetching %s -> %s", model_id, fname, dest)
             _sha = (f.get("hashes") or {}).get("SHA256") or None
             # L-NEW-4: verify the recorded SHA-256 against the bytes that

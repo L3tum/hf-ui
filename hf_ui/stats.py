@@ -65,52 +65,31 @@ def hf_head_commit(repo_id: str) -> str | None:
 
 
 def hf_repo_size(home: str, repo_id: str, head_commit: str | None) -> int:
-    """Sum the UNIQUE blob sizes referenced by snapshots/<head_commit>/,
-    following symlinks; shared blobs count once (deduped by (st_dev, st_ino)).
+    """Size of the repo's current snapshot dir (the 'measured' size
+    the UI shows).
 
-    Perf F2: one syscall per file via os.scandir/entry.stat(), replacing
-    the old os.walk + realpath + isfile + getsize (~4 syscalls per file).
-    """
+    Shared-blob symlinks count once: dedup by (st_dev, st_ino) --
+    same semantics as util.dir_size(), which this now delegates to
+    (review Simplify S1)."""
     if not head_commit:
         return 0
-    snap_dir = os.path.join(hf_repo_cache_dir(home, repo_id), "snapshots", head_commit)
-    if not os.path.isdir(snap_dir):
-        return 0
-    total = 0
-    seen = set()
-    stack = [snap_dir]
-    while stack:
-        try:
-            entries = list(os.scandir(stack.pop()))
-        except OSError:
-            continue
-        for entry in entries:
-            try:
-                if entry.is_dir(follow_symlinks=False):
-                    stack.append(entry.path)
-                    continue
-                if not entry.is_file(follow_symlinks=True):
-                    continue
-                st = entry.stat()   # follows symlinks (HF cache blob links)
-            except OSError:
-                continue
-            key = (st.st_dev, st.st_ino)
-            if key in seen:
-                continue
-            seen.add(key)
-            total += st.st_size
-    return total
+    return dir_size(os.path.join(hf_repo_cache_dir(home, repo_id),
+                                "snapshots", head_commit))
 
 
-def record_size(record: dict) -> int:
-    """Computed size for a record (not persisted)."""
+def record_size(record: dict) -> int | None:
+    """Computed size for a record (not persisted).
+
+    Review Arch m11: returns None -- not 0 -- when the size cannot be
+    measured (unknown source, IO error).  0 is a *measured* sentinel
+    that would stop every future re-walk; None keeps "not yet measured"."""
     from .sources import SOURCES
 
     try:
         return int(SOURCES[record["source"]].record_size(record))
     except Exception:
         log.exception("record_size failed for %s", record.get("id"))
-        return 0
+        return None
 
 
 # ---------------------------------------------------------------------------

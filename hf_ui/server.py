@@ -156,9 +156,6 @@ async def _lifespan(_app):
         log.warning("shutting down with %d in-flight job(s): %s "
                     "(records will be marked `error` on next startup)",
                     len(in_flight), in_flight)
-    # L-2/L-5: write any coalesced (flush=False) updates before exit so
-    # progress messages / size re-measures are not lost on shutdown.
-    state_mod.store().flush()
     runner.shutdown(wait=False)
 
 
@@ -227,9 +224,9 @@ async def _body_size_middleware(request, call_next):
 
 def _scrub(msg) -> str:
     """Replace absolute container paths and secrets with $VAR names so error
-text sent to callers / state.json does not leak the filesystem layout or
-the Civitai API key (HP-1: requests exceptions embed full download URLs
-including token=...)."""
+    text sent to callers / state.json does not leak the filesystem layout or
+    the Civitai API key (HP-1: requests exceptions embed full download URLs
+    including token=...)."""
     msg = str(msg or "")
     for var, path in (("$MODEL_ROOT", config.MODEL_ROOT),
                      ("$HOT_MODEL_ROOT", config.HOT_MODEL_ROOT),
@@ -255,15 +252,21 @@ including token=...)."""
 def _persist_sizes(record_id: str):
     """H6: persist size_bytes/hot_size_bytes on completion so the 5 s poll
     does not have to re-walk every model directory. A persisted 0 is a
-    measured zero (genuinely empty model) and stops future re-walks (F10)."""
+    measured zero (genuinely empty model) and stops future re-walks (F10);
+    an unmeasurable size (None) is no longer persisted as a fake 0."""
     st = state_mod.store()
     if st.get(record_id) is None:
         return
     try:
         rec = st.get(record_id)
-        st.update(record_id,
-                  size_bytes=stats.record_size(rec),
-                  hot_size_bytes=(stats.hot_size(rec) if rec.get("hot") else 0))
+        fields = {}
+        sz = stats.record_size(rec)
+        # Arch m11: None means "not yet measured" -- persisting a fake 0
+        # would stop every future re-walk.
+        if sz is not None:
+            fields["size_bytes"] = sz
+        fields["hot_size_bytes"] = (stats.hot_size(rec) if rec.get("hot") else 0)
+        st.update(record_id, **fields)
     except Exception:
         log.exception("%s: size persistence failed", record_id)
 
@@ -374,20 +377,25 @@ def _job_make_hot(record_id: str):
 
 
 def _job_delete(record_id: str):
+    """F10 (review High #2): an unknown/corrupt `source` value in state
+    now settles to status="error" instead of leaving the record stuck
+    in status="deleting" forever."""
     st = state_mod.store()
     record = st.get(record_id)
     if not record:
         return
     label = record.get("repo_id") or record.get("name") or record_id
-    src = get_source(record["source"])
     st.update(record_id, status="deleting", message="deleting...", error=None)
     try:
+        # F10: get_source() inside the try (sibling-wrapper contract).
+        src = get_source(record["source"])
         src.start_delete(record)
     except Exception as e:
         log.exception("%s: delete failed", label)
-        st.update(record_id, status="error",
-                  message=f"delete failed: {_scrub(e)}"[:500],
-                  error=_scrub(e)[:500])
+        if st.get(record_id) is not None:
+            st.update(record_id, status="error",
+                      message=f"delete failed: {_scrub(e)}"[:ERR_MESSAGE_MAX],
+                      error=_scrub(e)[:ERR_MESSAGE_MAX])
         return
     st.remove(record_id)
     log.info("%s: deleted", label)
@@ -494,7 +502,8 @@ def _enrich(record: dict) -> dict:
     return out
 
 
-def _discover(tracked_repo_ids: set, tracked_civitai_dirs: set) -> list[dict]:
+def _discover(tracked_repo_ids: set, tracked_civitai_dirs: set,
+              tracked_ids: frozenset = frozenset()) -> list[dict]:
     """Models present on disk but not tracked in state."""
     discovered = []
     hub_cold = os.path.join(config.HF_HOME_COLD, "hub")
@@ -502,6 +511,12 @@ def _discover(tracked_repo_ids: set, tracked_civitai_dirs: set) -> list[dict]:
     if os.path.isdir(hub_cold):
         for entry in sorted(os.listdir(hub_cold)):
             if not entry.startswith("models--") or not os.path.isdir(os.path.join(hub_cold, entry)):
+                continue
+            # Review Arch m8 / Security L-4: match tracked record-ids FIRST.
+            # The naive inverse ("--" -> "/") is lossy for repo names that
+            # contain "--" themselves; reversing such a dir fabricates a repo
+            # id that imports "successfully" as a permanently dead record.
+            if entry[len("models--"):] in tracked_ids:
                 continue
             repo_id = entry[len("models--"):].replace("--", "/", 1)
             if repo_id in tracked_repo_ids:
@@ -542,10 +557,16 @@ def _reserved_model_paths() -> list[str]:
 
     L-NEW-2: a model's `local_dir` must never resolve into these — a
     malicious repo's file names could otherwise scatter files into the
-    state dir / civitai root (latent write primitive)."""
+    state dir / civitai root (latent write primitive). The hot-side
+    equivalents are reserved too, because snapshot_download would
+    scatter repo-controlled names into $HOT_MODEL_ROOT/civitai and
+    $HF_HOME_HOT, and make_hot's copytree(dirs_exist_ok=True) would
+    merge them (review High #4)."""
     return [config.CIVITAI_DIR_COLD,            # $MODEL_ROOT/civitai
             os.path.dirname(config.STATE_FILE), # $MODEL_ROOT/.hf-ui
-            config.HF_HOME_COLD]                # cold HF cache (default under $MODEL_ROOT)
+            config.HF_HOME_COLD,                # cold HF cache
+            config.CIVITAI_DIR_HOT,             # $HOT_MODEL_ROOT/civitai
+            config.HF_HOME_HOT]                 # hot HF cache
 
 
 def _is_reserved_model_path(path: str) -> bool:
@@ -661,13 +682,21 @@ def list_models():
     models = []
     tracked_repo_ids = set()
     tracked_civitai_dirs = set()
+    tracked_ids = {rec["id"] for rec in st.models().values() if rec.get("id")}
     for rec in st.models().values():
-        models.append(_enrich(rec))
+        model = _enrich(rec)
+        # Perf #4: files[] is write-side metadata the UI never reads from the
+        # list -- strip it from the poll payload (GET /api/models/{id} still
+        # returns the full record).
+        model.pop("files", None)
+        models.append(model)
         if rec.get("repo_id"):
             tracked_repo_ids.add(rec["repo_id"])
         if rec.get("civitai_dir"):
             tracked_civitai_dirs.add(rec["civitai_dir"])
-    return {"models": models, "discovered": _discover(tracked_repo_ids, tracked_civitai_dirs)}
+    return {"models": models,
+            "discovered": _discover(tracked_repo_ids, tracked_civitai_dirs,
+                                    tracked_ids)}
 
 
 @app.get("/api/models/{mid}")
@@ -689,13 +718,23 @@ def unhot(mid: str):
     # Deliberately synchronous (documented exception to the queue-everything
     # policy): unhot is a local rmtree of the hot copy only; queueing it would
     # require a 5th busy status mirrored in the JS poller for no real gain.
-    src = get_source(rec["source"])
+    # Review High #3: an unknown source value is a data-validity failure
+    # (400), not a server error (500).
+    try:
+        src = get_source(rec["source"])
+    except ValueError as e:
+        return JSONResponse(status_code=400,
+                            content={"error": _scrub(str(e))[:ERR_RESPONSE_MAX]})
     try:
         src.unhot(rec)
     except Exception as e:
         log.exception("%s: unhot failed", mid)
         raise HTTPException(400, f"unhot failed: {_scrub(e)}") from e
-    state_mod.store().upsert(rec)
+    # Field-level update (review High #3): the old code upserted the whole
+    # pre-operation record snapshot, clobbering any field written
+    # concurrently during the unhot (e.g. check_one's update_available
+    # badge + throttle stamp).
+    state_mod.store().update(mid, hot=False, hot_size_bytes=0)
     return {"hot": False}
 
 
@@ -803,7 +842,10 @@ def import_discovered(req: ImportRequest):
                 content={"error": "model_dir escapes the civitai root"})
         m = re.match(r"^(\d+)-(.*)$", model_dir)
         model_id = int(m.group(1)) if m else None
-        slug = m.group(2) if m else model_dir
+        # Review Bugs LOW-5: slugify the suffix so the record-id matches what
+        # the add route derives for the same remote model -- an unslugged
+        # suffix would track one model twice under two record ids.
+        slug = slugify(m.group(2) if m else model_dir)
         mid = record_id_for(req.source, civitai_model_id=model_id, slug=slug)
         if st.get(mid):
             return JSONResponse(status_code=409, content={"error": f"model already tracked: {mid}"})

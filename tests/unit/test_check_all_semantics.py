@@ -117,4 +117,4 @@ def test_check_all_one_failing_record_does_not_stop_others(monkeypatch):
     server._job_check_all(force=True)    # must not raise
 
     assert sorted(checked) == ["org--f0", "org--f2"], \
-        "the failing record must not stop its siblings"  # noqa: E501
+        "the failing record must not stop its siblings"

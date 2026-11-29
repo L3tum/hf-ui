@@ -36,7 +36,9 @@ accepted by design; everything else was hardened.
 - **`CIVITAI_API_KEY` leakage (HP-1).** Errors are scrubbed
   (`_scrub`) before hitting state.json / responses, and the download
   path breaks the exception chain so the original URL (which embeds
-  `token=...`) never reaches tracebacks or docker logs.
+  `token=...`) never reaches tracebacks or docker logs. Every
+  redirect-hop URL the downloader logs passes the same redaction
+  (review Security H-1).
 - **Starlette HTTP request smuggling / auth bypass (HP-2).**
   `starlette <1.0.1` rebuilds `request.url` from an unvalidated `Host`
   header (CVE-2026-48710, CVSS 6.5, CISA KEV). We pin
@@ -50,8 +52,10 @@ accepted by design; everything else was hardened.
   script/style, which the UI uses).
 - **Reserved `local_dir` sub-paths (L-NEW-2).** A client-supplied
   `local_dir` inside hf-ui's own infrastructure dirs (`$MODEL_ROOT/civitai`,
-  the state dir, the cold HF cache) is rejected with 400 — otherwise a
-  hostile repo's file names would be a write primitive there.
+  the state dir, the cold HF cache — and the hot-side equivalents
+  `$HOT_MODEL_ROOT/civitai` / `$HF_HOME_HOT`, review High #4) is rejected
+  with 400 — otherwise a hostile repo's file names would be a write
+  primitive there.
 - **Civitai download integrity (L-NEW-4).** When the API reports a
   SHA256 for a file, the downloaded bytes are hashed after the atomic
   rename and a mismatch fails the download (defense-in-depth).
@@ -61,7 +65,10 @@ accepted by design; everything else was hardened.
 - **Request body size limit (L-NEW-6).** FastAPI has no built-in body
   limit; in open mode a client could pin an anyio worker by uploading a
   multi-GB body. Bodies over 1 MB are rejected with 413 before
-  processing (all legitimate bodies are tiny JSON).
+  processing (all legitimate bodies are tiny JSON). The cap is enforced
+  on the `Content-Length` header; a chunked request without one bypasses
+  it (accepted at the documented LAN trust level — see the middleware
+  docstring).
 
 ## Notes
 

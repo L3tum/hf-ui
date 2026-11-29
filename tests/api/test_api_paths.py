@@ -230,3 +230,65 @@ def test_small_body_passes_body_limit(client):
     """The limit must not reject normal traffic."""
     r = client.get("/api/models")
     assert r.status_code == 200
+
+
+# ------------------------------------------------------ HF import branch (High #7)
+def _seed_hf_cold_cache(repo_id="org/imp"):
+    """Create a minimal on-disk cold HF cache repo (cache-mode layout):
+    models--<repo>/{refs/main, snapshots/<sha>/m.bin}."""
+    sha = "ab" * 20
+    base = os.path.join(config.HF_HOME_COLD, "hub",
+                        "models--" + repo_id.replace("/", "--"))
+    os.makedirs(os.path.join(base, "snapshots", sha), exist_ok=True)
+    os.makedirs(os.path.join(base, "refs"), exist_ok=True)
+    with open(os.path.join(base, "refs", "main"), "w") as f:
+        f.write(sha + "\n")
+    with open(os.path.join(base, "snapshots", sha, "m.bin"), "wb") as f:
+        f.write(b"x" * 16)
+    return base
+
+
+def test_import_hf_valid_200(client):
+    """A repo present in the local cold cache imports as a tracked
+    status='done' record with a measured size (no download happens)."""
+    _seed_hf_cold_cache("org/imp")
+
+    r = client.post("/api/discovered/import",
+                    json={"source": "huggingface", "repo_id": "org/imp"})
+    assert r.status_code == 200, r.text
+    rec = r.json()
+    assert rec["id"] == "org--imp"
+    assert rec["status"] == "done"
+    assert rec["size_bytes"] == 16
+
+
+def test_import_hf_unknown_repo_400(client):
+    """Arch m10: a repo that is NOT in the local cache must not be
+    trackable — otherwise the client could fabricate status='done'
+    records for repos that are not on disk."""
+    r = client.post("/api/discovered/import",
+                    json={"source": "huggingface", "repo_id": "org/ghost"})
+    assert r.status_code == 400
+    assert "not found in the local HF cache" in r.json()["error"]
+
+
+def test_import_hf_bad_repo_id_shape_400(client):
+    """repo_id must be 'org/repo' — a bare name is a client error (400),
+    not a path into the cache layout."""
+    r = client.post("/api/discovered/import",
+                    json={"source": "huggingface", "repo_id": "noslash"})
+    assert r.status_code == 400
+
+
+def test_import_hf_already_tracked_409(client):
+    """Importing a repo whose record already exists must not double-track
+    it (409, same contract as the add route)."""
+    _seed_hf_cold_cache("org/imp")
+    state_mod.store().upsert(
+        state_mod.new_record(id="org--imp", source="huggingface",
+                             name="org/imp", repo_id="org/imp",
+                             status="done"))
+
+    r = client.post("/api/discovered/import",
+                    json={"source": "huggingface", "repo_id": "org/imp"})
+    assert r.status_code == 409

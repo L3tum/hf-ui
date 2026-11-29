@@ -21,4 +21,3 @@ from .base import ModelSource
 # method, so a planned-but-unimplemented source just doesn't override.
 class TorrentSource(ModelSource):
     name = "torrent"
-    planned = True

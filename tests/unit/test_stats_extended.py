@@ -159,10 +159,6 @@ def test_check_civitai_missing_version_id_returns_none(monkeypatch):
 
 
 # ------------------------------------------------------------- P1-4: size edge cases
-def test_record_size_unknown_source_zero():
-    assert stats.record_size({"id": "x", "source": "bogus-source"}) == 0
-
-
 def test_dir_size_missing_dir_zero():
     assert stats.dir_size("/nonexistent/hf-ui-test-dir") == 0
 

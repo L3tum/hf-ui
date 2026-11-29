@@ -45,10 +45,6 @@ def _clean_state():
     from hf_ui import state as state_mod
 
     store = state_mod.store()
-    # L-2/L-5: resolve any pending coalesced write from a previous test
-    # BEFORE the wipe — otherwise its timer could re-create the state
-    # file we are about to remove, mid-next-test.
-    store.flush()
     path = config.STATE_FILE
     if os.path.exists(path):
         os.remove(path)

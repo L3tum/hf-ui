@@ -344,3 +344,98 @@ def test_stream_to_no_sidecar_without_identity(monkeypatch, tmp_path):
                         lambda *a, **k: _FakeStreamResponse([b"x" * 4]))
     _stream_to("https://cdn.example.com/plain.bin", dest)
     assert not os.path.exists(dest + ".part.meta")
+
+
+# ------------------------------------------------- review-round-2 pins (H-1)
+def test_stream_to_redacts_token_in_redirect_hop_logs(monkeypatch, tmp_path,
+                                                     caplog):
+    """H-1: redirect-hop log lines must pass _redact(hop.url) — a CDN
+    redirect that echoes the API key must never land in the logs."""
+    import logging
+    import types
+
+    import hf_ui.sources.civitai as civ
+
+    monkeypatch.setattr(config, "CIVITAI_API_KEY", "sekrit-token-123")
+    hop = types.SimpleNamespace(
+        status_code=302, url="https://cdn.example.com/f?token=sekrit-token-123")
+    monkeypatch.setattr(civ._session, "get",
+                        lambda *a, **k: _FakeStreamResponse([b"ok"],
+                                                           history=(hop,)))
+    dest = str(tmp_path / "f.bin")
+    with caplog.at_level(logging.INFO, logger="hf_ui.civitai"):
+        _stream_to("https://cdn.example.com/orig?token=sekrit-token-123",
+                   dest)
+
+    assert "sekrit-token-123" not in caplog.text, \
+        "the API key must never appear in logged hop URLs"
+    assert any("redirected" in rec.getMessage() for rec in caplog.records), \
+        "the hop must still be logged (redacted), not dropped"
+
+
+def test_stream_to_resume_with_sha_covers_prefix_and_suffix(monkeypatch,
+                                                            tmp_path):
+    """High #5: on a 206 Range resume with expected_sha256 the running
+    hash covers the pre-existing prefix bytes PLUS the appended bytes
+    (a suffix-only hash would pass a corrupt prefix)."""
+    import hf_ui.sources.civitai as civ
+
+    prefix = b"0123456789"
+    tail = b"ABCDEFGHIJ"
+    full = prefix + tail
+    sha = hashlib.sha256(full).hexdigest()
+    # sha=sha so the sidecar matches _stream_to's expected value and the
+    # download actually Range-resumes (meta mismatch = fresh download).
+    dest = _seed_partial(tmp_path, prefix, sha=sha)
+
+    def fake_get(url, **kw):
+        assert kw.get("headers") == {"Range": "bytes=10-"}
+        return _FakeStreamResponse([tail], status_code=206)
+    monkeypatch.setattr(civ._session, "get", fake_get)
+
+    _stream_to(URL, dest, expected_sha256=sha, identity=ID)
+    with open(dest, "rb") as f:
+        assert f.read() == full
+
+
+def test_stream_to_resume_prefix_corruption_fails_sha(monkeypatch, tmp_path):
+    """High #5: a corrupt pre-existing prefix must fail verification —
+    the running hash covers prefix + appended bytes, so the recorded
+    SHA of the clean file does not match."""
+    import hf_ui.sources.civitai as civ
+
+    dest = _seed_partial(tmp_path, b"stale-prefix-bytes", sha="0" * 64)
+    monkeypatch.setattr(civ._session, "get",
+                        lambda *a, **k: _FakeStreamResponse(
+                            [b"new-tail-bytes"], status_code=206))
+
+    with pytest.raises(RuntimeError, match="sha256 mismatch"):
+        _stream_to(URL, dest, expected_sha256="0" * 64, identity=ID)
+
+
+def test_stream_to_416_without_sha_actually_restarts(monkeypatch, tmp_path):
+    """Tests M7: the OLD test named like this sent a 200, not a 416 —
+    this pins the real 416-without-SHA branch: first response 416 ->
+    restart from byte 0, second response is the full 200 body, final
+    file = full body, and _session.get was called twice."""
+    import hf_ui.sources.civitai as civ
+
+    dest = _seed_partial(tmp_path, b"orphaned-prefix-bytes")
+    responses = [_FakeStreamResponse([], status_code=416),
+                 _FakeStreamResponse([b"fresh-start-content"])]
+    calls = []
+
+    def fake_get(url, **kw):
+        calls.append(kw.get("headers"))
+        return responses.pop(0)
+    monkeypatch.setattr(civ._session, "get", fake_get)
+
+    _stream_to(URL, dest, identity=ID)
+
+    with open(dest, "rb") as f:
+        assert f.read() == b"fresh-start-content", \
+            "the 416 path must restart from byte 0 (no stale prefix)"
+    assert len(calls) == 2, "the 416 path must issue a second GET"
+    assert calls[0] == {"Range": "bytes=21-"}, \
+        "the first attempt resumes via Range"
+    assert calls[1] is None, "the restart attempt must not send a Range"
