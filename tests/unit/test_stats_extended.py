@@ -1,0 +1,206 @@
+"""P1-2/P1-3/P1-4: unit gaps in stats.py — TTL semantics, Civitai
+change detection, and size edge cases.
+"""
+import os
+import time
+
+from hf_ui import stats
+
+
+# ------------------------------------------------------------------ P1-2: TTL
+def test_ttl_lookup_hit_before_expiry():
+    stats._ttl_store("k-hit", 42)
+    assert stats._ttl_lookup("k-hit") == 42
+
+
+def test_ttl_lookup_miss_after_expiry(monkeypatch):
+    """A cache entry older than DISCOVER_TTL_SECONDS is a miss."""
+    stats._ttl_store("k-expire", 42)
+    _real_time = time.time
+    monkeypatch.setattr(
+        stats.time, "time",
+        lambda: _real_time() + stats.DISCOVER_TTL_SECONDS + 1)
+    assert stats._ttl_lookup("k-expire") is None
+
+
+def test_ttl_cache_no_speculative_eviction():
+    """N3 (Ponytail): the former >512 evict-oldest pass was speculative —
+    the cache is bounded by the number of model dirs on disk, which a
+    LAN tool does not have thousands of. Entries are simply stored."""
+    for i in range(600):
+        stats._ttl_store(("flood", i), i)
+    assert len([k for k in stats._discover_cache if k[0] == "flood"]) == 600
+    stats._discover_cache.clear()
+
+
+# ------------------------------------------------- P1-3: civitai change detection
+# `_check_civitai(record, base)` fetches the version payload from the
+# (faked) Civitai API via stats._session — the recorded `files` list is
+# compared against the API's current primary files + updatedAt.
+class _FakeVersionResponse:
+    def __init__(self, payload):
+        self._payload = payload
+
+    def raise_for_status(self):
+        pass
+
+    def json(self):
+        return self._payload
+
+
+def _pin_version(monkeypatch, version_payload):
+    def fake_get(url, **kw):
+        assert "/api/v1/model-versions/1" in url
+        return _FakeVersionResponse(version_payload)
+    monkeypatch.setattr(stats._session, "get", fake_get)
+
+
+def _version_payload(files, updated_at="2024-02-01T00:00:00Z"):
+    return {"updatedAt": updated_at, "files": files}
+
+
+def test_check_civitai_new_file_detected(monkeypatch):
+    rec = {"civitai_version_id": 1,
+           "files": [{"api_name": "old.bin", "size_bytes": 1024,
+                      "sha256": "aa"}]}
+    _pin_version(monkeypatch, _version_payload([
+        {"name": "old.bin", "primary": True, "sizeKB": 1.0,
+         "hashes": {"SHA256": "aa"}},
+        {"name": "new.bin", "primary": True, "sizeKB": 2.0,
+         "hashes": {"SHA256": "bb"}}]))
+    stats._check_civitai(rec, "https://civitai.com")
+    assert rec["update_available"] is True
+
+
+def test_check_civitai_sha_change_detected(monkeypatch):
+    rec = {"civitai_version_id": 1,
+           "files": [{"api_name": "old.bin", "size_bytes": 1024,
+                      "sha256": "aa"}]}
+    _pin_version(monkeypatch, _version_payload([
+        {"name": "old.bin", "primary": True, "sizeKB": 1.0,
+         "hashes": {"SHA256": "changed"}}]))
+    stats._check_civitai(rec, "https://civitai.com")
+    assert rec["update_available"] is True
+
+
+def test_check_civitai_size_change_beyond_tolerance(monkeypatch):
+    rec = {"civitai_version_id": 1,
+           "files": [{"api_name": "old.bin", "size_bytes": 1024,
+                      "sha256": "aa"}]}
+    _pin_version(monkeypatch, _version_payload([
+        {"name": "old.bin", "primary": True, "sizeKB": 20.0,
+         "hashes": {"SHA256": "aa"}}]))   # ~20 KB vs 1 KB
+    stats._check_civitai(rec, "https://civitai.com")
+    assert rec["update_available"] is True
+
+
+def test_check_civitai_size_change_within_tolerance_ignored(monkeypatch):
+    """sizeKB is a coarse API field; sub-10 KB drift is API rounding,
+    not a new version."""
+    rec = {"civitai_version_id": 1,
+           "files": [{"api_name": "old.bin", "size_bytes": 1024,
+                      "sha256": "aa"}]}
+    _pin_version(monkeypatch, _version_payload([
+        {"name": "old.bin", "primary": True, "sizeKB": 1.05,
+         "hashes": {"SHA256": "aa"}}]))   # ~1075 B vs 1024 B
+    stats._check_civitai(rec, "https://civitai.com")
+    assert rec["update_available"] is False
+
+
+def test_check_civitai_updated_at_change_detected(monkeypatch):
+    """A new version with identical files (rare but possible) is still
+    flagged via the version updatedAt stamp."""
+    rec = {"civitai_version_id": 1,
+           "remote_version_updated_at": "2024-01-01T00:00:00Z",
+           "files": [{"api_name": "old.bin", "size_bytes": 1024,
+                      "sha256": "aa"}]}
+    _pin_version(monkeypatch, _version_payload([
+        {"name": "old.bin", "primary": True, "sizeKB": 1.0,
+         "hashes": {"SHA256": "aa"}}]))
+    stats._check_civitai(rec, "https://civitai.com")
+    assert rec["update_available"] is True
+
+
+def test_check_civitai_all_unchanged_no_flag(monkeypatch):
+    rec = {"civitai_version_id": 1,
+           "remote_version_updated_at": "2024-02-01T00:00:00Z",
+           "files": [{"api_name": "old.bin", "size_bytes": 1024,
+                      "sha256": "aa"}]}
+    _pin_version(monkeypatch, _version_payload([
+        {"name": "old.bin", "primary": True, "sizeKB": 1.0,
+         "hashes": {"SHA256": "aa"}}]))
+    stats._check_civitai(rec, "https://civitai.com")
+    assert rec["update_available"] is False
+
+
+def test_check_civitai_non_primary_files_ignored(monkeypatch):
+    """Only primary (or type==Model) files drive the update badge."""
+    rec = {"civitai_version_id": 1,
+           "files": [{"api_name": "old.bin", "size_bytes": 1024,
+                      "sha256": "aa"}]}
+    _pin_version(monkeypatch, _version_payload([
+        {"name": "old.bin", "primary": True, "sizeKB": 1.0,
+         "hashes": {"SHA256": "aa"}},
+        {"name": "extra-lora.bin", "primary": False, "sizeKB": 99.0,
+         "hashes": {"SHA256": "cc"}}]))
+    stats._check_civitai(rec, "https://civitai.com")
+    assert rec["update_available"] is False
+
+
+def test_check_civitai_missing_version_id_returns_none(monkeypatch):
+    """'New version' is unknowable until a version id is recorded -> None
+    (UI renders a '?' badge, not a false positive), and NO network call."""
+    def _explode(*a, **k):
+        raise AssertionError("no API call before version_id is recorded")
+    monkeypatch.setattr(stats._session, "get", _explode)
+    rec = {"files": []}
+    stats._check_civitai(rec, "https://civitai.com")
+    assert rec["update_available"] is None
+
+
+# ------------------------------------------------------------- P1-4: size edge cases
+def test_record_size_unknown_source_zero():
+    assert stats.record_size({"id": "x", "source": "bogus-source"}) == 0
+
+
+def test_dir_size_missing_dir_zero():
+    assert stats.dir_size("/nonexistent/hf-ui-test-dir") == 0
+
+
+def test_dir_size_sums_nested_files(tmp_path):
+    sub = tmp_path / "sub"
+    sub.mkdir()
+    (tmp_path / "a.bin").write_bytes(b"12345")
+    (sub / "b.bin").write_bytes(b"1234567890")   # 10 bytes
+    assert stats.dir_size(str(tmp_path)) == 15
+
+
+def test_dir_size_ignores_unreadable_members(tmp_path):
+    (tmp_path / "ok.bin").write_bytes(b"123")
+    bad = tmp_path / "broken"
+    bad.mkdir()
+
+    os.chmod(bad, 0)   # dir exists but is not listable
+    try:
+        assert stats.dir_size(str(tmp_path)) == 3
+    finally:
+        os.chmod(bad, 0o755)
+
+
+# ------------------------------------------------- P1-4b/F7: env parsing
+def test_check_interval_empty_env_uses_default(monkeypatch):
+    """F7 regression: set-but-empty `HF_UI_CHECK_INTERVAL` (classic
+    compose footgun) used to crash at import; malformed values log +
+    fall back instead."""
+    import hf_ui.stats as s
+
+    monkeypatch.setenv("HF_UI_CHECK_INTERVAL", "")
+    assert s._check_interval_seconds() == 6 * 3600
+    monkeypatch.setenv("HF_UI_CHECK_INTERVAL", "   ")
+    assert s._check_interval_seconds() == 6 * 3600
+    monkeypatch.setenv("HF_UI_CHECK_INTERVAL", "not-a-number")
+    assert s._check_interval_seconds() == 6 * 3600
+    monkeypatch.setenv("HF_UI_CHECK_INTERVAL", "123")
+    assert s._check_interval_seconds() == 123
+    monkeypatch.delenv("HF_UI_CHECK_INTERVAL", raising=False)
+    assert s._check_interval_seconds() == 6 * 3600

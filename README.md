@@ -49,9 +49,11 @@ LAN.
 
 ```bash
 cd hf-ui
-docker build -t registry.mortimer.website/l3tum/hf-ui:1.1.0 .
-docker push registry.mortimer.website/l3tum/hf-ui:1.1.0
+docker build -t registry.mortimer.website/l3tum/hf-ui:<release-tag> .
+docker push registry.mortimer.website/l3tum/hf-ui:<release-tag>
 ```
+
+(Use your actual release tag — don't copy a tag out of an old doc.)
 
 Alternatively, publish a release on the repo and the CI workflow
 (`.github/workflows/docker.yaml`) pushes `l3tum/hf-ui:<release-tag>` plus
@@ -59,33 +61,15 @@ Alternatively, publish a release on the repo and the CI workflow
 
 ## Deploying
 
-Add the service to your compose file
-(**`docker-compose.snippet.yml` in this repo is ready to paste**):
+`docker-compose.snippet.yml` in this repo is ready to paste into your
+compose file (it carries the full service block: image + ports + memory
+limit + volumes + env, with the uid-1000 note). Two things you must
+still adapt yourself:
 
-```yaml
-  hf-ui:
-    image: registry.mortimer.website/l3tum/hf-ui:1.1.0
-    container_name: hf-ui
-    ports:
-      - "8080:8080"
-    deploy:
-      resources:
-        limits:
-          memory: 16G
-    # The container runs as uid 1000 (user `hfui`); your bind-mount dirs must
-    # be writable by that uid (build with --build-arg HFUI_UID=<uid> to match).
-    volumes:
-      - /mnt/apps/cache/open-webui/models:/hot_models
-      - /mnt/cold/models:/models
-    environment:
-      HF_TOKEN: "${HF_TOKEN}"
-      HF_HOME: /models/huggingface/.cache
-      # REQUIRED if 8080 is reachable beyond your LAN:
-      HF_UI_USERNAME: "${HF_UI_USERNAME}"
-      HF_UI_PASSWORD: "${HF_UI_PASSWORD}"
-      # CIVITAI_API_KEY: "..."   # optional, needed only for gated Civitai downloads
-    restart: unless-stopped
-```
+- point `volumes:` at **your** model roots (the snippet's are
+  examples from its author's machine), and
+- set `HF_UI_USERNAME`/`HF_UI_PASSWORD` if port 8080 is reachable
+  beyond your LAN (see Authentication below).
 
 Then `docker compose up -d hf-ui` and open `http://<host>:8080`.
 
@@ -157,19 +141,37 @@ Civitai files live in `$MODEL_ROOT/civitai/<modelId>-<slug>/` (cold) and
 | DELETE | `/api/models/{id}` | queue delete → 202 |
 | POST | `/api/models/{id}/check-updates` | check this model now |
 | POST | `/api/models/check-updates` | check all → 202 background job (`{"queued": true}`) |
-| POST | `/api/discovered/import` | track an existing on-disk model without downloading |
+| POST | `/api/discovered/import` | track an existing on-disk model without downloading; for Civitai dirs a best-effort remote metadata fetch records version id + files so the update badge settles |
 
 Notes on the API:
 
+- **Health is auth-exempt.** `/api/health` is reachable without
+  credentials even when `HF_UI_USERNAME`/`HF_UI_PASSWORD` are set — it
+  exposes nothing sensitive, so credential-less probes (the Dockerfile
+  `HEALTHCHECK`, orchestrators) read a healthy app as up.
+- **Interactive docs are off.** `/docs`, `/redoc` and `/openapi.json`
+  return 404: in open mode Swagger would be a click-playground for the
+  destructive endpoints. This README documents the API instead.
 - **Paths are validated.** `local_dir` must resolve under `$MODEL_ROOT` or
-  `$HOT_MODEL_ROOT` (400 otherwise) — huggingface_hub applies no sandboxing
-  to `local_dir` and the remote repo controls file names + content.
+  `$HOT_MODEL_ROOT` (400 otherwise) and must not fall inside hf-ui's own
+  infrastructure sub-paths (`$MODEL_ROOT/civitai`, the state dir, the cold
+  HF cache — a hostile repo's file names would otherwise become a write
+  primitive there) — huggingface_hub applies no sandboxing to `local_dir`
+  and the remote repo controls file names + content.
   `model_dir` on import must be an existing single directory directly under
   `$MODEL_ROOT/civitai`. Destructive operations additionally verify
   `realpath` containment before touching anything.
 - **Concurrency**: at most 2 jobs overall; operations on the same model are
   serialized (one job key per model). Delete/hot/update refuse with 409
-  while the model has a running job.
+  while the model has a running job. The check-all job uses a nested
+  4-thread pool *inside* one of those two workers (bounded, throttled
+  to 6 h per model by default) — acceptable at LAN scale, and the reason
+  a single slow update-check can delay other queued jobs.
+- **Repo names containing `--`** (Arch Minor 3): the record-id ↔
+  cache-dir mapping is lossy for HF repo ids that themselves contain
+  `--` (e.g. `a--b/c--d`) — such models may show "Unmanaged on disk"
+  and their import can 409. Legal but rare on the Hub; the other
+  sources are unaffected.
 - **Failed delete**: if the delete job fails partway (e.g. a path guard
   refusal or an IO error), the record stays in `status: "error"` with the
   reason in `message`/`error` so the files are not abandoned untracked;
@@ -197,27 +199,61 @@ by hand; records carry `source`, `repo_id` / `civitai_model_id`,
   `hot_size_bytes` (the UI shows `+ N hot`).
 - Torrent support is a planned slot-in (see `hf_ui/sources/torrent.py`).
 - `fastapi`/`starlette` are pinned (`requirements.txt`) to versions that
-  fix the HTTP request-smuggling advisory (GHSA-69ws-p67w-cgmm, needing
-  `starlette >=0.47.2`). `starlette` is pinned explicitly so a future
-  `fastapi` bump cannot silently regress it.
+  fix the HTTP request-smuggling / auth-bypass advisory (CVE-2026-48710,
+  needing `starlette >=1.0.1`). `starlette` is pinned explicitly so a
+  future `fastapi` bump cannot silently regress it.
 - **Startup reconciliation:** on boot, any record left in a busy status by
   a previously-dead process (crash / OOM / `SIGTERM` mid-download) is
-  marked `error` ("interrupted by server restart") so `DELETE`/`unhot` are
-  not stuck returning `409` forever, and stale `*.part` Civitai downloads
-  are removed (CRIT-2).
-- **Secret scrubbing:** the Civitai API key is redacted out of download
-  errors before they are logged or persisted to `state.json` (HP-1).
+  marked `error` ("interrupted by server restart") so `DELETE`/`unhot`
+  are not stuck returning `409` forever, and stale `*.part` Civitai
+  downloads + leaked `.state-*.tmp` state temp files are removed
+  (CRIT-2).
+- **Stop semantics:** the job pool runs on **daemon** worker threads, so
+  `docker stop` no longer waits out in-flight (multi-hour) downloads or
+  burns the full stop-timeout — the process exits promptly. Any
+  interrupted download is caught by startup reconciliation above (the
+  record comes back as `status: "error"`, deletable/retryable).
+- **Secret scrubbing:** the Civitai API key **and** the HF token are
+  redacted out of download errors before they are logged or persisted to
+  `state.json` (HP-1).
+- **Resumable Civitai downloads:** when a Civitai file download fails
+  mid-stream, the partial `.part` file — plus a tiny `.part.meta`
+  sidecar identifying the logical file — is **kept**, so the next
+  attempt continues via HTTP `Range` from the last byte instead of
+  restarting from byte 0 (multi-GB friendly). If the server ignores
+  `Range` the download simply restarts. Trade-off vs the old F3
+  "always remove the partial on failure" behavior: stale `.part` files
+  are still swept at startup, so nothing survives a restart — resume
+  only works within one server lifetime.
+- **Coalesced state writes:** high-frequency progress updates (download
+  "downloading x/y…" messages, size re-measures) are coalesced into at
+  most one `state.json` rewrite per second instead of one full rewrite
+  per update; status transitions, new records, and removes still write
+  immediately, and shutdown flushes anything pending.
 
 ## Tests
 
 ```bash
-pip install -r requirements-dev.txt     # = requirements.txt + pytest/respx/ruff
-python3 -m pytest tests/ -v            # security gate + unit tests, no network needed
+pip install -r requirements-dev.txt     # = requirements.txt + pytest/ruff/coverage
+python3 -m pytest tests/ -v            # offline suite, no network needed
+python3 -m coverage run -m pytest -q tests/ && python3 -m coverage report
 ruff check hf_ui/ tests/               # lint (repo standard: zero findings)
 ```
 
-The suite is offline by design: the source's HTTP sessions are monkeypatched
-where needed (respx alone cannot intercept `requests`).
+The suite is offline by design: the sources' HTTP sessions are
+monkeypatched where needed. Layout is layered:
+
+- `tests/unit/` — pure unit tests (no HTTP client): state store
+  (schema/concurrency), stats, sources, job runner, startup recovery,
+  check-all semantics.
+- `tests/api/` — API-level via `TestClient`: routes, auth/security
+  gates, the poll-path performance guard.
+- `tests/e2e/` — full-lifecycle tests with only the network boundary
+  faked (the offline counterpart of `scripts/smoke_test.sh`).
+
+Coverage is gated: `.coveragerc` sets `fail_under = 85` (measured
+baseline at introduction: 87%). CI fails if the library's coverage
+falls below the floor.
 
 ## Development / smoke test
 

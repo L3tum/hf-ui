@@ -4,5 +4,6 @@
 -r requirements.txt
 
 pytest==9.1.1
-respx==0.23.1
 ruff==0.16.1
+# S-1: coverage gate (see .coveragerc, fail_under=85).
+coverage==7.17.5

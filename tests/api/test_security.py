@@ -4,6 +4,9 @@ Run:  python3 -m pytest tests/test_security.py -v
 """
 import base64
 import os
+import shutil
+import tempfile
+import time
 
 from hf_ui import config
 
@@ -49,7 +52,6 @@ class TestCivitaiImportWipe:
 
         r = client.delete(f"/api/models/{rec['id']}")
         assert r.status_code == 202
-        import time
 
         for _ in range(50):
             if not os.path.isdir(d):
@@ -104,6 +106,20 @@ class TestAuth:
         r = client.get("/api/models", headers={"Authorization": f"Basic {bad}"})
         assert r.status_code == 401
 
+    def test_malformed_auth_header_is_401_never_500(self, client, monkeypatch):
+        """P2-4 pin: any malformed Authorization value must yield a
+        clean 401 — never a 500 from a decode exception. (Non-ASCII
+        header bytes are exercised by the middleware's try/except per
+        Security L-3; httpx itself refuses to send them, so they are
+        not enumerable through TestClient.)"""
+        monkeypatch.setattr(config, "HF_UI_USERNAME", "tom")
+        monkeypatch.setattr(config, "HF_UI_PASSWORD", "s3cret")
+        for header in ("Basic ", "Basic !!!not-base64!!!", "Bearer abc123",
+                       ""):
+            r = client.get("/api/models",
+                           headers={"Authorization": header})
+            assert r.status_code == 401, f"{header!r} -> {r.status_code}"
+
 
 # ---------------------------------------------------------------- H5: delete while busy
 class TestBusyGuard:
@@ -127,7 +143,6 @@ def test_check_all_returns_202_queued(client, monkeypatch):
     """Tests M6: the check-all job itself is a NO-OP here — the old version
     submitted the real job to the global runner, which could keep running
     (and hit the network) during later tests."""
-    import time
 
     import hf_ui.server as server_mod
 
@@ -150,8 +165,6 @@ def test_import_discovered_rejects_symlink_escape(client):
     """A model_dir that is a symlink pointing outside the civitai root must
     be refused — string checks cannot catch this; the realpath containment
     guard is the only defense, and model_dir feeds rmtree later."""
-    import shutil
-    import tempfile
 
     outside = tempfile.mkdtemp(prefix="hf-ui-outside-")
     link = os.path.join(config.CIVITAI_DIR_COLD, "999-evil-link")

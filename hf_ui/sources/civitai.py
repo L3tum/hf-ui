@@ -4,6 +4,8 @@ The two hosts expose the identical API v1 with the same model IDs; only the
 downloadUrl host differs.
 """
 import contextlib
+import hashlib
+import json
 import logging
 import os
 import re
@@ -23,13 +25,46 @@ _session = requests.Session()
 _URL_RE = re.compile(r"https?://(?:www\.)?civitai\.(?:com|red)/models/(\d+)")
 
 
-def _stream_to(url: str, dest: str):
+def _sha256_file(path: str) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _stream_to(url: str, dest: str, expected_sha256: str | None = None,
+               identity: str | None = None):
     """Stream GET url -> dest (written to dest.part first, then os.replace).
 
     HP-1: on any failure the RuntimeError carries a redacted message and
     breaks the exception chain (`from None`) so the original requests
     exception — which embeds the full URL including token=... — never
     reaches tracebacks, docker logs, or state.json.
+
+    F3: on ANY failure — including non-HTTP ones (the canonical case is
+    OSError/ENOSPC when the disk fills mid-write) — the exception is
+    the same redacted RuntimeError. (The `.part` temp file is now
+    deliberately KEPT on failure so a retry can resume — see Resume
+    below; startup reconciliation still removes stale `.part` files at
+    boot, so nothing survives a restart.)
+
+    Resume (multi-GB friendly): when `identity` — a caller-provided
+    token for the logical file, e.g. "civitai:<model>:<version>:<file>" —
+    is given, a small sidecar `<dest>.part.meta` records {identity,
+    sha256}. If a `.part` from a previous attempt exists and its meta
+    matches, the download continues with `Range: bytes=<n>-` and
+    appends to the existing bytes: `206 Partial Content` confirms the
+    server honored the range; `200` (range ignored) restarts from
+    byte 0; `416` (nothing left to fetch — a previous attempt wrote
+    everything but crashed before the rename) is verified against
+    `expected_sha256` when possible and otherwise restarted. The URL
+    is deliberately NOT stored in the sidecar (it may carry the API
+    token).
+
+    L-NEW-4 (defense-in-depth): when `expected_sha256` (the API's
+    SHA256) is given, `dest` is hashed after the rename and a mismatch
+    raises RuntimeError.
 
     Security L-1: the downloadUrl is remote-controlled, so we at least
     refuse http:// (MITM downgrade) and log every redirect hop; a full
@@ -38,20 +73,85 @@ def _stream_to(url: str, dest: str):
     if not url.startswith("https://"):
         raise RuntimeError(f"refusing non-HTTPS download URL: {url[:80]}")
     tmp = dest + ".part"
-    try:
-        with _session.get(url, stream=True, allow_redirects=True,
-                          timeout=(30, 1800)) as r:
-            r.raise_for_status()
-            for hop in r.history:
-                log.info("download redirected %s -> %s", hop.status_code, hop.url)
-            with open(tmp, "wb") as f:
-                for chunk in r.iter_content(chunk_size=1024 * 1024):
-                    f.write(chunk)
-    except requests.RequestException as e:
-        with contextlib.suppress(OSError):
-            os.unlink(tmp)
+    meta_path = tmp + ".meta"
+
+    def _meta_matches() -> bool:
+        try:
+            with open(meta_path) as f:
+                m = json.load(f)
+        except (OSError, ValueError):
+            return False
+        return (m.get("identity") == identity
+                and m.get("sha256") == expected_sha256)
+
+    resume_from = 0
+    headers = None
+    if identity and os.path.exists(tmp) and _meta_matches():
+        resume_from = os.path.getsize(tmp)
+        if resume_from > 0:
+            headers = {"Range": f"bytes={resume_from}-"}
+    if identity:
+        # (Re)written on every attempt so a crash mid-attempt still
+        # leaves valid meta for the next one.
+        with open(meta_path, "w") as f:
+            json.dump({"identity": identity,
+                       "sha256": expected_sha256}, f)
+
+    def _fail(e: Exception):
+        # Keep tmp + meta so a retry can Range-resume. (The F3-era
+        # "unlink on failure" is superseded by Resume; startup
+        # reconciliation still cleans stale .part at boot.)
         raise RuntimeError(_redact(f"download failed: {e}")) from None
+
+    attempt_headers = headers
+    try:
+        while True:
+            with _session.get(url, stream=True, headers=attempt_headers,
+                              allow_redirects=True, timeout=(30, 1800)) as r:
+                if attempt_headers and r.status_code == 416:
+                    # .part already holds every byte (previous attempt
+                    # finished the write but crashed before rename).
+                    if (expected_sha256
+                            and _sha256_file(tmp) == expected_sha256):
+                        os.replace(tmp, dest)
+                        with contextlib.suppress(OSError):
+                            os.unlink(meta_path)
+                        return
+                    log.warning("Range unsatisfiable at offset %d; "
+                                "restarting from byte 0", resume_from)
+                    resume_from = 0
+                    attempt_headers = None
+                    continue
+                if attempt_headers and r.status_code == 200:
+                    # Server ignored the Range header -> restart.
+                    log.info("download server ignored Range; restarting "
+                             "from byte 0")
+                    resume_from = 0
+                    attempt_headers = None
+                    continue
+                r.raise_for_status()
+                for hop in r.history:
+                    log.info("download redirected %s -> %s",
+                             hop.status_code, hop.url)
+                mode = ("ab" if (resume_from and r.status_code == 206)
+                        else "wb")
+                with open(tmp, mode) as f:
+                    for chunk in r.iter_content(chunk_size=1024 * 1024):
+                        f.write(chunk)
+                break
+    except requests.RequestException as e:
+        _fail(e)
+    except Exception as e:   # F3: non-HTTP failure (OSError/ENOSPC, ...)
+        _fail(e)
     os.replace(tmp, dest)
+    with contextlib.suppress(OSError):
+        os.unlink(meta_path)
+    if expected_sha256:
+        actual = _sha256_file(dest)
+        if actual.lower() != str(expected_sha256).lower():
+            raise RuntimeError(
+                f"sha256 mismatch for {os.path.basename(dest)}: "
+                f"expected {str(expected_sha256)[:16]}..., got {actual[:16]}...")
 
 
 def _redact(s: str) -> str:
@@ -81,12 +181,10 @@ def _is_safe_civitai_dir(path: str) -> bool:
     """True when `path` (resolved) is strictly inside the civitai cold or hot
     root (never the root itself). Guards rmtree/copytree against
     client-influenced `civitai_dir` values (e.g. "../..", ".")."""
-    rp = os.path.realpath(path)
-    for base in (os.path.realpath(config.CIVITAI_DIR_COLD),
-                 os.path.realpath(config.CIVITAI_DIR_HOT)):
-        if rp.startswith(base + os.sep):
-            return True
-    return False
+    from .base import _is_strictly_inside
+
+    return _is_strictly_inside(
+        path, (config.CIVITAI_DIR_COLD, config.CIVITAI_DIR_HOT))
 
 
 class CivitaiSource(ModelSource):
@@ -156,7 +254,7 @@ class CivitaiSource(ModelSource):
             return max(with_index, key=lambda v: v["index"])
         return versions[0]  # API lists latest first
 
-    def _version_files(self, version: dict) -> list:
+    def _version_files(self, version: dict) -> list[dict]:
         files = [f for f in version.get("files", []) if f.get("primary")]
         if not files:
             files = [f for f in version.get("files", []) if f.get("type") == "Model"]
@@ -213,14 +311,22 @@ class CivitaiSource(ModelSource):
                     f"token={config.CIVITAI_API_KEY}"
             state.store().update(record["id"],
                                  message=f"downloading {fname} "
-                                         f"({i + 1}/{len(files)})...")
+                                         f"({i + 1}/{len(files)})...",
+                                 flush=False)   # L-2/L-5: coalesce progress writes
             log.info("%s: fetching %s -> %s", model_id, fname, dest)
-            _stream_to(url, dest)
+            _sha = (f.get("hashes") or {}).get("SHA256") or None
+            # L-NEW-4: verify the recorded SHA-256 against the bytes that
+            # actually landed (defense-in-depth; raises -> status=error).
+            # identity = logical-file token for Range-resume across
+            # retries (a changed version id -> new identity -> fresh
+            # download, which is what we want when the version moved).
+            _stream_to(url, dest, expected_sha256=_sha,
+                       identity=f"civitai:{model_id}:{version_id}:{fname}")
             recorded_files.append({
                 "name": fname,
                 "api_name": f.get("name") or fname,
                 "size_bytes": os.path.getsize(dest),
-                "sha256": (f.get("hashes") or {}).get("SHA256") or None,
+                "sha256": _sha,
             })
         record["files"] = recorded_files
         record["civitai_version_id"] = version_id

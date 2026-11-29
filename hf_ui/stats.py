@@ -12,7 +12,24 @@ from .util import dir_size, iso_value
 
 log = logging.getLogger("hf_ui.stats")
 
-CHECK_INTERVAL_SECONDS = int(os.environ.get("HF_UI_CHECK_INTERVAL", 6 * 3600))
+
+def _check_interval_seconds() -> int:
+    """F7: a set-but-empty `HF_UI_CHECK_INTERVAL` (classic compose footgun:
+    `HF_UI_CHECK_INTERVAL:` in an env block) used to crash the app at
+    import time (`int('')` -> ValueError); malformed values log and fall
+    back to the default instead."""
+    raw = (os.environ.get("HF_UI_CHECK_INTERVAL") or "").strip()
+    if not raw:
+        return 6 * 3600
+    try:
+        return int(raw)
+    except ValueError:
+        log.warning("HF_UI_CHECK_INTERVAL=%r is not an integer; "
+                    "using the default (6 h)", raw)
+        return 6 * 3600
+
+
+CHECK_INTERVAL_SECONDS = _check_interval_seconds()
 # All other tunables are env vars (Arch m15) — check throttle now too.
 
 # One HfApi client per process (Arch M2: check-all used to construct one
@@ -116,10 +133,10 @@ def _ttl_lookup(key: tuple) -> int | None:
 
 def _ttl_store(key: tuple, value: int):
     with _discover_cache_lock:
+        # N3 (Ponytail): no speculative eviction — the cache is bounded by
+        # the number of model dirs on disk, which a LAN tool does not have
+        # thousands of.
         _discover_cache[key] = (time.time(), value)
-        if len(_discover_cache) > 512:  # bounded
-            oldest = min(_discover_cache, key=lambda k: _discover_cache[k][0])
-            del _discover_cache[oldest]
 
 
 def discover_repo_size(home: str, repo_id: str, head_commit: str | None) -> int:

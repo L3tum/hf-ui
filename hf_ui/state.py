@@ -16,10 +16,20 @@ def now_iso() -> str:
 
 
 class StateStore:
+    # L-2/L-5: rapid non-critical updates (download progress messages,
+    # size re-measures) used to each rewrite the whole pretty-printed
+    # state file + fsync — an N-file Civitai download meant N full
+    # rewrites. Now they are coalesced into one write at most
+    # _FLUSH_DELAY seconds apart; critical mutations (new records,
+    # terminal status transitions, removes) still write immediately.
+    _FLUSH_DELAY = 1.0
+
     def __init__(self, path: str):
         self.path = path
         self._lock = threading.RLock()
         self._data = {"version": 1, "models": {}}
+        self._flush_timer: threading.Timer | None = None
+        self._dirty = False
         self._load()
 
     def _load(self):
@@ -31,10 +41,26 @@ class StateStore:
                     data = json.load(f)
                 if isinstance(data, dict) and isinstance(data.get("models"), dict):
                     self._data = data
+                    # Arch Minor 10: `"version": 1` used to be inert —
+                    # at least surface it now, so a future schema change
+                    # can migrate old files instead of silently
+                    # misreading them.
+                    if data.get("version") != 1:
+                        log.warning(
+                            "state file %s has version %r (this build "
+                            "understands version 1); loading as-is",
+                            self.path, data.get("version"))
                 else:
                     raise ValueError("unexpected state schema")
             except Exception:
+                # P2-3: second-granularity timestamps collide when two
+                # corrupt files are restored in the same second — make
+                # the name unique so the first backup survives.
                 backup = f"{self.path}.corrupt-{int(time.time())}.bak"
+                n = 2
+                while os.path.exists(backup):
+                    backup = f"{self.path}.corrupt-{int(time.time())}-{n}.bak"
+                    n += 1
                 try:
                     os.replace(self.path, backup)
                     log.exception(
@@ -56,6 +82,12 @@ class StateStore:
         try:
             with os.fdopen(fd, "w") as f:
                 json.dump(self._data, f, indent=2, default=str)
+                # F8: fsync before the rename so a power loss between
+                # write and replace cannot leave a truncated state.json
+                # (atomicity was already preserved; this is the durability
+                # half).
+                f.flush()
+                os.fsync(f.fileno())
             os.replace(tmp, self.path)
         except Exception:
             with contextlib.suppress(OSError):
@@ -70,6 +102,10 @@ class StateStore:
     def load(self):
         """Re-read the state file from disk (replaces in-memory data)."""
         with self._lock:
+            if self._flush_timer is not None:
+                self._flush_timer.cancel()
+                self._flush_timer = None
+            self._dirty = False
             self._load()
 
     def get(self, mid: str):
@@ -80,21 +116,64 @@ class StateStore:
     def upsert(self, record: dict):
         with self._lock:
             self._data["models"][record["id"]] = dict(record)
+            self._dirty = False
             self._save_locked()
 
     def update(self, mid: str, **fields):
-        """Update fields on one record; returns the new record or None."""
+        """Update fields on one record; returns the new record or None.
+
+        `flush=False` marks the change for the coalesced background
+        write instead of writing immediately (L-2/L-5). Use it only for
+        non-critical progress fields (message, size_bytes): losing them
+        on a crash is harmless (a stale message / a re-walked size).
+        Status transitions must keep the default (flush=True)."""
+        flush = fields.pop("flush", True)
         with self._lock:
             r = self._data["models"].get(mid)
             if not r:
                 return None
             r.update(fields)
-            self._save_locked()
+            if flush:
+                self._dirty = False
+                self._save_locked()
+            else:
+                self._schedule_flush_locked()
             return dict(r)
+
+    def _schedule_flush_locked(self):
+        """(called with the lock held) one debounced background write."""
+        self._dirty = True
+        if self._flush_timer is not None:
+            self._flush_timer.cancel()
+        t = threading.Timer(self._FLUSH_DELAY, self._flush)
+        t.daemon = True
+        self._flush_timer = t
+        t.start()
+
+    def _flush(self):
+        with self._lock:
+            if not self._dirty:
+                return
+            self._dirty = False
+            self._save_locked()
+
+    def flush(self):
+        """Force-write any coalesced updates now (and cancel the timer).
+
+        Called by tests and by shutdown paths so no update is left
+        pending."""
+        with self._lock:
+            if self._flush_timer is not None:
+                self._flush_timer.cancel()
+                self._flush_timer = None
+            if self._dirty:
+                self._dirty = False
+                self._save_locked()
 
     def remove(self, mid: str):
         with self._lock:
             self._data["models"].pop(mid, None)
+            self._dirty = False
             self._save_locked()
 
 

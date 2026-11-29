@@ -16,19 +16,9 @@ Planned approach
 from .base import ModelSource
 
 
-class _NotImplemented:
-    def __call__(self, *args, **kwargs):
-        raise NotImplementedError("torrent support is planned, not yet implemented")
-
-
+# D1 (Ponytail): the per-method `_NotImplemented()` shims are gone — the
+# ModelSource base class already raises NotImplementedError from every
+# method, so a planned-but-unimplemented source just doesn't override.
 class TorrentSource(ModelSource):
     name = "torrent"
     planned = True
-
-    resolve = _NotImplemented()
-    start_download = _NotImplemented()
-    start_update = _NotImplemented()
-    make_hot = _NotImplemented()
-    unhot = _NotImplemented()
-    start_delete = _NotImplemented()
-    record_size = _NotImplemented()

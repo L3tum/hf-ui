@@ -276,7 +276,7 @@ function toast(msg, isErr) {
 async function api(path, opts) {
   const r = await fetch(path, opts);
   let body = null;
-  try { body = await r.json(); } catch (e) { /* non-json */ }
+  try { body = await r.json(); } catch { /* non-json */ }
   return { status: r.status, body };
 }
 const post = (path, body) =>
@@ -285,8 +285,21 @@ const post = (path, body) =>
 
 // --------------------------------------------------------------- refresh
 let refreshing = false;  // HP-3: in-flight guard (no overlapping polls)
+// L-1: adaptive interval — 5 s while the payload changes (a job in
+// flight mutates status/message each step), backing off to 15 s once
+// consecutive polls return identical data (idle library). Resets to
+// 5 s on the first change.
+const POLL_ACTIVE_MS = 5000;
+const POLL_IDLE_MS = 15000;
+let pollMs = POLL_ACTIVE_MS;
+let pollTimer = null;
+function scheduleRefresh() {
+  if (pollTimer) clearTimeout(pollTimer);   // one chain only, even when
+  pollTimer = setTimeout(refresh, pollMs);  // user actions also call refresh()
+}
+
 async function refresh() {
-  if (document.hidden) return;   // HP-3: hidden tabs must not drive server-side walks
+  if (document.hidden) { scheduleRefresh(); return; }
   if (refreshing) return;
   refreshing = true;
   try {
@@ -299,11 +312,16 @@ async function refresh() {
       lastRenderKey = key;
       lastData = data;
       render();
+      pollMs = POLL_ACTIVE_MS;   // something changed -> poll fast again
+    } else {
+      pollMs = POLL_IDLE_MS;     // unchanged -> back off
     }
-  } catch (e) { /* server briefly unreachable; keep old data */ }
-  finally { refreshing = false; }
+  } catch { /* server briefly unreachable; keep old data */ }
+  finally {
+    refreshing = false;
+    scheduleRefresh();          // L-1: self-rescheduling, adaptive delay
+  }
 }
-setInterval(refresh, 5000);
 
 // --------------------------------------------------------------- render
 function srcBadge(m) {

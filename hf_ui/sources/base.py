@@ -3,6 +3,16 @@ import os
 import re
 
 
+def _is_strictly_inside(path: str, base_dirs) -> bool:
+    """True when `path` (resolved) is STRICTLY inside one of `base_dirs`
+    — never a base itself. Shared by is_safe_model_path() (this module)
+    and civitai._is_safe_civitai_dir() (Ponytail S2: the two containment
+    loops were byte-identical)."""
+    rp = os.path.realpath(path)
+    return any(rp.startswith(os.path.realpath(base) + os.sep)
+               for base in base_dirs)
+
+
 def is_safe_model_path(path: str) -> bool:
     """True when `path` (resolved) is STRICTLY inside MODEL_ROOT or
     HOT_MODEL_ROOT — never the root itself. Used to validate client-supplied
@@ -13,12 +23,7 @@ def is_safe_model_path(path: str) -> bool:
     """
     from .. import config
 
-    rp = os.path.realpath(path)
-    for base in (os.path.realpath(config.MODEL_ROOT),
-                 os.path.realpath(config.HOT_MODEL_ROOT)):
-        if rp.startswith(base + os.sep):
-            return True
-    return False
+    return _is_strictly_inside(path, (config.MODEL_ROOT, config.HOT_MODEL_ROOT))
 
 
 class ModelSource:

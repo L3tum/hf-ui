@@ -10,10 +10,10 @@
 #     published release it tags from the release tag name, pushes it plus
 #     :latest to the internal registry.
 #
-# No filter/e2e jobs (unlike doc-worker): the expensive e2e there is OCR
-# inference; hf-ui's CI analog (docker build) already happens inside the
-# publish job, so a separate path-filter + gated build job would add
-# nothing.
+# No path-filter jobs (unlike doc-worker's filter+gated e2e pair):
+# the expensive e2e there is OCR inference; hf-ui's analog is the
+# docker-image job below (build + boot + HTTP probe), which runs on
+# every push/PR/release without filters.
 #
 # Forgejo notes carried over from doc-worker:
 #   - No third-party actions (dorny/paths-filter et al. are not mirrored
@@ -47,15 +47,20 @@ jobs:
         with:
           python-version: "3.12"
 
-      # requirements-dev.txt = requirements.txt + pytest/respx/ruff
+      # requirements-dev.txt = requirements.txt + pytest/ruff/coverage
       # (all pinned), so this one step covers app deps + test tooling.
       - name: Install dependencies
         run: pip install -r requirements-dev.txt
 
       # The suite is offline by design (the sources' HTTP sessions are
       # monkeypatched where needed); no network or apt packages required.
-      - name: Run unit tests
-        run: python -m pytest -q tests/
+      # S-1: the same suite run is instrumented with coverage; the
+      # .coveragerc floor (fail_under=85) makes `coverage report` exit
+      # non-zero when coverage drops below the tripwire.
+      - name: Run unit tests (coverage gate)
+        run: |
+          python -m coverage run -m pytest -q tests/
+          python -m coverage report
 
       # ruff 0.16.1 comes from requirements-dev.txt (repo standard: zero
       # findings).
@@ -64,6 +69,43 @@ jobs:
 
       - name: Validate syntax
         run: python -m compileall -q hf_ui tests scripts
+
+  docker-image:
+    name: Build and smoke-run the Docker image
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # S-2: the `publish` job below only builds the image on non-GitHub
+      # (Forgejo) servers (github.server_url != 'https://github.com'), so
+      # on GitHub a broken Dockerfile / requirements.txt could merge to
+      # main undetected. This job builds the image and boots the
+      # container, then probes it over HTTP.
+      - name: Build image
+        run: docker build -t hf-ui:ci .
+
+      - name: Boot container + health probe
+        run: |
+          docker run -d --name hfui-ci -p 127.0.0.1:18080:8080 hf-ui:ci
+          for i in $(seq 1 30); do
+            if curl -sf http://127.0.0.1:18080/api/health; then
+              echo ""
+              echo "healthy after ${i}s"
+              exit 0
+            fi
+            sleep 1
+          done
+          docker logs hfui-ci
+          exit 1
+
+      - name: Functional probe (API serves, open-by-default warning logged)
+        run: |
+          curl -sf http://127.0.0.1:18080/api/models | grep -q '"models"'
+          docker logs hfui-ci | grep -q "running WITHOUT authentication"
+
+      - name: Teardown
+        if: always()
+        run: docker rm -f hfui-ci || true
 
   should-push:
     runs-on: ubuntu-latest
@@ -83,8 +125,10 @@ jobs:
   # Image name defaults to the lower-cased repo name: l3tum/hf-ui.
   # Tag on release = the release's tag name (e.g. v1.2.0); PUSH_LATEST
   # defaults to true. On non-release runs PUSH=false → build-only gate.
+  # docker-image gates this too: S-2 ensures the image builds + boots
+  # on every push/PR regardless of server.
   publish:
-    needs: [test, should-push]
+    needs: [test, should-push, docker-image]
     if: success() && github.server_url != 'https://github.com'
     uses: l3tum/reusable-workflows/.github/workflows/publish-forgejo.yml@main
     with:

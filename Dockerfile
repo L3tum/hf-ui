@@ -24,4 +24,11 @@ RUN printf '#!/bin/sh\nset -e\nexec uvicorn hf_ui.server:app --host 0.0.0.0 --po
 USER hfui
 
 EXPOSE 8080
+
+# /api/health is deliberately exempt from Basic auth (Arch Minor 8), so
+# this probe works without credentials. Without it, a credential-less
+# probe would read a healthy-but-authenticated app as down.
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+    CMD python -c "import os, urllib.request, sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:' + os.environ.get('HF_UI_PORT', '8080') + '/api/health', timeout=4).status == 200 else 1)"
+
 ENTRYPOINT ["/usr/local/bin/hf-ui-server"]

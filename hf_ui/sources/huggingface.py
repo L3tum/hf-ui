@@ -130,6 +130,16 @@ class HuggingFaceSource(ModelSource):
                     continue  # already present
                 rel = os.path.relpath(abs_target, hub_hot)
                 src = os.path.join(hub_cold, rel)
+                # L-NEW-3: the repair destination must stay inside the hot
+                # hub root. Benign today (the copy source must exist under
+                # the cold hub root), but if huggingface_hub's symlink
+                # materialization ever changes this becomes an
+                # arbitrary-file-write primitive reachable from make-hot.
+                if not os.path.realpath(abs_target).startswith(
+                        os.path.realpath(hub_hot) + os.sep):
+                    log.warning("hot cache: refusing blob repair outside "
+                                "hot hub: %s", abs_target)
+                    continue
                 if os.path.isfile(src):
                     os.makedirs(os.path.dirname(abs_target), exist_ok=True)
                     shutil.copy2(src, abs_target)
@@ -140,6 +150,10 @@ class HuggingFaceSource(ModelSource):
         if os.path.isdir(hot):
             shutil.rmtree(hot)
         record["hot"] = False
+        # Arch Minor 9: same bookkeeping as CivitaiSource.unhot — a stale
+        # hot_size_bytes would keep _enrich() re-walking the (removed)
+        # hot dir or show a ghost size.
+        record["hot_size_bytes"] = 0
 
     # -- delete -----------------------------------------------------------
 

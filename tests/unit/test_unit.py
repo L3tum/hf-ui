@@ -1,5 +1,7 @@
 """Unit tests for state, jobs, stats, and source helpers (no network)."""
 import os
+import tempfile
+import threading
 import time
 
 import pytest
@@ -26,8 +28,6 @@ def test_state_corrupt_file_is_backed_up():
 
 
 def test_state_upsert_update_remove_roundtrip():
-    import tempfile
-
     d = tempfile.mkdtemp()
     path = os.path.join(d, "state.json")
     store = state_mod.StateStore(path)
@@ -52,9 +52,8 @@ def test_new_record_has_schema_fields():
 
 
 # ---------------------------------------------------------------- jobs
-def test_job_runner_rejects_duplicate_running_key():
-    import threading
 
+def test_job_runner_rejects_duplicate_running_key():
     r = JobRunner(max_workers=1)
     gate = threading.Event()
     started = threading.Event()
@@ -72,17 +71,34 @@ def test_job_runner_rejects_duplicate_running_key():
     r.shutdown(wait=True)
 
 
-def test_job_runner_prunes_finished_futures():
+def test_job_runner_rejects_running_key_and_reuses_completed(monkeypatch):
+    """Behavioral contract of submit() (Tests N5: no white-box into
+    r._futures/r._lock): a running key is rejected (False); after the
+    job finishes the same key is submittable again (finished futures
+    are pruned on submit)."""
+
     r = JobRunner(max_workers=2)
-    for i in range(10):
-        assert r.submit(f"done-{i}", lambda: None) is True
-    time.sleep(0.2)
-    r.submit("trigger-prune", lambda: None)  # submit() prunes finished futures
-    time.sleep(0.2)
-    with r._lock:
-        assert not any(k.startswith("done-") for k in r._futures), \
-            f"finished futures should have been pruned: {list(r._futures)}"
-    r.shutdown(wait=True)
+    gate = threading.Event()
+
+    def blocked():
+        gate.wait(timeout=5)
+
+    try:
+        assert r.submit("k", blocked) is True
+        assert r.submit("k", blocked) is False, "running key must be rejected"
+        gate.set()
+        deadline = time.time() + 5
+        while time.time() < deadline and r.is_running("k"):
+            time.sleep(0.01)
+        assert not r.is_running("k")
+        # P1-6: no sleep needed here — submit() prunes finished futures
+        # under the lock, so once is_running() is False the key is
+        # guaranteed reusable.
+        assert r.submit("k", lambda: None) is True, \
+            "completed key must be reusable"
+    finally:
+        gate.set()
+        r.shutdown(wait=True)
 
 
 # ---------------------------------------------------------------- stats
@@ -97,7 +113,6 @@ def test_iso_value_handles_datetime_and_none():
 
 def test_civitai_record_size_is_cold_only():
     """H7 contract: record_size() must NOT double-count the hot copy."""
-    import tempfile
 
     cold = os.path.join(tempfile.mkdtemp(), "civitai")
     hot = os.path.join(tempfile.mkdtemp(), "civitai")
@@ -132,7 +147,6 @@ def test_repo_dir_name():
 
 def test_download_commit_sha_from_refs():
     # _downloaded_commit_sha(repo_id, result): refs/main read from cold cache
-    import tempfile
 
     fake_home = tempfile.mkdtemp()
     repo_dir = os.path.join(fake_home, "hub", repo_dir_name("org/x"))
@@ -151,7 +165,6 @@ def test_download_commit_sha_from_refs():
 def test_fix_shared_blob_links_repairs_outsider_symlinks():
     """make-hot must repair repo symlinks that resolve outside the repo dir
     (the Xet case: ../../blobs/73/<hash> -> <hot_home>/hub/blobs/73/<hash>)."""
-    import tempfile
 
     tmp = tempfile.mkdtemp()
     cold_home, hot_home = os.path.join(tmp, "cold"), os.path.join(tmp, "hot")
@@ -237,19 +250,19 @@ def test_update_check_flags_new_version(monkeypatch):
     rec = state_mod.new_record(id="org--x", source="huggingface",
                                name="org/x", repo_id="org/x",
                                remote_sha="0" * 40)
-    import tempfile
 
     path = os.path.join(tempfile.mkdtemp(), "s.json")
     monkeypatch.setattr(config, "STATE_FILE", path)
     # force a fresh store bound to the temp path
-    import hf_ui.state as s_mod
-    s_mod._store = state_mod.StateStore(path)
-    s_mod.store().upsert(rec)
-    stats.check_record(rec)
-    db = s_mod.store().get("org--x")
-    assert db["update_available"] is True
-    assert db["last_update_check"], "successful check must stamp the throttle"
-    s_mod._store = None
+    state_mod._store = state_mod.StateStore(path)
+    try:
+        state_mod.store().upsert(rec)
+        stats.check_record(rec)
+        db = state_mod.store().get("org--x")
+        assert db["update_available"] is True
+        assert db["last_update_check"], "successful check must stamp the throttle"
+    finally:
+        state_mod._store = None   # Tests P2-1: reset must survive an assertion failure
 
 
 def test_update_check_network_failure_marks_unknown(monkeypatch):
@@ -280,7 +293,6 @@ def test_check_all_throttle_and_force(monkeypatch):
     calls = []
     monkeypatch.setattr(stats, "check_record", lambda rec: calls.append(rec["id"]))
 
-    import tempfile
 
     path = os.path.join(tempfile.mkdtemp(), "s.json")
     import hf_ui.state as s_mod
@@ -337,9 +349,10 @@ def test_sanitize_filename_rejects_degenerate_names():
 
 # ---------------------------------------------------------------- _scrub (Security L-4 / Tests B1)
 
-def test_scrub_replaces_paths_and_civitai_key(monkeypatch):
+def test_scrub_replaces_paths_and_secrets(monkeypatch):
     """_scrub() is pure string scrubbing — pin the contract: known paths
-    become $VAR names, the Civitai API key never survives."""
+    become $VAR names, the Civitai API key and the HF token never
+    survive (L-NEW-5)."""
     from hf_ui import config
     from hf_ui.server import _scrub
 
@@ -358,13 +371,21 @@ def test_scrub_replaces_paths_and_civitai_key(monkeypatch):
     monkeypatch.setattr(config, "CIVITAI_API_KEY", "")
     assert _scrub("token=sekrit-token-123") == "token=sekrit-token-123"
 
+    # L-NEW-5: HF token gets the same treatment (it can leak into HF Hub
+    # error messages/URLs just like the Civitai key):
+    monkeypatch.setattr(config, "HF_TOKEN", "hf_sekrit_456")
+    out = _scrub("401 Client Error: Authorization: Bearer hf_sekrit_456")
+    assert "hf_sekrit_456" not in out
+    assert "[REDACTED]" in out
+    monkeypatch.setattr(config, "HF_TOKEN", "")
+    assert _scrub("Bearer hf_sekrit_456") == "Bearer hf_sekrit_456"
+
 
 # ---------------------------------------------------------------- job wrappers (Tests B3)
 
 def test_job_download_drops_result_when_record_removed_mid_job(monkeypatch):
     """If the record is removed mid-job the wrapper must NOT resurrect a
     stale copy (regression would bring deleted records back to life)."""
-    import tempfile
 
     import hf_ui.state as s_mod
     from hf_ui import server
@@ -393,7 +414,6 @@ def test_job_download_drops_result_when_record_removed_mid_job(monkeypatch):
 def test_job_download_persists_error_status_on_failure(monkeypatch):
     """A failed download must leave the record recoverable (status=error,
     not stuck busy) — the CRIT-2-style permanent-deadlock regression."""
-    import tempfile
 
     import hf_ui.state as s_mod
     from hf_ui import server

@@ -35,14 +35,27 @@ def client():
 
 @pytest.fixture(autouse=True)
 def _clean_state():
-    """Start each test with an empty state file."""
+    """Start each test with an empty state file AND empty model roots.
+
+    P2-2: previously the session-wide model roots persisted across
+    tests, so a model directory created by one test could be visible to
+    the next (discover(), size walks, cleanup assertions). Wiping both
+    roots per test enforces the independence every test should have.
+    """
     from hf_ui import state as state_mod
 
     store = state_mod.store()
+    # L-2/L-5: resolve any pending coalesced write from a previous test
+    # BEFORE the wipe — otherwise its timer could re-create the state
+    # file we are about to remove, mid-next-test.
+    store.flush()
     path = config.STATE_FILE
     if os.path.exists(path):
         os.remove(path)
     store.load()
+    for root in (config.MODEL_ROOT, config.HOT_MODEL_ROOT):
+        shutil.rmtree(root, ignore_errors=True)
+        os.makedirs(root, exist_ok=True)
     yield
 
 

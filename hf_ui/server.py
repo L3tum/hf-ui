@@ -7,6 +7,7 @@ import logging
 import os
 import re
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from datetime import datetime
 
@@ -24,13 +25,19 @@ logging.basicConfig(level=logging.INFO,
                     format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 log = logging.getLogger("hf_ui.server")
 
+# Truncation caps for persisted/returned error strings (named so the
+# magic [:500]/[:300] slices have a single owner — Linting N2).
+ERR_MESSAGE_MAX = 500   # state.json `message`/`error` fields
+ERR_RESPONSE_MAX = 300  # HTTP 400 response `error` fields
+
 # Statuses in which a record's files are being mutated; destructive or
 # conflicting operations refuse to run while one of these is active (H5).
 # ("pending" counts as busy for the 409 guard even though no job runs yet.)
 BUSY_STATUSES = {"pending", "downloading", "updating", "making_hot", "deleting"}
 
-# Statuses in which files are actively being written — check-all skips these.
-MUTATING_STATUSES = {"downloading", "updating", "making_hot", "deleting"}
+# Statuses in which files are actively being written — check-all skips
+# these (N4: derived from BUSY_STATUSES so the two lists cannot drift).
+MUTATING_STATUSES = BUSY_STATUSES - {"pending"}
 
 if not (config.HF_UI_USERNAME and config.HF_UI_PASSWORD):
     log.warning(
@@ -61,27 +68,105 @@ def _reconcile_interrupted_jobs():
 
 
 def _clean_stale_part_files():
-    """Remove *.part files left by an interrupted Civitai download.
+    """Remove *.part files (and their .part.meta resume sidecars) left by
+    an interrupted Civitai download.
 
-    Civitai downloads stream to <dest>.part then os.replace(); at startup no
-    job is running, so any .part file is from a dead process.
+    Civitai downloads stream to <dest>.part then os.replace(); at startup
+    no job is running, so any .part file is from a dead process. Keeping
+    the partial file across a restart would let a stale byte-prefix from
+    a DIFFERENT server lifetime poison a resumed download, so we clean
+    both at boot (resume only works within one server lifetime).
     """
     if not os.path.isdir(config.CIVITAI_DIR_COLD):
         return
     for part in glob.glob(os.path.join(config.CIVITAI_DIR_COLD, "*", "*.part")):
+        for p in (part, part + ".meta"):
+            with contextlib.suppress(OSError):
+                os.unlink(p)
+                log.info("removed stale partial download: %s", p)
+
+
+def _clean_stale_state_tmp():
+    """F8: `.state-*.tmp` are the temp files of atomic state writes; they
+    only survive a SIGKILL between write and rename. At startup no write
+    is in flight, so any leftover is garbage from a dead process."""
+    d = os.path.dirname(config.STATE_FILE)
+    if not os.path.isdir(d):
+        return
+    for tmp in glob.glob(os.path.join(d, ".state-*.tmp")):
         with contextlib.suppress(OSError):
-            os.unlink(part)
-            log.info("removed stale partial download: %s", part)
+            os.unlink(tmp)
+            log.info("removed stale state temp file: %s", tmp)
+
+
+def _gc_orphaned_hot_blobs():
+    """Arch Minor 1: unhot/delete remove the hot repo dir but leave the
+    shared content-addressed blobs under $HF_HOME_HOT/hub/blobs/ — a slow
+    disk leak. GC pass at startup: keep every blob still referenced by a
+    symlink inside a live hot repo, delete the rest. Conservative on
+    purpose: files only, only inside hub/blobs/, only when positively
+    unreferenced (symlink targets resolve with realpath)."""
+    hub = os.path.join(config.HF_HOME_HOT, "hub")
+    blobs_root = os.path.join(hub, "blobs")
+    if not os.path.isdir(blobs_root):
+        return
+    blobs_real = os.path.realpath(blobs_root)
+    referenced = set()
+    for entry in os.listdir(hub):
+        repo_path = os.path.join(hub, entry)
+        if not entry.startswith("models--") or not os.path.isdir(repo_path):
+            continue
+        for root, _dirs, files in os.walk(repo_path):
+            for f in files:
+                p = os.path.join(root, f)
+                if not os.path.islink(p):
+                    continue
+                tgt = os.path.realpath(p)
+                if tgt.startswith(blobs_real + os.sep):
+                    referenced.add(tgt)
+    removed = 0
+    for root, _dirs, files in os.walk(blobs_root):
+        for f in files:
+            p = os.path.join(root, f)
+            if os.path.islink(p) or not os.path.isfile(p):
+                continue
+            if os.path.realpath(p) not in referenced:
+                with contextlib.suppress(OSError):
+                    os.unlink(p)
+                    removed += 1
+    if removed:
+        log.info("GC: removed %d orphaned blob(s) from %s", removed, blobs_root)
 
 
 @asynccontextmanager
 async def _lifespan(_app):
     _reconcile_interrupted_jobs()
     _clean_stale_part_files()
+    _clean_stale_state_tmp()
+    _gc_orphaned_hot_blobs()
+    runner.reset()   # respawn workers a previous lifespan cycle tore down (tests)
     yield
+    # F2 / Arch M3: explicit shutdown path. Log anything in flight, stop
+    # accepting new jobs, and do NOT wait out multi-hour downloads: the
+    # pool workers are daemon threads (see jobs.py), so the process exits
+    # promptly and `docker stop` no longer pays the full stop-timeout.
+    # Interrupted records are reconciled to `error` on next startup.
+    in_flight = runner.running_keys()
+    if in_flight:
+        log.warning("shutting down with %d in-flight job(s): %s "
+                    "(records will be marked `error` on next startup)",
+                    len(in_flight), in_flight)
+    # L-2/L-5: write any coalesced (flush=False) updates before exit so
+    # progress messages / size re-measures are not lost on shutdown.
+    state_mod.store().flush()
+    runner.shutdown(wait=False)
 
 
-app = FastAPI(title="hf-ui", lifespan=_lifespan)
+app = FastAPI(title="hf-ui", lifespan=_lifespan,
+              # L-NEW-1: the interactive API docs / OpenAPI schema would be
+              # a click-playground for the destructive endpoints in open
+              # mode; the README documents the API.
+              docs_url=None, redoc_url=None, openapi_url=None)
 runner = jobs.JobRunner(max_workers=2)
 
 STATIC_DIR = os.path.join(os.path.dirname(__file__), "static")
@@ -97,6 +182,11 @@ async def _auth_middleware(request, call_next):
     request so config changes (tests) take effect immediately; the cost
     is a base64 encode of a short string.
     """
+    # Arch Minor 8: /api/health is exempt from auth — it exposes nothing
+    # sensitive ({"ok": true}) and credential-less probes (Dockerfile
+    # HEALTHCHECK, orchestrators) must read a healthy app as up.
+    if request.url.path == "/api/health":
+        return await call_next(request)
     if config.HF_UI_USERNAME and config.HF_UI_PASSWORD:
         try:
             expected = "Basic " + base64.b64encode(
@@ -109,9 +199,29 @@ async def _auth_middleware(request, call_next):
         if not ok:
             return JSONResponse(
                 status_code=401,
-                content={"detail": "authentication required"},
+                content={"error": "authentication required"},
                 headers={"WWW-Authenticate": 'Basic realm="hf-ui"'},
             )
+    return await call_next(request)
+
+
+MAX_BODY_BYTES = 1024 * 1024   # L-NEW-6: every legitimate body is tiny JSON
+
+
+@app.middleware("http")
+async def _body_size_middleware(request, call_next):
+    """L-NEW-6: FastAPI has no built-in request-body size limit. A
+    credential-less (open-mode) client could otherwise pin an anyio
+    worker by uploading a multi-GB body — amplifying the accepted DoS
+    class. All real bodies here are a few hundred bytes; cap at 1 MB.
+    (Content-Length only; chunked bodies without a length header are
+    rare from browsers and remain subject to the accepted-LAN trust.)"""
+    length = request.headers.get("content-length", "")
+    if length.isdigit() and int(length) > MAX_BODY_BYTES:
+        return JSONResponse(
+            status_code=413,
+            content={"error": "request body too large"},
+        )
     return await call_next(request)
 
 
@@ -131,6 +241,10 @@ including token=...)."""
             msg = msg.replace(path, var)
     if config.CIVITAI_API_KEY:
         msg = msg.replace(config.CIVITAI_API_KEY, "[REDACTED]")
+    # L-NEW-5: the HF token gets the same treatment (it can leak into
+    # HF Hub error URLs/messages just like the Civitai key).
+    if config.HF_TOKEN:
+        msg = msg.replace(config.HF_TOKEN, "[REDACTED]")
     return msg
 
 
@@ -172,6 +286,27 @@ def _apply_job_changes(record_id: str, before: dict, after: dict):
         st.update(record_id, **changed)
 
 
+def _persist_job_success(record_id: str, record: dict, extra: dict | None = None):
+    """Persist the job's terminal state explicitly (F1).
+
+    The status/message a job settles to ("done" + cleared message) can be
+    EQUAL to the pre-job snapshot values — e.g. an update on an already-
+    done record, where before.status == after.status == "done" — so
+    `_apply_job_changes()`' delta drops them while the store still holds
+    the transient status ("updating"/"making_hot") written at job start.
+    Without this write the record would sit busy forever (409 on
+    DELETE/UPDATE/MAKE-HOT/check until a restart).
+    """
+    st = state_mod.store()
+    if st.get(record_id) is None:
+        return  # removed mid-job — nothing to settle
+    fields = {"status": "done", "message": record.get("message", ""),
+              "error": None}
+    if extra:
+        fields.update(extra)
+    st.update(record_id, **fields)
+
+
 def _job_download(record_id: str, updating: bool = False):
     st = state_mod.store()
     record = st.get(record_id)
@@ -179,23 +314,37 @@ def _job_download(record_id: str, updating: bool = False):
         log.warning("%s: record gone before job start", record_id)
         return
     label = record.get("repo_id") or record.get("name") or record_id
-    src = get_source(record["source"])
+    # F10: get_source() inside the try — an unknown source value (e.g. in a
+    # hand-edited state.json) must end in status="error", not silently
+    # leave the record "pending"/busy forever.
     status = "updating" if updating else "downloading"
     st.update(record_id, status=status, message=f"{status}...", error=None)
     before = dict(record)
     try:
+        src = get_source(record["source"])
         if updating:
             src.start_update(record)
         else:
             src.start_download(record)
         _apply_job_changes(record_id, before, record)
+        # F1: explicitly persist the terminal status/message (see above).
+        # F5: a successful update has by definition caught the record up
+        # to date — clear the "new version" badge it was driven by.
+        _persist_job_success(
+            record_id, record,
+            {"update_available": False} if updating else None)
         _persist_sizes(record_id)
         log.info("%s: %s done", label, status)
     except Exception as e:
         log.exception("%s: %s failed", label, status)
         if st.get(record_id) is not None:
             st.update(record_id, status="error",
-                      message=_scrub(e)[:500], error=_scrub(e)[:500])
+                      message=_scrub(e)[:ERR_MESSAGE_MAX],
+                      error=_scrub(e)[:ERR_MESSAGE_MAX])
+        # Perf M-1 / Arch M1: persist the (partial) size on the failure
+        # path too — otherwise size_bytes stays None and every 5 s poll
+        # re-walks the model directory forever.
+        _persist_sizes(record_id)
 
 
 def _job_make_hot(record_id: str):
@@ -204,20 +353,24 @@ def _job_make_hot(record_id: str):
     if not record:
         return
     label = record.get("repo_id") or record.get("name") or record_id
-    src = get_source(record["source"])
+    # F10: get_source() inside the try (same rationale as _job_download).
     st.update(record_id, status="making_hot", message="making hot...", error=None)
     before = dict(record)
     try:
+        src = get_source(record["source"])
         src.make_hot(record)
         _apply_job_changes(record_id, before, record)
+        # F1: explicitly persist the terminal status/message.
+        _persist_job_success(record_id, record)
         _persist_sizes(record_id)
         log.info("%s: make-hot done", label)
     except Exception as e:
         log.exception("%s: make-hot failed", label)
         if st.get(record_id) is not None:
             st.update(record_id, status="error",
-                      message=f"make hot failed: {_scrub(e)}"[:500],
-                      error=_scrub(e)[:500])
+                      message=f"make hot failed: {_scrub(e)}"[:ERR_MESSAGE_MAX],
+                      error=_scrub(e)[:ERR_MESSAGE_MAX])
+        _persist_sizes(record_id)   # Perf M-1 / Arch M1
 
 
 def _job_delete(record_id: str):
@@ -249,9 +402,13 @@ def _job_check_all(force: bool = False):
     are being mutated), checks fan out to a bounded pool instead of
     sequentially pinning one of the two job-pool workers, and the shared
     HfApi client comes from stats._hf_api().
-    """
-    from concurrent.futures import ThreadPoolExecutor
 
+    Note (Perf M-2 / Arch Minor 7): this job holds ONE of the two
+    job-pool workers while the nested 4-thread pool runs, with
+    linearly-scaling worst-case duration. At LAN scale (a few dozen
+    models, 6 h throttle) this is accepted; move it to a dedicated
+    executor if the library grows.
+    """
     st = state_mod.store()
     now = time.time()
     due = []
@@ -271,6 +428,7 @@ def _job_check_all(force: bool = False):
         due.append(dict(rec))
     checked = 0
     if due:
+        # (import moved to module top — Linting N4)
         with ThreadPoolExecutor(max_workers=4, thread_name_prefix="check") as pool:
             for fut in [pool.submit(stats.check_record, r) for r in due]:
                 try:
@@ -336,7 +494,7 @@ def _enrich(record: dict) -> dict:
     return out
 
 
-def _discover(tracked_repo_ids: set, tracked_civitai_dirs: set) -> list:
+def _discover(tracked_repo_ids: set, tracked_civitai_dirs: set) -> list[dict]:
     """Models present on disk but not tracked in state."""
     discovered = []
     hub_cold = os.path.join(config.HF_HOME_COLD, "hub")
@@ -379,9 +537,36 @@ def _discover(tracked_repo_ids: set, tracked_civitai_dirs: set) -> list:
 # Routes
 # ---------------------------------------------------------------------------
 
+def _reserved_model_paths() -> list[str]:
+    """hf-ui's own infrastructure sub-paths under the managed roots.
+
+    L-NEW-2: a model's `local_dir` must never resolve into these — a
+    malicious repo's file names could otherwise scatter files into the
+    state dir / civitai root (latent write primitive)."""
+    return [config.CIVITAI_DIR_COLD,            # $MODEL_ROOT/civitai
+            os.path.dirname(config.STATE_FILE), # $MODEL_ROOT/.hf-ui
+            config.HF_HOME_COLD]                # cold HF cache (default under $MODEL_ROOT)
+
+
+def _is_reserved_model_path(path: str) -> bool:
+    rp = os.path.realpath(path)
+    for base in _reserved_model_paths():
+        base = os.path.realpath(base)
+        if rp == base or rp.startswith(base + os.sep):
+            return True
+    return False
+
+
 @app.get("/")
 def index():
-    return FileResponse(os.path.join(STATIC_DIR, "index.html"))
+    # L-NEW-7: clickjacking overlay on the static UI (open mode); the UI
+    # has no external assets, so the CSP only whitelists self + inline.
+    return FileResponse(os.path.join(STATIC_DIR, "index.html"),
+                        headers={"X-Frame-Options": "DENY",
+                                 "Content-Security-Policy":
+                                     "default-src 'self'; "
+                                     "script-src 'unsafe-inline'; "
+                                     "style-src 'unsafe-inline'"})
 
 
 @app.get("/api/health")
@@ -421,6 +606,13 @@ def add_model(req: AddModelRequest):
             content={"error": "local_dir must resolve to a path under "
                               "$MODEL_ROOT or $HOT_MODEL_ROOT"},
         )
+    if local_dir and _is_reserved_model_path(local_dir):
+        # L-NEW-2: reserved infrastructure sub-paths are not model dirs.
+        return JSONResponse(
+            status_code=400,
+            content={"error": "local_dir must not be under hf-ui's own "
+                              "state/civitai/cache sub-paths"},
+        )
 
     name = (req.name or "").strip()
     if not name:
@@ -432,10 +624,13 @@ def add_model(req: AddModelRequest):
         return JSONResponse(status_code=409, content={"candidates": e.candidates})
     except requests.RequestException as e:
         log.warning("resolve failed (remote): %s", e)
-        return JSONResponse(status_code=400,
-                            content={"error": _scrub(f"remote lookup failed: {e}")[:300]})
-    except (ValueError, RuntimeError) as e:
-        return JSONResponse(status_code=400, content={"error": _scrub(str(e))[:300]})
+        return JSONResponse(
+            status_code=400,
+            content={"error": _scrub(f"remote lookup failed: {e}")[:ERR_RESPONSE_MAX]})
+    except (ValueError, RuntimeError, KeyError) as e:
+        # F6: KeyError = malformed upstream response (e.g. Civitai JSON
+        # missing `id`) -> clean 400, not a 500.
+        return JSONResponse(status_code=400, content={"error": _scrub(str(e))[:ERR_RESPONSE_MAX]})
 
     st = state_mod.store()
     if req.source == "huggingface":
@@ -555,6 +750,14 @@ class ImportRequest(BaseModel):
 
 @app.post("/api/discovered/import")
 def import_discovered(req: ImportRequest):
+    """Track an existing on-disk model without downloading.
+
+    For Civitai dirs this makes a best-effort remote metadata fetch
+    (F4) so the imported record settles: without a recorded
+    `civitai_version_id` the update badge stays "?" forever, and without
+    a recorded `files` list every remote primary file counts as
+    "unrecorded" -> permanent false "new version" badge.
+    """
     st = state_mod.store()
     if req.source == "huggingface":
         if not req.repo_id or "/" not in req.repo_id:
@@ -609,6 +812,34 @@ def import_discovered(req: ImportRequest):
             civitai_model_id=model_id, civitai_dir=model_dir,
             status="done", message="imported (pre-existing model)",
         )
+        # F4: settle the record — record the remote version + files so
+        # update checks work and no permanent false "new version" badge.
+        # Best-effort: an import must not fail on a network blip, so a
+        # fetch failure keeps the (unresolved) record and the first
+        # successful update check settles it instead.
+        if model_id is not None:
+            try:
+                src = get_source(req.source)
+                model = src._fetch_model(model_id)
+                version = src._latest_version(model)
+                rec["civitai_version_id"] = version["id"]
+                rec["remote_version_updated_at"] = version.get("updatedAt")
+                rec["publish_date"] = (model.get("createdAt")
+                                       or version.get("publishedAt"))
+                # size/sha from the API (same baseline download uses), so
+                # the first update check compares equal values and does
+                # not flag a false positive from API sizeKB rounding.
+                rec["files"] = [
+                    {"name": f.get("name"),
+                     "api_name": f.get("name"),
+                     "size_bytes": int(round((f.get("sizeKB") or 0) * 1024)),
+                     "sha256": (f.get("hashes") or {}).get("SHA256") or None}
+                    for f in src._version_files(version)
+                ]
+            except Exception as e:
+                log.warning("%s: remote metadata fetch failed at import "
+                            "(%s); record settles on the first update check",
+                            model_dir, _scrub(e))
         rec["size_bytes"] = stats.record_size(rec)
         st.upsert(rec)
         log.info("imported discovered Civitai model dir: %s", model_dir)

@@ -1,6 +1,7 @@
 # The hf-ui service — ready to paste into your compose file.
 #
-# First build + push the image (or use a CI-published release tag):
+# First build + push the image (or use a CI-published release tag —
+# adjust the tag below to match your build):
 #   docker build -t registry.mortimer.website/l3tum/hf-ui:1.1.0 .
 #   docker push registry.mortimer.website/l3tum/hf-ui:1.1.0
 
@@ -9,7 +10,7 @@ services:
     image: registry.mortimer.website/l3tum/hf-ui:1.1.0   # image with the UI baked in (build from this repo, or a CI-published release tag)
     container_name: hf-ui
     ports:
-      - "8080:8080"
+      - "8080:8080"   # operator-only use: bind "127.0.0.1:8080:8080" instead (L-NEW-8)
     deploy:
       resources:
         limits:

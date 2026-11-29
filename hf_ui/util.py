@@ -11,18 +11,36 @@ from datetime import datetime
 
 
 def dir_size(path: str) -> int:
-    """Sum of regular-file sizes under `path` (0 when missing/unreadable)."""
+    """Sum of regular-file sizes under `path` (0 when missing/unreadable).
+
+    Perf L-3: one syscall per file via os.scandir/entry.stat() plus
+    (st_dev, st_ino) dedup so hardlinked files count once — the same
+    treatment `stats.hf_repo_size` got in Perf F2."""
     total = 0
     if not path or not os.path.isdir(path):
         return 0
-    for root, _dirs, files in os.walk(path):
-        for f in files:
-            p = os.path.join(root, f)
+    seen = set()
+    stack = [path]
+    while stack:
+        try:
+            entries = list(os.scandir(stack.pop()))
+        except OSError:
+            continue
+        for entry in entries:
             try:
-                if os.path.isfile(p):
-                    total += os.path.getsize(p)
+                if entry.is_dir(follow_symlinks=False):
+                    stack.append(entry.path)
+                    continue
+                if not entry.is_file(follow_symlinks=True):
+                    continue
+                st = entry.stat()   # follows symlinks (model blob links)
             except OSError:
-                pass
+                continue
+            key = (st.st_dev, st.st_ino)
+            if key in seen:
+                continue
+            seen.add(key)
+            total += st.st_size
     return total
 
 

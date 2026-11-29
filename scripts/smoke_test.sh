@@ -259,23 +259,24 @@ nrec=$(curl -s "$BASE_URL/api/models" | jget "print(len(d.get('models',[])))")
 [ "$nrec" = "0" ] && pass "6. state.json has 0 records" || fail "6. state.json has 0 records (got $nrec)"
 
 # ---------------- step 7: torrent -> 400 planned ----------------
-tcode=$(curl -s -o /tmp/torrent_resp.json -w "%{http_code}" -X POST "$BASE_URL/api/models" \
+tcode=$(curl -s -o "$TEST_ROOT/torrent_resp.json" -w "%{http_code}" -X POST "$BASE_URL/api/models" \
   -H 'Content-Type: application/json' -d '{"source":"torrent","name":"anything.torrent"}')
-grep -q "planned" /tmp/torrent_resp.json && [ "$tcode" = "400" ] \
+grep -q "planned" "$TEST_ROOT/torrent_resp.json" && [ "$tcode" = "400" ] \
   && pass "7. torrent source -> 400 'planned'" \
-  || fail "7. torrent source -> 400 'planned' (got $tcode: $(cat /tmp/torrent_resp.json))"
+  || fail "7. torrent source -> 400 'planned' (got $tcode: $(cat "$TEST_ROOT/torrent_resp.json"))"
 
 # ---------------- step 8: fresh server start ----------------
 stop_server
 sleep 2
 echo "=== restarting server fresh ==="
 start_server
-mcode=$(curl -s -o /tmp/models_resp.json -w "%{http_code}" "$BASE_URL/api/models")
-[ "$mcode" = "200" ] && python3 -c "import json; json.load(open('/tmp/models_resp.json'))" 2>/dev/null \
+mcode=$(curl -s -o "$TEST_ROOT/models_resp.json" -w "%{http_code}" "$BASE_URL/api/models")
+[ "$mcode" = "200" ] && python3 -c "import json; json.load(open('$TEST_ROOT/models_resp.json'))" 2>/dev/null \
   && pass "8. fresh server: GET /api/models -> 200 valid JSON" \
   || fail "8. fresh server: GET /api/models -> 200 valid JSON (got $mcode)"
 
 echo
 echo "=== SUMMARY: $PASS passed, $FAIL failed ==="
-[ "$FAIL" -eq 0 ] || exit 1
-echo "ALL PASS"
+[ "$FAIL" -eq 0 ] || { echo "(leaving $TEST_ROOT for debugging)"; exit 1; }
+rm -rf "$TEST_ROOT"   # N7: no /tmp leak on success
+ echo "ALL PASS"
