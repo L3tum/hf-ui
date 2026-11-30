@@ -38,8 +38,6 @@ class ModelSource:
     and sets status="error" if the function raised.
     """
 
-    name = ""
-
     def resolve(self, name, local_dir=None, include=None) -> dict:
         """Resolve a user-supplied name to record metadata.
 
@@ -82,6 +80,11 @@ CIVITAI_BASES = {
     "civitai.com": "https://civitai.com",
     "civitai.red": "https://civitai.red",
 }
+
+
+def repo_dir_name(repo_id: str) -> str:
+    """HF cache layout name for a repo id ('org/repo' -> 'models--org--repo')."""
+    return "models--" + repo_id.replace("/", "--")
 
 
 def slugify(name: str) -> str:

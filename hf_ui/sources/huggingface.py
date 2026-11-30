@@ -7,15 +7,11 @@ import shutil
 
 from .. import config, state, stats
 from ..util import dir_size, iso_value
-from .base import ModelSource, is_safe_model_path
+from .base import ModelSource, is_safe_model_path, repo_dir_name
 
 log = logging.getLogger("hf_ui.huggingface")
 
 _SHA_RE = re.compile(r"^[0-9a-f]{40}$")
-
-
-def repo_dir_name(repo_id: str) -> str:
-    return "models--" + repo_id.replace("/", "--")
 
 
 def _downloaded_commit_sha(repo_id: str, result) -> str | None:
@@ -33,7 +29,6 @@ def _downloaded_commit_sha(repo_id: str, result) -> str | None:
 
 
 class HuggingFaceSource(ModelSource):
-    name = "huggingface"
 
     # -- resolution ------------------------------------------------------
 
@@ -50,12 +45,19 @@ class HuggingFaceSource(ModelSource):
         from huggingface_hub import HfApi, snapshot_download
 
         repo_id = record["repo_id"]
+        local_dir = record.get("local_dir") or None
+        if local_dir and not is_safe_model_path(local_dir):
+            # L-3: the add-route validated this once; re-check at download
+            # time so a record written/imported with a poisoned local_dir
+            # cannot bypass the route check.
+            raise RuntimeError(f"local_dir {local_dir} is not inside a "
+                               "managed root")
         log.info("%s: starting snapshot_download (local_dir=%s include=%s)",
-                 repo_id, record.get("local_dir"), record.get("include"))
+                 repo_id, local_dir, record.get("include"))
         result = snapshot_download(
             repo_id=repo_id,
             token=config.HF_TOKEN or None,
-            local_dir=record.get("local_dir") or None,
+            local_dir=local_dir,
             allow_patterns=record.get("include") or None,
         )
         info_sha = None

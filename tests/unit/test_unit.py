@@ -64,7 +64,7 @@ def test_job_runner_rejects_duplicate_running_key():
 
     assert r.submit("k", work) is True
     started.wait(timeout=5)
-    assert r.is_running("k")
+    assert "k" in r.running_keys()
     assert r.submit("k", work) is False      # busy -> skip
     assert r.submit("other", work) is True   # different key -> ok
     gate.set()
@@ -88,17 +88,26 @@ def test_job_runner_rejects_running_key_and_reuses_completed(monkeypatch):
         assert r.submit("k", blocked) is False, "running key must be rejected"
         gate.set()
         deadline = time.time() + 5
-        while time.time() < deadline and r.is_running("k"):
+        while time.time() < deadline and "k" in r.running_keys():
             time.sleep(0.01)
-        assert not r.is_running("k")
+        assert "k" not in r.running_keys()
         # P1-6: no sleep needed here — submit() prunes finished futures
-        # under the lock, so once is_running() is False the key is
+        # under the lock, so once the key is out of running_keys() it is
         # guaranteed reusable.
         assert r.submit("k", lambda: None) is True, \
             "completed key must be reusable"
     finally:
         gate.set()
         r.shutdown(wait=True)
+
+
+def test_job_runner_submit_after_shutdown_refused():
+    """Submit on a shut-down runner returns False (Arch m6 tests
+    rely on this refusal path)."""
+    from hf_ui.jobs import JobRunner
+    r = JobRunner(max_workers=1)
+    r.shutdown(wait=True)
+    assert r.submit("k-dead", lambda: None) is False
 
 
 # ---------------------------------------------------------------- stats
@@ -125,7 +134,7 @@ def test_civitai_record_size_is_cold_only():
     old_cold, old_hot = config.CIVITAI_DIR_COLD, config.CIVITAI_DIR_HOT
     try:
         config.CIVITAI_DIR_COLD, config.CIVITAI_DIR_HOT = cold, hot
-        src = CivitaiSource("https://civitai.com", "civitai.com")
+        src = CivitaiSource("https://civitai.com")
         rec = state_mod.new_record(id="civitai-55-size-test", source="civitai.com",
                                    name="size-test", civitai_dir=model_dir, hot=True)
         assert src.record_size(rec) == 1000, "must count cold bytes only"
@@ -195,9 +204,40 @@ def test_fix_shared_blob_links_repairs_outsider_symlinks():
         config.HF_HOME_COLD, config.HF_HOME_HOT = old_cold, old_hot
 
 
+def test_fix_shared_blob_links_refuses_outside_hot_hub(caplog):
+    """L-NEW-3 refusal branch: a symlink resolving OUTSIDE the hot hub
+    root is refused — logged warning, no repair performed, no exception
+    (the link stays dangling)."""
+    import logging
+
+    tmp = tempfile.mkdtemp()
+    cold_home, hot_home = os.path.join(tmp, "cold"), os.path.join(tmp, "hot")
+    hub_hot = os.path.join(hot_home, "hub")
+    hot_repo = os.path.join(hub_hot, "models--org--y")
+    os.makedirs(os.path.join(hot_repo, "snapshots", "abc"))
+    # Target resolves outside the hot hub root AND does not exist, so the
+    # L-NEW-3 guard (not the early "already present" exit) is exercised.
+    outside_target = os.path.join(tmp, "outside", "evil.bin")
+    link = os.path.join(hot_repo, "snapshots", "abc", "model.safetensors")
+    os.symlink(os.path.relpath(outside_target, os.path.dirname(link)), link)
+
+    old_cold, old_hot = config.HF_HOME_COLD, config.HF_HOME_HOT
+    try:
+        config.HF_HOME_COLD, config.HF_HOME_HOT = cold_home, hot_home
+        src = HuggingFaceSource()
+        with caplog.at_level(logging.WARNING, logger="hf_ui.huggingface"):
+            src._fix_shared_blob_links(hot_repo)   # must not raise
+        assert any("refusing blob repair outside" in m for m in caplog.messages), \
+            "L-NEW-3: the refusal must be logged"
+        assert not os.path.exists(link), "refused target must not be created"
+        assert not os.path.isfile(outside_target)
+    finally:
+        config.HF_HOME_COLD, config.HF_HOME_HOT = old_cold, old_hot
+
+
 def test_unhot_with_unsafe_path_raises():
     """C1 guard: an attacker-recorded civitai_dir='..' must be refused."""
-    src = CivitaiSource("https://civitai.com", "civitai.com")
+    src = CivitaiSource("https://civitai.com")
     rec = state_mod.new_record(id="civitai-unknown-..", source="civitai.com",
                                name="..", civitai_dir="..")
     with pytest.raises(RuntimeError, match="unsafe"):

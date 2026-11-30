@@ -29,6 +29,16 @@ def test_resolve_rejects_bad_shapes():
             src.resolve(bad)
 
 
+def test_resolve_passthrough():
+    """Pin resolve()'s actual contract (finding: record['repo_id']
+    passthrough was untested): resolve() only takes `name` — a valid
+    'org/repo' name round-trips into
+    {'repo_id': 'org/repo', 'name': 'org/repo'} unchanged."""
+    src = HuggingFaceSource()
+    out = src.resolve("org/repo")
+    assert out == {"repo_id": "org/repo", "name": "org/repo"}
+
+
 def test_resolve_local_dir_is_ignored_by_source():
     """HF resolve returns hub coordinates only; `local_dir` is handled at
     the server layer (the source passes it straight to snapshot_download)."""
@@ -80,6 +90,64 @@ def test_hf_start_download_sets_done_remote_sha(monkeypatch):
     assert record["remote_sha"] == "abc123def456"
     assert record["publish_date"] == "2024-01-01T00:00:00Z"
     assert record["message"] == ""
+
+
+def test_hf_start_download_with_valid_local_dir(monkeypatch):
+    """L-3 happy path: a local_dir inside MODEL_ROOT passes the
+    download-time re-validation and is handed to snapshot_download."""
+    import huggingface_hub
+
+    local_dir = os.path.join(config.MODEL_ROOT, "subdir")
+    os.makedirs(local_dir, exist_ok=True)
+
+    src = HuggingFaceSource()
+    calls = {}
+
+    def fake_snapshot_download(**kwargs):
+        calls.update(kwargs)
+        return "/tmp/fake-snap"
+
+    monkeypatch.setattr(huggingface_hub, "snapshot_download",
+                        fake_snapshot_download)
+
+    info = types.SimpleNamespace(sha="abc123def456",
+                                 created_at="2024-01-01T00:00:00Z",
+                                 last_modified="2024-02-01T00:00:00Z")
+
+    class _FakeApi:
+        def repo_info(self, repo_id, **kw):
+            return info
+
+    monkeypatch.setattr(huggingface_hub, "HfApi", lambda *a, **k: _FakeApi())
+
+    record = state_mod.new_record(id="org--loc", source="huggingface",
+                                  name="org/loc", repo_id="org/loc",
+                                  local_dir=local_dir)
+
+    src.start_download(record)
+
+    assert calls["local_dir"] == local_dir
+    assert record["status"] == "done"
+
+
+def test_hf_start_download_refuses_outside_local_dir(monkeypatch):
+    """L-3: a record written/imported with a poisoned local_dir is
+    refused at download time, before snapshot_download is used."""
+    import huggingface_hub
+
+    def fake_snapshot_download(**kwargs):
+        pytest.fail("snapshot_download must not be reached")
+
+    monkeypatch.setattr(huggingface_hub, "snapshot_download",
+                        fake_snapshot_download)
+
+    src = HuggingFaceSource()
+    record = state_mod.new_record(id="org--evil2", source="huggingface",
+                                  name="org/evil2", repo_id="org/evil2",
+                                  local_dir="/tmp/evil-outside")
+
+    with pytest.raises(RuntimeError, match="not inside"):
+        src.start_download(record)
 
 
 def test_hf_start_download_error_propagates_to_job_wrapper(monkeypatch):

@@ -14,13 +14,18 @@ import shutil
 import requests
 
 from .. import config, state
-from ..util import dir_size
+from ..util import dir_size, scrub_secrets
 from .base import CandidatesError, ModelSource, slugify
 
 log = logging.getLogger("hf_ui.civitai")
 
 # One Session for the lifetime of the process (connection reuse, HP/F6).
 _session = requests.Session()
+
+# Named timeouts (Lint: magic numbers). The stream read timeout must
+# cover a slow network serving a multi-GB file.
+_API_TIMEOUT_S = 30
+_STREAM_READ_TIMEOUT_S = 1800
 
 _URL_RE = re.compile(r"https?://(?:www\.)?civitai\.(?:com|red)/models/(\d+)")
 
@@ -67,9 +72,12 @@ def _stream_to(url: str, dest: str, expected_sha256: str | None = None,
     (the resume path hashes the existing prefix first), so a mismatch
     after the rename raises RuntimeError with zero extra I/O.
 
-    Security L-1: the downloadUrl is remote-controlled, so we at least
-    refuse http:// (MITM downgrade) and log every redirect hop; a full
-    CDN host allowlist is intentionally not done (civitai.red CDNs vary).
+    Security L-1/M-1: the downloadUrl is remote-controlled, so we refuse
+    http:// (MITM downgrade). Security M-1 goes further: EVERY hop in
+    the redirect chain plus the final URL must be https:// before a
+    single byte is read (pre-M-1 only the initial URL was checked and
+    the hops were merely LOGGED). A full CDN host allowlist is
+    intentionally not done (civitai.red CDNs vary).
     """
     if not url.startswith("https://"):
         raise RuntimeError(f"refusing non-HTTPS download URL: {url[:80]}")
@@ -108,7 +116,9 @@ def _stream_to(url: str, dest: str, expected_sha256: str | None = None,
     try:
         while True:
             with _session.get(url, stream=True, headers=attempt_headers,
-                              allow_redirects=True, timeout=(30, 1800)) as r:
+                              allow_redirects=True,
+                              timeout=(_API_TIMEOUT_S,
+                                      _STREAM_READ_TIMEOUT_S)) as r:
                 if attempt_headers and r.status_code == 416:
                     # .part already holds every byte (previous attempt
                     # finished the write but crashed before rename).
@@ -131,6 +141,19 @@ def _stream_to(url: str, dest: str, expected_sha256: str | None = None,
                     attempt_headers = None
                     continue
                 r.raise_for_status()
+                # Security M-1: verify EVERY hop in the redirect chain plus the
+                # final URL is https:// before reading a single byte — a
+                # compromised Civitai API response (or a redirecting CDN) could
+                # otherwise stream the model from any scheme/host. The pre-M-1
+                # check only refused a non-https initial URL and only LOGGED the
+                # hops. (Loop var is `target`, not `dest`: `dest` is this
+                # function's file-path parameter and would be shadowed, which
+                # would break the os.replace(tmp, dest) below.)
+                for target in [h.url for h in r.history] + [r.url]:
+                    if not target.startswith("https://"):
+                        raise RuntimeError(
+                            f"refusing non-HTTPS redirect destination: "
+                            f"{target[:80]}")
                 for hop in r.history:
                     # Security H-1: hop.url is the redirect SOURCE, i.e. the
                     # download URL we augmented with ?token=<key> -- redact it
@@ -170,11 +193,11 @@ def _stream_to(url: str, dest: str, expected_sha256: str | None = None,
 
 def _redact(s: str) -> str:
     """Remove the Civitai API key from any string (HP-1: requests exceptions
-    embed the full download URL including token=...)."""
-    s = str(s or "")
-    if config.CIVITAI_API_KEY:
-        s = s.replace(config.CIVITAI_API_KEY, "[REDACTED]")
-    return s
+    embed the full download URL including token=...).
+
+    Arch M3 / Ponytail N3: the replace loop is delegated to
+    util.scrub_secrets (single owner of the scrub loop)."""
+    return scrub_secrets(s, (config.CIVITAI_API_KEY,))
 
 
 def _sanitize_filename(name: str) -> str | None:
@@ -202,13 +225,8 @@ def _is_safe_civitai_dir(path: str) -> bool:
 
 
 class CivitaiSource(ModelSource):
-    def __init__(self, base_host: str, source_id: str):
+    def __init__(self, base_host: str):
         self.base_host = base_host.rstrip("/")
-        self.source_id = source_id
-
-    @property
-    def name(self) -> str:
-        return self.source_id
 
     # -- API helpers -------------------------------------------------------
 
@@ -308,7 +326,10 @@ class CivitaiSource(ModelSource):
             raise RuntimeError(
                 f"Civitai model {model_id} version {version_id}: "
                 f"no downloadable files")
-        dest_dir = self._cold_dir(record)
+        # Security L-2: the client-influenced civitai_dir must stay inside
+        # the cold root before anything is created or written (the same
+        # containment guard make_hot/start_delete apply).
+        dest_dir = self._assert_safe(self._cold_dir(record))
         os.makedirs(dest_dir, exist_ok=True)
         log.info("%s: downloading %d file(s) of version %s", model.get("name") or model_id,
                  len(files), version_id)
@@ -379,10 +400,10 @@ class CivitaiSource(ModelSource):
         record["hot_size_bytes"] = 0
 
     def start_delete(self, record: dict):
-        for d in (self._cold_dir(record), self._hot_dir(record)):
-            d = self._assert_safe(d)
-            if os.path.isdir(d):
-                shutil.rmtree(d)
+        for path in (self._cold_dir(record), self._hot_dir(record)):
+            path = self._assert_safe(path)
+            if os.path.isdir(path):
+                shutil.rmtree(path)
         record["hot"] = False
 
     # -- size --------------------------------------------------------------------

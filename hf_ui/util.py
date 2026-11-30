@@ -51,3 +51,18 @@ def iso_value(v) -> str | None:
     if isinstance(v, datetime):
         return v.isoformat()
     return str(v)
+
+
+def scrub_secrets(s: str, secrets) -> str:
+    """Replace every truthy secret in `secrets` with "[REDACTED]".
+
+    Arch M3 / Ponytail N3: single owner of the replace loop — `server.
+    _scrub` (paths + both keys) and `civitai._redact` (Civitai key) used to
+    each carry their own copy with different coverage (drift-prone).
+    Kept in util.py because it has no config dependency (callers pass the
+    secrets, so this module stays import-safe everywhere)."""
+    s = str(s or "")
+    for secret in secrets:
+        if secret:
+            s = s.replace(secret, "[REDACTED]")
+    return s

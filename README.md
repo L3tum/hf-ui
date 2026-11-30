@@ -71,6 +71,8 @@ still adapt yourself:
 - set `HF_UI_USERNAME`/`HF_UI_PASSWORD` if port 8080 is reachable
   beyond your LAN (see Authentication below).
 
+Set `HF_HOME` to your cold-cache root — hf-ui reads `$HF_HOME/hub`.
+
 Then `docker compose up -d hf-ui` and open `http://<host>:8080`.
 
 ### Authentication

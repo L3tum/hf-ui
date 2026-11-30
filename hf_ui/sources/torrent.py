@@ -20,4 +20,4 @@ from .base import ModelSource
 # ModelSource base class already raises NotImplementedError from every
 # method, so a planned-but-unimplemented source just doesn't override.
 class TorrentSource(ModelSource):
-    name = "torrent"
+    pass   # planned; every method raises NotImplementedError from the base

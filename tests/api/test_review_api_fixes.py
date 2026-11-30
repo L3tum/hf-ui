@@ -5,11 +5,13 @@ Pins the unhot endpoint's failure handling (unknown source -> 400 not
 clobbers concurrent field writes, the reserved hot-side infrastructure
 paths rejected by POST /api/models, the slugified Civitai import
 record-id, the tracked "--" repo that must not leak into "discovered",
-and the list endpoint no longer shipping files[] metadata.
+the list endpoint no longer shipping files[] metadata, and the
+Arch m4/m6 make-hot + add-route refusal contracts.
 """
 import os
+import time
 
-from hf_ui import config
+from hf_ui import config, server
 from hf_ui import state as state_mod
 from hf_ui.sources.huggingface import HuggingFaceSource
 
@@ -177,3 +179,84 @@ def test_list_endpoint_does_not_ship_files_metadata(client):
     r2 = client.get("/api/models/civitai-1-f")
     assert r2.status_code == 200
     assert r2.json()["files"], "the detail endpoint returns the full record"
+
+
+def test_make_hot_local_dir_record_refused_400(client):
+    """Arch m4: a local_dir model's files live where the user pointed us,
+    never in the cold HF cache — make-hot must refuse with 400 instead
+    of 'succeeding' at copying nothing, and must not queue a job
+    (the record's status stays as it was)."""
+    local_dir = os.path.join(config.MODEL_ROOT, "sub")
+    state_mod.store().upsert(
+        state_mod.new_record(id="org--localdir", source="huggingface",
+                             name="org/localdir", repo_id="org/localdir",
+                             status="done", local_dir=local_dir))
+
+    r = client.post("/api/models/org--localdir/hot")
+    assert r.status_code == 400, r.text
+    assert "local_dir" in r.json()["error"], \
+        "the refusal must explain it is a local_dir model"
+    rec = state_mod.store().get("org--localdir")
+    assert rec["status"] == "done", \
+        "a refused make-hot must not queue a job or mutate the status"
+
+
+def test_make_hot_runner_shutting_down_says_why(client, monkeypatch):
+    """Arch m6b: when the runner refuses because it is shut down, the 202
+    body says WHY ('server is shutting down') instead of the generic
+    'job already running'."""
+    monkeypatch.setattr(server.runner, "_closed", True)
+    state_mod.store().upsert(
+        state_mod.new_record(id="org--shutdown", source="huggingface",
+                             name="org/shutdown", repo_id="org/shutdown",
+                             status="done"))
+
+    r = client.post("/api/models/org--shutdown/hot")
+    assert r.status_code == 202, r.text
+    assert r.json() == {"queued": False, "reason": "server is shutting down"}
+
+
+def test_make_hot_busy_says_job_already_running(client):
+    """Arch m6b: when the runner refuses because a job with the same key
+    is still running, the 202 body says 'job already running'."""
+    state_mod.store().upsert(
+        state_mod.new_record(id="org--busyjob", source="huggingface",
+                             name="org/busyjob", repo_id="org/busyjob",
+                             status="done"))
+
+    # Occupy the record's job slot with a slow no-op under its key.
+    assert server.runner.submit("org--busyjob", lambda: time.sleep(0.5)), \
+        "the slow no-op must be accepted (the runner is healthy here)"
+
+    r = client.post("/api/models/org--busyjob/hot")
+    assert r.status_code == 202, r.text
+    assert r.json() == {"queued": False, "reason": "job already running"}
+
+    # Wait for the slow job to finish so the global runner is left clean
+    # (a leaked key would poison later tests' submits).
+    deadline = time.time() + 10
+    while "org--busyjob" in server.runner.running_keys() \
+            and time.time() < deadline:
+        time.sleep(0.05)
+    assert "org--busyjob" not in server.runner.running_keys(), \
+        "the slow no-op must finish before the test ends"
+
+
+def test_add_model_runner_closed_503_settles_record_to_error(client, monkeypatch):
+    """Arch m6a: if the runner refuses the download job (shutting down),
+    the add route must settle the just-created record to status='error'
+    and answer 503 — not leave it 'pending' until the next boot's
+    reconciliation."""
+    monkeypatch.setattr(server.runner, "_closed", True)
+
+    r = client.post("/api/models",
+                    json={"source": "huggingface", "name": "org/rej"})
+    assert r.status_code == 503, r.text
+    assert "shutting down" in r.json()["error"]
+
+    rec = state_mod.store().get("org--rej")
+    assert rec is not None, "the record must still exist"
+    assert rec["status"] == "error"
+    assert "shutting down" in rec["message"], \
+        "the record's message must say why it was settled to error"
+    assert rec["error"] == "job queue closed"

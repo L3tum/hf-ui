@@ -68,12 +68,6 @@ class JobRunner:
         self._queue.put((fut, fn, args, kwargs))
         return True
 
-    def is_running(self, key: str) -> bool:
-        """True if a job with this key is still running (used by tests)."""
-        with self._lock:
-            fut = self._futures.get(key)
-            return fut is not None and not fut.done()
-
     def running_keys(self) -> list[str]:
         """Keys of jobs that have not finished yet (shutdown logging)."""
         with self._lock:
@@ -85,6 +79,23 @@ class JobRunner:
         each TestClient lifespan cycle shuts the global runner down, so
         the next cycle needs fresh workers or queued jobs would sit in
         the queue forever."""
+        # Purge stale shutdown sentinels. If a job was still in flight
+        # when shutdown(wait=False) queued its Nones, the worker that
+        # finished the job consumes at most one of them; the leftovers
+        # sit in the queue indefinitely. A respawned worker dies on the
+        # first stale sentinel it pops, so any real job item queued
+        # behind them would never run. Drop the Nones and re-queue any
+        # real items that survived (preserving their order).
+        pending = []
+        while True:
+            try:
+                item = self._queue.get_nowait()
+            except queue.Empty:
+                break
+            if item is not None:
+                pending.append(item)
+        for item in pending:
+            self._queue.put(item)
         with self._lock:
             self._closed = False
             for i, t in enumerate(self._threads):

@@ -31,6 +31,25 @@ class StateStore:
                     data = json.load(f)
                 if isinstance(data, dict) and isinstance(data.get("models"), dict):
                     self._data = data
+                    # Bugs MEDIUM-1: non-object entries in `models` (None /
+                    # strings / numbers / nested lists) used to survive
+                    # load and then make models() raise TypeError at
+                    # startup (dict(None) etc.). Drop them here — this is
+                    # the heal path, NOT the corrupt-backup path — and
+                    # persist the cleaned file so the fix sticks across
+                    # restarts instead of repeating every boot.
+                    bad = [mid for mid, rec in data["models"].items()
+                           if not isinstance(rec, dict)]
+                    if bad:
+                        for mid in bad:
+                            log.warning(
+                                "state: models[%r] is not an object, "
+                                "dropping it from %s", mid, self.path)
+                            del data["models"][mid]
+                        # RLock: re-enters on the load() call path (lock
+                        # already held), acquires on the __init__ path.
+                        with self._lock:
+                            self._save_locked()   # atomic healed write
                     # Arch Minor 10: `"version": 1` used to be inert —
                     # at least surface it now, so a future schema change
                     # can migrate old files instead of silently

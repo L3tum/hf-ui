@@ -6,8 +6,8 @@ from .torrent import TorrentSource
 
 SOURCES = {
     "huggingface": HuggingFaceSource(),
-    "civitai.com": CivitaiSource(CIVITAI_BASES["civitai.com"], "civitai.com"),
-    "civitai.red": CivitaiSource(CIVITAI_BASES["civitai.red"], "civitai.red"),
+    "civitai.com": CivitaiSource(CIVITAI_BASES["civitai.com"]),
+    "civitai.red": CivitaiSource(CIVITAI_BASES["civitai.red"]),
     "torrent": TorrentSource(),
 }
 

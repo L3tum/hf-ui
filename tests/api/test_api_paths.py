@@ -292,3 +292,140 @@ def test_import_hf_already_tracked_409(client):
     r = client.post("/api/discovered/import",
                     json={"source": "huggingface", "repo_id": "org/imp"})
     assert r.status_code == 409
+
+
+# ------------------------------------------- update / busy / dup / validation
+
+def test_update_route_settles_record_and_clears_badge(client, monkeypatch):
+    """Tests M2: POST /api/models/{id}/update queues the update job; on
+    success the record ends status='done' with update_available cleared
+    (the badge must not linger)."""
+    calls = []
+
+    def fake_start_update(_self, record):
+        calls.append(record["repo_id"])
+
+    monkeypatch.setattr(HuggingFaceSource, "start_update", fake_start_update)
+
+    st = state_mod.store()
+    st.upsert(state_mod.new_record(
+        id="org--upd", source="huggingface", name="org/upd",
+        repo_id="org/upd", status="done", update_available=True))
+
+    r = client.post("/api/models/org--upd/update")
+    assert r.status_code == 202, r.text
+
+    deadline = time.time() + 10
+    while time.time() < deadline:
+        rec = st.get("org--upd")
+        if rec and rec["status"] in ("done", "error"):
+            break
+        time.sleep(0.05)
+    rec = st.get("org--upd")
+    assert calls == ["org/upd"], "the queued update job must have run once"
+    assert rec["status"] == "done", f"stuck in {rec['status']!r}: {rec.get('message')}"
+    assert rec["update_available"] is False, \
+        "M2: the update badge must be cleared on success"
+
+
+def test_update_route_busy_is_409(client):
+    """H5: queuing an update onto a record whose files are being mutated
+    must be refused with 409, not run concurrently."""
+    st = state_mod.store()
+    st.upsert(state_mod.new_record(
+        id="org--busy-upd", source="huggingface", name="org/busy-upd",
+        repo_id="org/busy-upd", status="downloading"))
+
+    r = client.post("/api/models/org--busy-upd/update")
+    assert r.status_code == 409, r.text
+    assert "busy" in r.json()["error"]
+
+
+def test_add_duplicate_is_409(client, monkeypatch):
+    """Tests M4: adding a repo whose record already exists is a 409 —
+    the mere existence of the record triggers the duplicate check before
+    any job runs. start_download is faked so the queued job from the
+    first POST never touches the network (fully offline test)."""
+    calls = []
+
+    def fake_start_download(_self, record):
+        calls.append(record["repo_id"])
+        record["status"] = "done"
+        record["message"] = ""
+
+    monkeypatch.setattr(HuggingFaceSource, "start_download",
+                        fake_start_download)
+
+    r = client.post("/api/models",
+                    json={"source": "huggingface", "name": "org/dup"})
+    assert r.status_code == 202, r.text
+    assert r.json()["id"] == "org--dup"
+
+    r2 = client.post("/api/models",
+                     json={"source": "huggingface", "name": "org/dup"})
+    assert r2.status_code == 409, r2.text
+    assert "already tracked" in r2.json()["error"]
+
+    # the first POST's job must have run exactly once, offline
+    st = state_mod.store()
+    deadline = time.time() + 10
+    while time.time() < deadline:
+        rec = st.get("org--dup")
+        if rec and rec["status"] in ("done", "error"):
+            break
+        time.sleep(0.05)
+    assert calls == ["org/dup"], \
+        f"the queued download job must have run once offline, got {calls}"
+
+
+def test_check_one_busy_is_409(client):
+    """Arch m6: the one-model update check refuses (409) while the
+    record's files are being mutated — 'downloading' is a MUTATING
+    status, so the synchronous check must not race the job."""
+    st = state_mod.store()
+    st.upsert(state_mod.new_record(
+        id="org--busy-chk", source="huggingface", name="org/busy-chk",
+        repo_id="org/busy-chk", status="downloading"))
+
+    r = client.post("/api/models/org--busy-chk/check-updates")
+    assert r.status_code == 409, r.text
+    assert "busy" in r.json()["error"]
+
+
+def test_unhot_failure_is_400_and_keeps_hot_flag(client, monkeypatch):
+    """A failing unhot is a clean 400 — the route raises
+    HTTPException(400, "unhot failed: ..."), which FastAPI renders as
+    {"detail": ...} — and the record must still be hot=True in the
+    store: the field-level update only runs on success, so a failed
+    operation cannot de-hot on paper."""
+    def boom(_self, record):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(HuggingFaceSource, "unhot", boom)
+
+    st = state_mod.store()
+    st.upsert(state_mod.new_record(
+        id="org--uh", source="huggingface", name="org/uh",
+        repo_id="org/uh", status="done", hot=True))
+
+    r = client.post("/api/models/org--uh/unhot")
+    assert r.status_code == 400, r.text
+    assert "unhot failed" in r.json()["detail"], r.text
+
+    rec = st.get("org--uh")
+    assert rec["hot"] is True, "a failed unhot must not clear the hot flag"
+
+
+def test_add_route_missing_name_is_400_not_422(client):
+    """Validation pin: AddModelRequest declares `name: str | None = None`
+    (NOT a required `Field(...)`), so FastAPI/Pydantic ACCEPTS the
+    name-less body and the route-level check rejects it with the
+    application-level 400 {"error": "name is required"}. This pins the
+    actual validation contract: if the signature ever becomes
+    `name: str = Field(...)`, FastAPI would return 422 and this test
+    fails."""
+    r = client.post("/api/models", json={"source": "huggingface"})
+    assert r.status_code == 400, \
+        f"route-level contract: 400 'name is required' (got " \
+        f"{r.status_code}): {r.text}"
+    assert r.json()["error"] == "name is required"

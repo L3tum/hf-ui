@@ -20,6 +20,7 @@ from . import config, jobs, stats
 from . import state as state_mod
 from .sources import SOURCES, get_source
 from .sources.base import CandidatesError, is_safe_model_path, slugify
+from .util import scrub_secrets
 
 logging.basicConfig(level=logging.INFO,
                     format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -223,10 +224,12 @@ async def _body_size_middleware(request, call_next):
 
 
 def _scrub(msg) -> str:
-    """Replace absolute container paths and secrets with $VAR names so error
-    text sent to callers / state.json does not leak the filesystem layout or
-    the Civitai API key (HP-1: requests exceptions embed full download URLs
-    including token=...)."""
+    """Replace absolute container paths with $VAR names, then delegate the
+    secret replacement to util.scrub_secrets (Arch M3 / Ponytail N3: the
+    secret replace loop now lives in util — one owner). Error text sent to
+    callers / state.json must not leak the filesystem layout or the
+    Civitai API key / HF token (HP-1 / L-NEW-5: requests exceptions embed
+    full download URLs including token=...)."""
     msg = str(msg or "")
     for var, path in (("$MODEL_ROOT", config.MODEL_ROOT),
                      ("$HOT_MODEL_ROOT", config.HOT_MODEL_ROOT),
@@ -236,13 +239,7 @@ def _scrub(msg) -> str:
                      ("$CIVITAI_DIR_HOT", config.CIVITAI_DIR_HOT)):
         if path:
             msg = msg.replace(path, var)
-    if config.CIVITAI_API_KEY:
-        msg = msg.replace(config.CIVITAI_API_KEY, "[REDACTED]")
-    # L-NEW-5: the HF token gets the same treatment (it can leak into
-    # HF Hub error URLs/messages just like the Civitai key).
-    if config.HF_TOKEN:
-        msg = msg.replace(config.HF_TOKEN, "[REDACTED]")
-    return msg
+    return scrub_secrets(msg, (config.CIVITAI_API_KEY, config.HF_TOKEN))
 
 
 # ---------------------------------------------------------------------------
@@ -330,13 +327,17 @@ def _job_download(record_id: str, updating: bool = False):
         else:
             src.start_download(record)
         _apply_job_changes(record_id, before, record)
+        # MEDIUM-2: measure + persist sizes BEFORE settling status=done —
+        # _persist_sizes() re-reads the record via st.get() and no-ops if
+        # it is gone; persisting "done" first would leave a record that
+        # was deleted mid-success without its measured size ever stored.
+        _persist_sizes(record_id)
         # F1: explicitly persist the terminal status/message (see above).
         # F5: a successful update has by definition caught the record up
         # to date — clear the "new version" badge it was driven by.
         _persist_job_success(
             record_id, record,
             {"update_available": False} if updating else None)
-        _persist_sizes(record_id)
         log.info("%s: %s done", label, status)
     except Exception as e:
         log.exception("%s: %s failed", label, status)
@@ -363,9 +364,13 @@ def _job_make_hot(record_id: str):
         src = get_source(record["source"])
         src.make_hot(record)
         _apply_job_changes(record_id, before, record)
+        # MEDIUM-2: measure + persist sizes BEFORE settling status=done —
+        # _persist_sizes() re-reads the record via st.get() and no-ops if
+        # it is gone; persisting "done" first would leave a record that
+        # was deleted mid-success without its measured size ever stored.
+        _persist_sizes(record_id)
         # F1: explicitly persist the terminal status/message.
         _persist_job_success(record_id, record)
-        _persist_sizes(record_id)
         log.info("%s: make-hot done", label)
     except Exception as e:
         log.exception("%s: make-hot failed", label)
@@ -399,6 +404,9 @@ def _job_delete(record_id: str):
         return
     st.remove(record_id)
     log.info("%s: deleted", label)
+    # Arch m8: a deleted/unhoted model can orphan hot-cache blobs
+    # that the startup GC would otherwise only collect at the next restart.
+    _gc_orphaned_hot_blobs()
 
 
 def _job_check_all(force: bool = False):
@@ -459,19 +467,22 @@ def _record_or_404(mid: str) -> dict:
     return rec
 
 
-def _queue_model_job(mid: str, job, *args) -> dict | JSONResponse:
+def _queue_model_job(mid: str, job, *args) -> JSONResponse:
     """Busy-guard + submit pattern shared by the delete / make-hot / update
     routes (Ponytail S1: the guard + submit block was repeated 3× verbatim).
-    Returns the 202 payload, or a 409/202 JSONResponse to pass through.
+    202 + queued, or 202 + queued:false when the runner refuses
+    (Arch m6: say WHY — busy vs shutting-down), or 409 while busy.
     """
     rec = _record_or_404(mid)
     if rec.get("status") in BUSY_STATUSES:
         return JSONResponse(status_code=409,
                             content={"error": f"model is busy ({rec['status']})"})
     if not runner.submit(mid, job, *args):
+        reason = ("job already running" if mid in runner.running_keys()
+                  else "server is shutting down")
         return JSONResponse(status_code=202,
-                            content={"queued": False, "reason": "job already running"})
-    return {"queued": True}
+                            content={"queued": False, "reason": reason})
+    return JSONResponse(status_code=202, content={"queued": True, "id": mid})
 
 
 def record_id_for(source: str, *, repo_id: str | None = None,
@@ -486,19 +497,24 @@ def record_id_for(source: str, *, repo_id: str | None = None,
 
 
 def _enrich(record: dict) -> dict:
-    """Record + size fields. Prefer sizes persisted by jobs on completion
-    (H6). None = "not yet measured" → compute live; a persisted 0 is a
-    measured zero and is used as-is (no re-walk on every poll, Perf F10).
+    """Fill in size bytes for records whose size is not yet known.
+    Perf H1: live walks are TTL-cached (5 s window) so UI polling does not
+    re-walk a growing download on every poll.
 
-    Also exposes `busy` (Ponytail N1: the UI no longer mirrors BUSY_STATUSES
-    in JavaScript — single source of truth stays in Python)."""
+    Prefer sizes persisted by jobs on completion (H6). None = "not yet
+    measured" → compute live (TTL-cached); a persisted 0 is a measured
+    zero and is used as-is (no re-walk on every poll, Perf F10).
+
+    Also exposes `busy` (Ponytail N1: the UI no longer mirrors
+    BUSY_STATUSES in JavaScript — single source of truth stays in
+    Python)."""
     out = dict(record)
     out["busy"] = record.get("status") in BUSY_STATUSES
     sz = record.get("size_bytes")
-    out["size_bytes"] = sz if sz is not None else stats.record_size(record)
+    out["size_bytes"] = sz if sz is not None else stats.poll_record_size(record)
     if record.get("hot"):
         hsz = record.get("hot_size_bytes")
-        out["hot_size_bytes"] = hsz if hsz is not None else stats.hot_size(record)
+        out["hot_size_bytes"] = hsz if hsz is not None else stats.poll_hot_size(record)
     return out
 
 
@@ -571,9 +587,9 @@ def _reserved_model_paths() -> list[str]:
 
 def _is_reserved_model_path(path: str) -> bool:
     rp = os.path.realpath(path)
-    for base in _reserved_model_paths():
-        base = os.path.realpath(base)
-        if rp == base or rp.startswith(base + os.sep):
+    for root in _reserved_model_paths():
+        rbase = os.path.realpath(root)
+        if rp == rbase or rp.startswith(rbase + os.sep):
             return True
     return False
 
@@ -671,7 +687,17 @@ def add_model(req: AddModelRequest):
         **meta,
     )
     st.upsert(rec)
-    runner.submit(mid, _job_download, mid)
+    # Arch m6: if the runner refused (shutting down), settle the record
+    # now instead of leaving it "pending" until the next boot's
+    # reconciliation marks it error.
+    if not runner.submit(mid, _job_download, mid):
+        state_mod.store().update(
+            mid, status="error",
+            message="server is shutting down; re-add the model",
+            error="job queue closed")
+        return JSONResponse(status_code=503, content={
+            "id": mid,
+            "error": "server is shutting down; re-add the model"})
     log.info("queued download: %s (%s)", mid, req.source)
     return {"id": mid}
 
@@ -706,6 +732,16 @@ def get_model(mid: str):
 
 @app.post("/api/models/{mid}/hot", status_code=202)
 def make_hot(mid: str):
+    rec = _record_or_404(mid)
+    # Arch m4: a local_dir model's files live where the user pointed us,
+    # never in the cold HF cache — make-hot would "succeed" (nothing to
+    # copy) while the record stays hot=False and _persist_sizes walks a
+    # dir that never existed.
+    if rec.get("source") == "huggingface" and rec.get("local_dir"):
+        return JSONResponse(status_code=400, content={
+            "error": "make-hot is not supported for models downloaded "
+                     "with a local_dir (their files never land in the "
+                     "cold HF cache)"})
     return _queue_model_job(mid, _job_make_hot, mid)
 
 
@@ -735,6 +771,9 @@ def unhot(mid: str):
     # concurrently during the unhot (e.g. check_one's update_available
     # badge + throttle stamp).
     state_mod.store().update(mid, hot=False, hot_size_bytes=0)
+    # Arch m8: a deleted/unhoted model can orphan hot-cache blobs
+    # that the startup GC would otherwise only collect at the next restart.
+    _gc_orphaned_hot_blobs()
     return {"hot": False}
 
 

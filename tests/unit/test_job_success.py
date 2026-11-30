@@ -157,3 +157,28 @@ def test_update_available_not_cleared_by_plain_download(temp_store, monkeypatch)
 
     rec = temp_store.get("org--badge")
     assert rec["update_available"] is True
+
+
+def test_download_success_persists_sizes_before_done(temp_store, monkeypatch):
+    """MEDIUM-2 pin: _persist_sizes() must run BEFORE
+    _persist_job_success() on the download success path."""
+    calls = []
+    monkeypatch.setattr(server, "_persist_sizes",
+                        lambda mid: calls.append("sizes"))
+    monkeypatch.setattr(server, "_persist_job_success",
+                        lambda mid, record, extra=None: calls.append("done"))
+
+    st = state_mod.store()
+    st.upsert(state_mod.new_record(
+        id="org--order", source="huggingface", name="org/order",
+        repo_id="org/order", status="downloading"))
+
+    def fake_start_download(_self, rec):
+        rec["status"] = "done"
+        rec["message"] = ""
+    monkeypatch.setattr(HuggingFaceSource, "start_download",
+                        fake_start_download)
+
+    server._job_download("org--order")
+    assert calls == ["sizes", "done"], \
+        f"MEDIUM-2: sizes must persist before done, got {calls}"

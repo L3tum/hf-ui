@@ -1,8 +1,11 @@
 """S-5: offline end-to-end bridge test.
 
 Drives the WHOLE model lifecycle through the real API routes, the real
-job wrappers, and the real source code — monkeypatching only the two
-network boundaries (`huggingface_hub.snapshot_download` / `HfApi`).
+job wrappers, and the real source code — monkeypatching only the network
+boundaries: `huggingface_hub.snapshot_download` (the downloader),
+`huggingface_hub.HfApi` at module level (the download job's repo_info
+lookup imports it at call time, LOW-1), and the `stats._HF_API` instance
+used by the update check.
 This is the offline counterpart of scripts/smoke_test.sh (which does
 the same against a live server + real repos):
 
@@ -64,9 +67,14 @@ def _wait_status(mid, want=("done", "error"), timeout=10):
 
 
 def test_full_lifecycle_offline(client, monkeypatch):
-    # ---- the two network boundaries, faked --------------------------
+    # ---- the network boundaries, faked -----------------------------
     monkeypatch.setattr(huggingface_hub, "snapshot_download",
                         _fake_snapshot_download)
+    # LOW-1: HuggingFaceSource.start_download imports HfApi from
+    # huggingface_hub at call time — patch the module attribute so the
+    # download job's repo_info lookup hits _FakeHfApi, not the network.
+    monkeypatch.setattr(huggingface_hub, "HfApi",
+                        lambda token=None: _FakeHfApi(token))
     monkeypatch.setattr(stats, "_HF_API", _FakeHfApi())
 
     # 1. ADD ---------------------------------------------------------

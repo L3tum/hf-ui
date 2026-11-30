@@ -1,13 +1,14 @@
 """Size computation + HF/Civitai update checks."""
 import logging
 import os
+import re
 import threading
 import time
 
 import requests
 
 from . import config, state
-from .sources.base import CIVITAI_BASES
+from .sources.base import CIVITAI_BASES, repo_dir_name
 from .util import dir_size, iso_value
 
 log = logging.getLogger("hf_ui.stats")
@@ -39,6 +40,10 @@ _HF_API = None
 # One requests.Session for Civitai update checks (connection reuse, F6).
 _session = requests.Session()
 
+# Named constants (Lint: magic numbers).
+_API_TIMEOUT_S = 30
+SIZE_DRIFT_TOLERANCE_BYTES = 10 * 1024   # drift within 10 KB == unchanged
+
 
 def _hf_api():
     global _HF_API
@@ -49,7 +54,13 @@ def _hf_api():
 
 
 def hf_repo_cache_dir(home: str, repo_id: str) -> str:
-    return os.path.join(home, "hub", "models--" + repo_id.replace("/", "--"))
+    return os.path.join(home, "hub", repo_dir_name(repo_id))
+
+
+# L-1: a "sha" that is not 40 lowercase hex chars (a mistagged tag like
+# "v1.2.3", or a user-supplied head_commit) would index a phantom
+# snapshot dir and report 0 bytes instead of warning.
+_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 
 
 def hf_head_commit(repo_id: str) -> str | None:
@@ -72,6 +83,11 @@ def hf_repo_size(home: str, repo_id: str, head_commit: str | None) -> int:
     same semantics as util.dir_size(), which this now delegates to
     (review Simplify S1)."""
     if not head_commit:
+        return 0
+    # L-1: refuse non-sha head values (see _SHA_RE).
+    if not _SHA_RE.match(head_commit):
+        log.warning("hf_repo_size: %r is not a git sha; refusing to "
+                    "measure", head_commit)
         return 0
     return dir_size(os.path.join(hf_repo_cache_dir(home, repo_id),
                                 "snapshots", head_commit))
@@ -102,10 +118,11 @@ _discover_cache: dict[tuple, tuple[float, int]] = {}
 _discover_cache_lock = threading.Lock()
 
 
-def _ttl_lookup(key: tuple) -> int | None:
+def _ttl_lookup(key: tuple, ttl_seconds: int) -> int | None:
+    """Value if the entry exists and is younger than `ttl_seconds`."""
     with _discover_cache_lock:
         ent = _discover_cache.get(key)
-        if ent is not None and time.time() - ent[0] < DISCOVER_TTL_SECONDS:
+        if ent is not None and time.time() - ent[0] < ttl_seconds:
             return ent[1]
     return None
 
@@ -118,10 +135,43 @@ def _ttl_store(key: tuple, value: int):
         _discover_cache[key] = (time.time(), value)
 
 
+# Perf H1: while a download is in flight, size_bytes stays None until the
+# job settles, so EVERY poll re-walks the growing model directory (a
+# stat-storm on NFS/SMB shares that competes with the download itself).
+# The poll path now caches its live size walks for a short window — a
+# few-seconds-old number is fine for progress display. Job-side
+# persistence (_persist_sizes) keeps using the uncached
+# record_size()/hot_size() above.
+POLL_SIZE_TTL_SECONDS = 5
+
+
+def poll_record_size(record: dict) -> int | None:
+    """TTL-cached record_size() for the poll hot path (Perf H1)."""
+    key = ("poll-size", record.get("source"), record.get("id"))
+    cached = _ttl_lookup(key, POLL_SIZE_TTL_SECONDS)
+    if cached is not None:
+        return cached
+    value = record_size(record)
+    if value is not None:
+        _ttl_store(key, value)
+    return value
+
+
+def poll_hot_size(record: dict) -> int:
+    """TTL-cached hot_size() for the poll hot path (Perf H1)."""
+    key = ("poll-hot-size", record.get("source"), record.get("id"))
+    cached = _ttl_lookup(key, POLL_SIZE_TTL_SECONDS)
+    if cached is not None:
+        return cached
+    value = hot_size(record)
+    _ttl_store(key, value)
+    return value
+
+
 def discover_repo_size(home: str, repo_id: str, head_commit: str | None) -> int:
     """TTL-cached hf_repo_size for the poll hot path."""
     key = ("hf", home, repo_id, head_commit)
-    cached = _ttl_lookup(key)
+    cached = _ttl_lookup(key, DISCOVER_TTL_SECONDS)
     if cached is not None:
         return cached
     v = hf_repo_size(home, repo_id, head_commit)
@@ -132,7 +182,7 @@ def discover_repo_size(home: str, repo_id: str, head_commit: str | None) -> int:
 def discover_dir_size(path: str) -> int:
     """TTL-cached dir size for the poll hot path."""
     key = ("dir", path)
-    cached = _ttl_lookup(key)
+    cached = _ttl_lookup(key, DISCOVER_TTL_SECONDS)
     if cached is not None:
         return cached
     v = dir_size(path)
@@ -199,7 +249,7 @@ def _check_civitai(record: dict, base: str):
         return
     try:
         r = _session.get(f"{base}/api/v1/model-versions/{version_id}",
-                         timeout=30)
+                         timeout=_API_TIMEOUT_S)
         r.raise_for_status()
         v = r.json()
     except Exception as e:
@@ -228,7 +278,7 @@ def _check_civitai(record: dict, base: str):
             changed = True
         size_api = int(round((f.get("sizeKB") or 0) * 1024))
         rec_size = rec.get("size_bytes") or 0
-        if size_api and rec_size and abs(size_api - rec_size) > 10240:
+        if size_api and rec_size and abs(size_api - rec_size) > SIZE_DRIFT_TOLERANCE_BYTES:
             changed = True
     if (
         record.get("remote_version_updated_at")

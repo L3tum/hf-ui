@@ -15,12 +15,14 @@ accepted by design; everything else was hardened.
 - **No rate limiting / unbounded job queue (L-5).** In open mode a hostile
   client can queue downloads until the disk fills. LAN-only use
   mitigates this; do not publish 8080 without auth.
-- **Remote-controlled `downloadUrl` (L-1, partially hardened).** Civitai
+- **Remote-controlled `downloadUrl` (L-1 + M-1, hardened).** Civitai
   file URLs come from the upstream API response. The downloader refuses
-  non-HTTPS URLs and logs every redirect hop, but does **not** enforce a
-  CDN host allowlist (civitai.red's CDN hosts vary). A compromised or
-  spoofed API response can therefore point the download at any HTTPS
-  host.
+  non-HTTPS initial URLs AND verifies every redirect hop — including the
+  final URL — stays on `https://` before reading a single byte, logging
+  each hop. It does **not** enforce a CDN host allowlist (civitai.red's
+  CDN hosts vary), so a compromised or spoofed API response can still
+  point the download at any HTTPS host — but never at plain-HTTP or other
+  scheme destinations (review Security M-1).
 - **Single-process assumption (Arch m13).** `state.json` is written
   atomically (temp file + `os.replace`) but has no file lock. Run exactly
   one server instance per `STATE_FILE`.
@@ -38,7 +40,9 @@ accepted by design; everything else was hardened.
   path breaks the exception chain so the original URL (which embeds
   `token=...`) never reaches tracebacks or docker logs. Every
   redirect-hop URL the downloader logs passes the same redaction
-  (review Security H-1).
+  (review Security H-1). `HF_TOKEN` receives the same treatment, and the
+  secret-replace loop is now single-owned in `hf_ui/util.py`
+  (`scrub_secrets`).
 - **Starlette HTTP request smuggling / auth bypass (HP-2).**
   `starlette <1.0.1` rebuilds `request.url` from an unvalidated `Host`
   header (CVE-2026-48710, CVSS 6.5, CISA KEV). We pin

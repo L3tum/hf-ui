@@ -10,17 +10,17 @@ from hf_ui import stats
 # ------------------------------------------------------------------ P1-2: TTL
 def test_ttl_lookup_hit_before_expiry():
     stats._ttl_store("k-hit", 42)
-    assert stats._ttl_lookup("k-hit") == 42
+    assert stats._ttl_lookup("k-hit", stats.DISCOVER_TTL_SECONDS) == 42
 
 
 def test_ttl_lookup_miss_after_expiry(monkeypatch):
-    """A cache entry older than DISCOVER_TTL_SECONDS is a miss."""
+    """A cache entry older than the requested TTL is a miss."""
     stats._ttl_store("k-expire", 42)
     _real_time = time.time
     monkeypatch.setattr(
         stats.time, "time",
         lambda: _real_time() + stats.DISCOVER_TTL_SECONDS + 1)
-    assert stats._ttl_lookup("k-expire") is None
+    assert stats._ttl_lookup("k-expire", stats.DISCOVER_TTL_SECONDS) is None
 
 
 def test_ttl_cache_no_speculative_eviction():

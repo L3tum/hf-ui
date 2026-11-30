@@ -75,3 +75,35 @@ def test_poll_walks_once_for_never_measured_records(client, monkeypatch):
     walks["n"] = 0
     client.get("/api/models")
     assert walks["n"] == 0, "persisted size must stop the re-walk"
+
+
+def test_poll_walk_is_ttl_cached_within_window(client, monkeypatch):
+    """Perf H1 pin: while size_bytes is None (in-flight download), the
+    poll path caches its live walk — two polls inside the TTL window
+    perform exactly ONE walk, and an expired entry walks again."""
+    st = state_mod.store()
+    st.upsert(state_mod.new_record(
+        id="org--ttl", source="huggingface", name="org/ttl",
+        repo_id="org/ttl", status="downloading", size_bytes=None))
+
+    walks = {"n": 0}
+    monkeypatch.setattr(stats, "record_size",
+                        lambda rec: walks.__setitem__("n", walks["n"] + 1)
+                        or 99)
+    # fresh TTL cache for determinism (module-global across tests)
+    with stats._discover_cache_lock:
+        stats._discover_cache.clear()
+
+    client.get("/api/models")
+    client.get("/api/models")
+    assert walks["n"] == 1, \
+        f"two polls inside the TTL window must walk once, walked {walks['n']}"
+
+    # simulate expiry: age the cache entry past POLL_SIZE_TTL_SECONDS
+    key = ("poll-size", "huggingface", "org--ttl")
+    with stats._discover_cache_lock:
+        ts, val = stats._discover_cache[key]
+        stats._discover_cache[key] = (ts - stats.POLL_SIZE_TTL_SECONDS - 1, val)
+
+    client.get("/api/models")
+    assert walks["n"] == 2, "an expired TTL entry must walk again"

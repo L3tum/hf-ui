@@ -154,9 +154,10 @@ def test_check_all_returns_202_queued(client, monkeypatch):
     assert r.json().get("queued") is True
     # Drain the (no-op) job so nothing leaks onto the global runner.
     deadline = time.time() + 5
-    while server_mod.runner.is_running("check-all") and time.time() < deadline:
+    while ("check-all" in server_mod.runner.running_keys()
+           and time.time() < deadline):
         time.sleep(0.05)
-    assert not server_mod.runner.is_running("check-all")
+    assert "check-all" not in server_mod.runner.running_keys()
 
 
 # ---------------------------------------------------------------- symlink escape (Tests B4)
