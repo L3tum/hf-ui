@@ -93,7 +93,11 @@ def test_include_flows_from_add_route_through_make_hot(client, monkeypatch):
     assert rec["include"] == ["*.safetensors"], \
         "the record must store the include filter verbatim"
 
-    cold_calls = [c for c in calls if c["cache_dir"] is None]
+    # Arch Minor 4: the cold download now pins its cache root explicitly
+    # (cache_dir=<HF_HOME_COLD>/hub, behavior-identical to the old
+    # HF_HOME-env default), so "cold" is no longer "cache_dir is None".
+    cold_hub = os.path.join(config.HF_HOME_COLD, "hub")
+    cold_calls = [c for c in calls if c["cache_dir"] in (None, cold_hub)]
     assert len(cold_calls) == 1, f"exactly one cold download, got {calls}"
     assert cold_calls[0]["allow_patterns"] == ["*.safetensors"], \
         "the cold snapshot_download must honor the include filter"
@@ -106,7 +110,8 @@ def test_include_flows_from_add_route_through_make_hot(client, monkeypatch):
     rec = state_mod.store().get(mid)
     assert rec["hot"] is True
 
-    hot_calls = [c for c in calls if c["cache_dir"] is not None]
+    hot_hub = os.path.join(config.HF_HOME_HOT, "hub")
+    hot_calls = [c for c in calls if c["cache_dir"] == hot_hub]
     assert len(hot_calls) == 1, f"exactly one hot-side run, got {calls}"
     assert hot_calls[0]["allow_patterns"] == ["*.safetensors"], \
         "F2: the hot-side snapshot_download must honor the include filter too"

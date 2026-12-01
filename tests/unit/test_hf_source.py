@@ -244,3 +244,47 @@ def test_hf_repo_size_missing_snapshot_dir_is_zero():
 
     assert stats.hf_repo_size(config.HF_HOME_COLD, "org/never-downloaded",
                               None) == 0
+
+
+# ---------------------------------------------------------------- update check
+# Arch Major 1 / Tests M5: the HF-side update check now lives on the
+# source (HuggingFaceSource.check_for_updates); the lazy _HF_API holder
+# moved from stats.py to sources/huggingface.py.
+
+def _pin_hf_api(monkeypatch, sha, last_modified=None):
+    """Point the module-level lazy HfApi holder at a fake instance (the
+    check imports _hf_api() at call time — no network, no HfApi import).
+    """
+    import hf_ui.sources.huggingface as hf_src
+
+    api = types.SimpleNamespace(
+        repo_info=lambda repo_id, **kw: types.SimpleNamespace(
+            sha=sha, created_at=None, last_modified=last_modified))
+    monkeypatch.setattr(hf_src, "_HF_API", api)
+
+
+def test_check_for_updates_flags_new_remote_sha(monkeypatch):
+    """Arch Major 1 / Tests M5: remote head sha != recorded baseline ->
+    update_available=True, and the throttle stamp is present."""
+    _pin_hf_api(monkeypatch, "f" * 40)
+    rec = state_mod.new_record(
+        id="org--new", source="huggingface", name="org/new",
+        repo_id="org/new", remote_sha="0" * 40)
+    HuggingFaceSource().check_for_updates(rec)
+    assert rec["update_available"] is True
+    assert rec["last_update_check"], \
+        "a successful check must stamp the throttle"
+
+
+def test_check_for_updates_same_sha_no_flag(monkeypatch):
+    """Arch Major 1 / Tests M5: remote head sha == recorded baseline ->
+    update_available=False (up to date), stamped."""
+    sha = "a" * 40
+    _pin_hf_api(monkeypatch, sha)
+    rec = state_mod.new_record(
+        id="org--same", source="huggingface", name="org/same",
+        repo_id="org/same", remote_sha=sha)
+    HuggingFaceSource().check_for_updates(rec)
+    assert rec["update_available"] is False
+    assert rec["last_update_check"], \
+        "a successful check must stamp the throttle"

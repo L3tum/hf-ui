@@ -10,6 +10,7 @@ verification (L-NEW-4).
 import hashlib
 import json
 import os
+import tempfile
 
 import pytest
 import requests
@@ -66,15 +67,18 @@ def test_civitai_download_end_to_end(monkeypatch, tmp_path):
     payload = b"S\x01fake-bytes" * 1024
     sha = hashlib.sha256(payload).hexdigest()
     files = [{"name": "weights.safetensors", "primary": True,
-              "downloadUrl": "https://cdn.example.com/weights.safetensors",
+              "downloadUrl": "https://civitai.com/api/download/models/7",
               "sizeKB": len(payload) / 1024,
               "hashes": {"SHA256": sha}}]
 
     src = CivitaiSource("https://civitai.com")
     monkeypatch.setattr(src, "_fetch_model", lambda mid: _model_payload(files))
 
+    # Security M-2: downloadUrl hosts must be Civitai first-party (the
+    # allowlist) — use the first-party download URL so the pipeline
+    # keeps the fixture's URL instead of falling back.
     def fake_get(url, **kw):
-        assert url == "https://cdn.example.com/weights.safetensors"
+        assert url == "https://civitai.com/api/download/models/7", url
         return _FakeStreamResponse([payload])
     monkeypatch.setattr(civ.session, "get", fake_get)
 
@@ -113,7 +117,7 @@ def test_civitai_download_no_primary_falls_back_to_model_type(monkeypatch):
 
 def test_select_version_files_single_source_of_truth():
     """F1: select_version_files is what BOTH the download side and the
-    update check (stats._check_civitai) use — primary files win; fall
+    update check (check_for_updates) use — primary files win; fall
     back to type=='Model' ONLY when nothing is flagged primary."""
     from hf_ui.sources.civitai import select_version_files
 
@@ -127,6 +131,56 @@ def test_select_version_files_single_source_of_truth():
     assert [f["name"] for f in select_version_files(files[1:])] == ["n.bin"]
     assert select_version_files([]) == []
     assert select_version_files(None) == []
+
+
+# ----------------------------------------------------------- latest version
+# Bugs HIGH-1: _latest_version() selection pins — Civitai's `index` is NOT
+# chronological (live-verified against real API data, model 4201: the
+# max-index version is "V1.2" created 2023-01-15 while the actual newest
+# release is "V5.1 Hyper (VAE)" created 2024-05-12), so newest createdAt
+# wins whenever present.
+
+def test_latest_version_prefers_newest_created_at_over_max_index():
+    """Bugs HIGH-1: the max-index version is OLDER by createdAt -> the
+    newest-createdAt version wins."""
+    src = CivitaiSource("https://civitai.com")
+    model = {"modelVersions": [
+        {"id": 101, "index": 1, "createdAt": "2023-01-15T00:00:00Z"},
+        {"id": 202, "index": 99, "createdAt": "2023-06-01T00:00:00Z"},
+        {"id": 303, "index": 2, "createdAt": "2024-05-12T00:00:00Z"},
+    ]}
+    assert src._latest_version(model)["id"] == 303
+
+
+def test_latest_version_falls_back_to_max_index_without_created_at():
+    """Bugs HIGH-1: legacy payloads (no createdAt anywhere) -> max by
+    index."""
+    src = CivitaiSource("https://civitai.com")
+    model = {"modelVersions": [
+        {"id": 1, "index": 1},
+        {"id": 2, "index": 42},
+        {"id": 3, "index": 7},
+    ]}
+    assert src._latest_version(model)["id"] == 2
+
+
+def test_latest_version_neither_field_picks_first():
+    """Bugs HIGH-1: no createdAt, no index -> versions[0] (the API lists
+    newest first)."""
+    src = CivitaiSource("https://civitai.com")
+    model = {"modelVersions": [{"id": 5}, {"id": 6}]}
+    assert src._latest_version(model)["id"] == 5
+
+
+def test_latest_version_partial_created_at_prefers_dated_versions():
+    """Bugs HIGH-1: createdAt present on SOME versions -> the dated
+    subset wins over an undated max-index version."""
+    src = CivitaiSource("https://civitai.com")
+    model = {"modelVersions": [
+        {"id": 7, "index": 999},
+        {"id": 8, "index": 1, "createdAt": "2024-01-01T00:00:00Z"},
+    ]}
+    assert src._latest_version(model)["id"] == 8
 
 
 def test_civitai_download_degenerate_remote_name_falls_back(monkeypatch):
@@ -641,6 +695,44 @@ def test_civitai_start_download_appends_token_to_url(monkeypatch, tmp_path):
         assert f.read() == b"token-test-bytes"
 
 
+def test_download_url_allowlist_falls_back_to_first_party(monkeypatch,
+                                                          tmp_path):
+    """Security M-2: a file dict with downloadUrl pointing at
+    https://evil.example.com/x.bin (a remote-controlled host) -> the
+    download request goes to the default /api/download/models/{id} URL
+    instead. The Civitai key is appended to whichever URL is fetched,
+    so a foreign host would have received it."""
+    import hf_ui.sources.civitai as civ
+
+    payload = b"X\x02" * 100
+    sha = hashlib.sha256(payload).hexdigest()
+    files = [{"name": "w.bin", "primary": True,
+              "downloadUrl": "https://evil.example.com/x.bin",
+              "sizeKB": len(payload) / 1024,
+              "hashes": {"SHA256": sha}}]
+
+    src = CivitaiSource("https://civitai.com")
+    monkeypatch.setattr(src, "_fetch_model", lambda mid: _model_payload(files))
+
+    def fake_get(url, **kw):
+        assert url == "https://civitai.com/api/download/models/7", url
+        return _FakeStreamResponse([payload])
+    monkeypatch.setattr(civ.session, "get", fake_get)
+
+    record = state_mod.new_record(id="civitai-42-evil", source="civitai.com",
+                                  name="Evil URL", civitai_model_id=42,
+                                  civitai_dir="42-evil")
+    state_mod.store().upsert(record)
+
+    src.start_download(record)
+
+    assert record["status"] == "done"
+    dest = os.path.join(config.CIVITAI_DIR_COLD, "42-evil", "w.bin")
+    assert os.path.isfile(dest)
+    with open(dest, "rb") as f:
+        assert f.read() == payload
+
+
 def test_civitai_start_download_prunes_stale_version_files(monkeypatch):
     """F5: when file names change between versions, old-version files
     used to linger in the cold dir (size_bytes inflation + make_hot
@@ -866,3 +958,166 @@ def test_civitai_unhot_removes_hot_dir_and_resets_size(monkeypatch):
     assert not os.path.exists(hot)
     assert record["hot"] is False
     assert record["hot_size_bytes"] == 0
+
+
+# ---------------------------------------------------------------- update check (Bugs HIGH-2)
+# check_for_updates() fetches the MODEL payload (one API call; the
+# payload already carries modelVersions) and diffs the LATEST version
+# (newest createdAt, Bugs HIGH-1) against the recorded baseline.
+# hf_ui.sources.civitai.session.get is pinned per-test so the whole
+# suite stays offline (project convention).
+
+class _FakeCheckResponse:
+    def __init__(self, payload, exc=None):
+        self._payload = payload
+        self._exc = exc
+
+    def raise_for_status(self):
+        if self._exc is not None:
+            raise self._exc
+
+    def json(self):
+        return self._payload
+
+
+def _pin_check_payload(monkeypatch, model_payload):
+    import hf_ui.sources.civitai as civ
+
+    def fake_get(url, **kw):
+        assert "/api/v1/models/42" in url, url
+        return _FakeCheckResponse(model_payload)
+
+    monkeypatch.setattr(civ.session, "get", fake_get)
+
+
+def _check_model_payload(latest_version, created_at="2024-01-01T00:00:00Z"):
+    return {"id": 42, "createdAt": created_at,
+            "modelVersions": [latest_version]}
+
+
+def _v8_payload(updated_at="2024-05-12T00:00:00Z"):
+    return {"id": 8, "index": 2, "createdAt": "2024-05-12T00:00:00Z",
+            "updatedAt": updated_at,
+            "files": [{"name": "m.safetensors", "primary": True,
+                       "hashes": {"SHA256": "ab" * 32},
+                       "sizeKB": 1000 / 1024}]}
+
+
+def test_high2_new_release_flags_update(monkeypatch):
+    """Bugs HIGH-2 regression pin: the recorded version id is STALE — a
+    newer version id exists upstream -> update_available=True, both on
+    the returned record and in the persisted state. This is the case
+    the dead stats._check_civitai predecessor could NEVER detect (it
+    re-fetched only the recorded version id)."""
+    import hf_ui.state as st_mod
+    from hf_ui import stats
+
+    tmp = tempfile.mkdtemp()
+    state_path = os.path.join(tmp, "s.json")
+    monkeypatch.setattr(config, "STATE_FILE", state_path)
+    st_mod._store = st_mod.StateStore(state_path)
+
+    rec = st_mod.new_record(
+        id="civitai-42-x", source="civitai.com", name="x",
+        civitai_model_id=42, civitai_version_id=7,
+        remote_version_updated_at="2024-01-01T00:00:00Z",
+        files=[{"name": "m.safetensors", "api_name": "m.safetensors",
+                "sha256": "ab" * 32, "size_bytes": 1000}])
+    st_mod.store().upsert(rec)
+    try:
+        _pin_check_payload(monkeypatch, _check_model_payload(_v8_payload()))
+        out = stats.check_record(dict(rec))
+        assert out["update_available"] is True
+        db = st_mod.store().get("civitai-42-x")
+        assert db["update_available"] is True
+        assert db["last_update_check"], "successful check stamps the throttle"
+    finally:
+        st_mod._store = None
+
+
+def test_high2_settles_unresolved_record_on_first_check(monkeypatch):
+    """Bugs HIGH-2 contract: an unresolved record (import whose metadata
+    fetch failed -> no civitai_version_id) settles on its FIRST update
+    check — the latest version id becomes the baseline (id + files +
+    updatedAt stamp + publish_date) and update_available=False, because
+    a fresh baseline is not 'a new version'."""
+    import hf_ui.state as st_mod
+    from hf_ui import stats
+
+    tmp = tempfile.mkdtemp()
+    state_path = os.path.join(tmp, "s.json")
+    monkeypatch.setattr(config, "STATE_FILE", state_path)
+    st_mod._store = st_mod.StateStore(state_path)
+
+    rec = st_mod.new_record(id="civitai-42-y", source="civitai.com",
+                            name="y", civitai_model_id=42)
+    st_mod.store().upsert(rec)
+    try:
+        _pin_check_payload(monkeypatch, _check_model_payload(_v8_payload()))
+        out = stats.check_record(dict(rec))
+        assert out["update_available"] is False
+        db = st_mod.store().get("civitai-42-y")
+        assert db["civitai_version_id"] == 8
+        assert db["remote_version_updated_at"] == "2024-05-12T00:00:00Z"
+        assert db["publish_date"] == "2024-01-01T00:00:00Z"
+        assert db["files"] == [{"name": "m.safetensors",
+                                "api_name": "m.safetensors",
+                                "size_bytes": 1000,
+                                "sha256": "ab" * 32}]
+    finally:
+        st_mod._store = None
+
+
+def test_high2_same_version_identical_files_no_flag(monkeypatch):
+    """Bugs HIGH-2: same version id + identical primary-file sha/size +
+    unchanged version updatedAt -> update_available=False."""
+    from hf_ui import stats
+
+    rec = {"id": "civitai-42-s", "source": "civitai.com",
+           "civitai_model_id": 42,
+           "civitai_version_id": 8,
+           "remote_version_updated_at": "2024-05-12T00:00:00Z",
+           "files": [{"name": "m.safetensors", "api_name": "m.safetensors",
+                      "sha256": "ab" * 32, "size_bytes": 1000}]}
+    _pin_check_payload(monkeypatch, _check_model_payload(_v8_payload()))
+    out = stats.check_record(rec)
+    assert out["update_available"] is False
+
+
+def test_high2_check_failure_never_stamps_throttle(monkeypatch):
+    """Bugs HIGH-2 contract: network failure -> update_available=None
+    AND last_update_check stays unset (a failed check must not silence
+    the 6 h throttle window)."""
+    import hf_ui.sources.civitai as civ
+    from hf_ui import stats
+
+    def _boom(*a, **k):
+        raise requests.exceptions.ConnectionError("no network")
+
+    monkeypatch.setattr(civ.session, "get", _boom)
+    rec = {"id": "civitai-42-f", "source": "civitai.com",
+           "civitai_model_id": 42,
+           "civitai_version_id": 8,
+           "remote_version_updated_at": "2024-05-12T00:00:00Z",
+           "files": [{"name": "m.safetensors", "api_name": "m.safetensors",
+                      "sha256": "ab" * 32, "size_bytes": 1000}]}
+    out = stats.check_record(rec)
+    assert out["update_available"] is None
+    assert out.get("last_update_check") is None
+
+
+def test_high2_missing_model_id_no_network(monkeypatch):
+    """Bugs HIGH-2: no civitai_model_id at all -> update_available=None
+    with ZERO network calls (the record is uncheckable, not a
+    false positive)."""
+    import hf_ui.sources.civitai as civ
+    from hf_ui import stats
+
+    def _explode(*a, **k):
+        raise AssertionError("no API call without civitai_model_id")
+
+    monkeypatch.setattr(civ.session, "get", _explode)
+    rec = {"id": "civitai-42-z", "source": "civitai.com", "name": "z",
+           "civitai_model_id": None, "files": []}
+    out = stats.check_record(rec)
+    assert out["update_available"] is None

@@ -247,6 +247,7 @@ let candListData = [];    // candidate objects from the 409 response
 let candChoice = null;
 let delId = null;
 
+/* hf-ui:begin-pure-helpers */
 function esc(s) {
   return String(s ?? "").replace(/[&<>"']/g, (c) => (
     { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]
@@ -264,6 +265,7 @@ function fmtDate(s) {
   const d = new Date(s);
   return isNaN(d) ? esc(s) : d.toLocaleDateString();
 }
+/* hf-ui:end-pure-helpers */
 function toast(msg, isErr) {
   const t = $("toast");
   t.textContent = msg;

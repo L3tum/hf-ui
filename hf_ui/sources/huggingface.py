@@ -4,11 +4,72 @@ import logging
 import os
 import shutil
 
-from .. import config, state, stats
+from .. import config, state
+from ..records import ModelRecord
 from ..util import SHA_RE, dir_size, iso_value
 from .base import ModelSource, is_safe_model_path, repo_dir_name
 
 log = logging.getLogger("hf_ui.huggingface")
+
+
+# ---------------------------------------------------------------------------
+# Cache-layout helpers
+# (Arch Major 1: moved from stats.py — the HF cache layout is HF-source
+# knowledge, not stats knowledge; stats.py re-exports them for now)
+# ---------------------------------------------------------------------------
+
+def hf_repo_cache_dir(home: str, repo_id: str) -> str:
+    return os.path.join(home, "hub", repo_dir_name(repo_id))
+
+
+# L-1: a "sha" that is not 40 lowercase hex chars (a mistagged tag like
+# "v1.2.3", or a user-supplied head_commit) would index a phantom
+# snapshot dir and report 0 bytes instead of warning. Validator is
+# util.SHA_RE (S2: no longer a local duplicate).
+
+
+def hf_head_commit(repo_id: str) -> str | None:
+    """Head commit of a repo in the cold cache (content of refs/main)."""
+    refs = os.path.join(hf_repo_cache_dir(config.HF_HOME_COLD, repo_id), "refs", "main")
+    if os.path.isfile(refs):
+        try:
+            with open(refs) as f:
+                return f.read().strip() or None
+        except OSError:
+            return None
+    return None
+
+
+def hf_repo_size(home: str, repo_id: str, head_commit: str | None) -> int:
+    """Size of the repo's current snapshot dir (the 'measured' size
+    the UI shows).
+
+    Shared-blob symlinks count once: dedup by (st_dev, st_ino) --
+    same semantics as util.dir_size(), which this now delegates to
+    (review Simplify S1)."""
+    if not head_commit:
+        return 0
+    # L-1: refuse non-sha head values (see util.SHA_RE).
+    if not SHA_RE.match(head_commit):
+        log.warning("hf_repo_size: %r is not a git sha; refusing to "
+                    "measure", head_commit)
+        return 0
+    return dir_size(os.path.join(hf_repo_cache_dir(home, repo_id),
+                                "snapshots", head_commit))
+
+
+# One HfApi client per process (Arch M2: check-all used to construct one
+# per model). Lazy so importing this module does not import
+# huggingface_hub.
+_HF_API = None
+
+
+def _hf_api():
+    global _HF_API
+    if _HF_API is None:
+        from huggingface_hub import HfApi
+        _HF_API = HfApi(token=config.HF_TOKEN or None)
+    return _HF_API
 
 
 def _downloaded_commit_sha(repo_id: str, result) -> str | None:
@@ -18,7 +79,7 @@ def _downloaded_commit_sha(repo_id: str, result) -> str | None:
     fall back to extracting the sha from the return value (huggingface-hub
     ==1.31.0 returns the snapshot dir path in cache-only mode).
     """
-    sha = stats.hf_head_commit(repo_id)
+    sha = hf_head_commit(repo_id)
     # S2: shared validator (util.SHA_RE), not a local copy.
     if sha and SHA_RE.match(sha):
         return sha
@@ -39,7 +100,7 @@ class HuggingFaceSource(ModelSource):
 
     # -- download ---------------------------------------------------------
 
-    def start_download(self, record: dict):
+    def start_download(self, record: ModelRecord):
         from huggingface_hub import HfApi, snapshot_download
 
         repo_id = record["repo_id"]
@@ -52,9 +113,13 @@ class HuggingFaceSource(ModelSource):
                                "managed root")
         log.info("%s: starting snapshot_download (local_dir=%s include=%s)",
                  repo_id, local_dir, record.get("include"))
+        # Arch Minor 4: pin the COLD cache root per call — huggingface_hub
+        # no longer reads a process-wide HF_HOME env var (config.py used
+        # to set it at import time; that mutation is gone).
         result = snapshot_download(
             repo_id=repo_id,
             token=config.HF_TOKEN or None,
+            cache_dir=os.path.join(config.HF_HOME_COLD, "hub"),
             local_dir=local_dir,
             allow_patterns=record.get("include") or None,
         )
@@ -78,9 +143,39 @@ class HuggingFaceSource(ModelSource):
         record["message"] = ""
         log.info("%s: download done (commit %s)", repo_id, record["remote_sha"])
 
+    # -- update check (Arch Major 1/3: moved from stats._check_hf) -------
+
+    def check_for_updates(self, record: ModelRecord):
+        """Bugs HIGH-2 / Arch Major 1: the HF-side update check — remote
+        head sha vs the recorded baseline (record.remote_sha, falling
+        back to the local refs/main head).
+
+        Mutates `record` in place and never raises: a missing repo_id
+        (F6: hand-edited state.json records) or a repo_info() failure
+        settles update_available=None WITHOUT stamping
+        last_update_check (a failed check must not silence the 6 h
+        throttle window).
+        """
+        repo_id = record.get("repo_id")
+        if not repo_id:
+            record["update_available"] = None
+            return
+        try:
+            info = _hf_api().repo_info(repo_id)
+        except Exception as e:
+            log.warning("%s: update check failed: %s", repo_id, e)
+            record["update_available"] = None
+            return
+        # Only stamp last_update_check on a successful check, so a failed
+        # check does not silence the 6 h throttle window.
+        record["last_update_check"] = state.now_iso()
+        baseline = record.get("remote_sha") or hf_head_commit(repo_id)
+        record["remote_last_modified"] = iso_value(getattr(info, "last_modified", None))
+        record["update_available"] = (info.sha != baseline) if baseline else None
+
     # -- make hot ---------------------------------------------------------
 
-    def make_hot(self, record: dict):
+    def make_hot(self, record: ModelRecord):
         repo_id = record["repo_id"]
         cold = os.path.join(config.HF_HOME_COLD, "hub", repo_dir_name(repo_id))
         hot = os.path.join(config.HF_HOME_HOT, "hub", repo_dir_name(repo_id))
@@ -93,9 +188,9 @@ class HuggingFaceSource(ModelSource):
         log.info("%s: verifying hot cache (snapshot_download with cache_dir=%s)",
                  repo_id, os.path.join(config.HF_HOME_HOT, "hub"))
         # Re-run snapshot_download against the HOT cache so anything missing
-        # or corrupt gets (re)downloaded there. cache_dir= overrides the
-        # process-wide HF_HOME (= cold cache) set at import time, so this
-        # works in-process — no subprocess needed.
+        # or corrupt gets (re)downloaded there. cache_dir= pins the cache
+        # root per call (Arch Minor 4: no process-wide HF_HOME env
+        # mutation), so this works in-process — no subprocess needed.
         from huggingface_hub import snapshot_download
 
         snapshot_download(
@@ -150,7 +245,7 @@ class HuggingFaceSource(ModelSource):
                     shutil.copy2(src, abs_target)
                     log.info("hot cache: copied shared blob from cold: %s", rel)
 
-    def unhot(self, record: dict):
+    def unhot(self, record: ModelRecord):
         hot = os.path.join(config.HF_HOME_HOT, "hub", repo_dir_name(record["repo_id"]))
         if os.path.isdir(hot):
             shutil.rmtree(hot)
@@ -162,7 +257,7 @@ class HuggingFaceSource(ModelSource):
 
     # -- delete -----------------------------------------------------------
 
-    def start_delete(self, record: dict):
+    def start_delete(self, record: ModelRecord):
         repo_id = record["repo_id"]
         local_dir = record.get("local_dir")
         if local_dir:
@@ -179,10 +274,10 @@ class HuggingFaceSource(ModelSource):
 
     # -- size -------------------------------------------------------------
 
-    def record_size(self, record: dict) -> int:
+    def record_size(self, record: ModelRecord) -> int:
         repo_id = record["repo_id"]
         local_dir = record.get("local_dir")
         if local_dir and os.path.isdir(local_dir):
             return dir_size(local_dir)
-        head = record.get("remote_sha") or stats.hf_head_commit(repo_id)
-        return stats.hf_repo_size(config.HF_HOME_COLD, repo_id, head)
+        head = record.get("remote_sha") or hf_head_commit(repo_id)
+        return hf_repo_size(config.HF_HOME_COLD, repo_id, head)

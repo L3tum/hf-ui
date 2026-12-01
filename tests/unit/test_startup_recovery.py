@@ -7,14 +7,14 @@ records left in a busy status by a dead process must be reconciled to
 """
 import os
 
-from hf_ui import config, server
+from hf_ui import config, reconcile, server
 from hf_ui import state as state_mod
 
 
 def test_reconcile_marks_every_busy_status_error():
     """A record stuck in ANY busy status by a dead process must end in
     status='error' after startup reconciliation — recoverable via the API."""
-    from hf_ui.server import BUSY_STATUSES
+    from hf_ui.records import BUSY_STATUSES
 
     st = state_mod.store()
     for i, status in enumerate(sorted(BUSY_STATUSES)):
@@ -22,7 +22,7 @@ def test_reconcile_marks_every_busy_status_error():
             id=f"org--stuck-{i}", source="huggingface",
             name=f"org/stuck-{i}", repo_id=f"org/stuck-{i}", status=status))
 
-    server._reconcile_interrupted_jobs()
+    reconcile._reconcile_interrupted_jobs()
 
     for i in range(len(BUSY_STATUSES)):
         rec = st.get(f"org--stuck-{i}")
@@ -43,7 +43,7 @@ def test_reconcile_leaves_done_and_error_records_alone():
                                    status="error", message="old failure",
                                    error="old failure"))
 
-    server._reconcile_interrupted_jobs()
+    reconcile._reconcile_interrupted_jobs()
 
     assert st.get("org--ok")["status"] == "done"
     assert st.get("org--ok")["message"] == "all good"
@@ -65,7 +65,7 @@ def test_clean_stale_part_files_removes_parts_and_meta():
         with open(p, "wb") as f:
             f.write(b"x" * 8)
 
-    server._clean_stale_part_files()
+    reconcile._clean_stale_part_files()
 
     assert not os.path.exists(part), "stale .part must be removed at startup"
     assert not os.path.exists(meta), \
@@ -82,7 +82,7 @@ def test_clean_stale_state_tmp_removes_leaked_temp_files():
     with open(tmp, "w") as f:
         f.write("{}")
 
-    server._clean_stale_state_tmp()
+    reconcile._clean_stale_state_tmp()
 
     assert not os.path.exists(tmp)
     # the state file itself (if present) is untouched — only .state-*.tmp
@@ -109,7 +109,7 @@ def test_gc_removes_orphaned_blobs_and_keeps_referenced():
         f.write(b"orphan-blob")
     os.symlink(referenced, os.path.join(snap, "model.bin"))
 
-    server._gc_orphaned_hot_blobs()
+    reconcile._gc_orphaned_hot_blobs()
 
     assert os.path.exists(referenced), \
         "a blob still referenced by a hot repo symlink must survive"
@@ -127,7 +127,7 @@ def test_gc_skips_symlinks_inside_blobs_dir():
         f.write(b"orphan-blob")
     os.symlink("/etc/hostname", os.path.join(blobs, "evil-link"))
 
-    server._gc_orphaned_hot_blobs()
+    reconcile._gc_orphaned_hot_blobs()
 
     assert not os.path.exists(orphan), "regular orphan files are GC'd"
     assert os.path.islink(os.path.join(blobs, "evil-link")), \
@@ -140,6 +140,6 @@ def test_gc_noop_when_blobs_dir_missing():
     blobs = os.path.join(config.HF_HOME_HOT, "hub", "blobs")
     assert not os.path.exists(blobs)
 
-    server._gc_orphaned_hot_blobs()   # must not raise
+    reconcile._gc_orphaned_hot_blobs()   # must not raise
 
     assert not os.path.exists(blobs), "GC must not create the blobs dir"

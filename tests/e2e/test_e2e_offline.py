@@ -4,8 +4,9 @@ Drives the WHOLE model lifecycle through the real API routes, the real
 job wrappers, and the real source code — monkeypatching only the network
 boundaries: `huggingface_hub.snapshot_download` (the downloader),
 `huggingface_hub.HfApi` at module level (the download job's repo_info
-lookup imports it at call time, LOW-1), and the `stats._HF_API` instance
-used by the update check.
+lookup imports it at call time, LOW-1), and the `sources.huggingface._HF_API`
+instance used by the update check (Arch Major 1: the lazy holder moved
+from stats.py to sources/huggingface.py).
 This is the offline counterpart of scripts/smoke_test.sh (which does
 the same against a live server + real repos):
 
@@ -21,7 +22,7 @@ from types import SimpleNamespace
 
 import huggingface_hub
 
-import hf_ui.stats as stats
+import hf_ui.sources.huggingface as hf_src
 from hf_ui import config
 from hf_ui import state as state_mod
 
@@ -75,7 +76,9 @@ def test_full_lifecycle_offline(client, monkeypatch):
     # download job's repo_info lookup hits _FakeHfApi, not the network.
     monkeypatch.setattr(huggingface_hub, "HfApi",
                         lambda token=None: _FakeHfApi(token))
-    monkeypatch.setattr(stats, "_HF_API", _FakeHfApi())
+    # Arch Major 1: the update check's HfApi instance now lives in
+    # sources/huggingface.py (the lazy _hf_api() holder).
+    monkeypatch.setattr(hf_src, "_HF_API", _FakeHfApi())
 
     # 1. ADD ---------------------------------------------------------
     r = client.post("/api/models",

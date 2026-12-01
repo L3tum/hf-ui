@@ -71,6 +71,18 @@ jobs:
       - name: Lint with ruff
         run: ruff check hf_ui/ tests/
 
+      # Tests M1: pin the client-side esc()/humanSize/fmtDate helpers
+      # with the built-in Node runner (ubuntu-latest ships Node.js
+      # preinstalled, so no setup-node action is needed). The test file
+      # extracts the marked pure-helper block from index.html and
+      # evaluates it — zero JS dependencies, zero network.
+      # The argument is a glob pattern, not a directory path: since
+      # Node.js v22, `node --test` treats positional args as globs (a
+      # bare directory fails with MODULE_NOT_FOUND), and Node's docs
+      # recommend quoting the pattern to keep Node doing the matching.
+      - name: Frontend helper pins (node --test)
+        run: node --test "tests/frontend/*.test.mjs"
+
   docker-image:
     name: Build and smoke-run the Docker image
     runs-on: ubuntu-latest

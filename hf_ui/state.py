@@ -9,6 +9,8 @@ import threading
 import time
 from datetime import datetime, timezone
 
+from .records import ModelRecord
+
 log = logging.getLogger("hf_ui.state")
 
 
@@ -113,7 +115,10 @@ class StateStore:
                     for mid, r in self._data["models"].items()}
 
     def load(self):
-        """Re-read the state file from disk (replaces in-memory data)."""
+        """Re-read the state file from disk (replaces in-memory data).
+
+        (test-only surface — the process-wide singleton is never
+        reloaded in production)."""
         with self._lock:
             self._load()
 
@@ -167,7 +172,7 @@ def store() -> StateStore:
     return _store
 
 
-def new_record(**fields) -> dict:
+def new_record(**fields) -> ModelRecord:
     """Build a record with all schema fields defaulted."""
     rec = {
         "id": None,

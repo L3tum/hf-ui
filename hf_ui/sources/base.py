@@ -2,6 +2,8 @@
 import os
 import re
 
+from ..records import ModelRecord
+
 
 def _is_strictly_inside(path: str, base_dirs) -> bool:
     """True when `path` (resolved) is STRICTLY inside one of `base_dirs`
@@ -31,9 +33,17 @@ class ModelSource:
 
     Job-function contract (called from server.py job wrappers):
       - start_download(record): mutate `record` in place; set status="done"
-        on success, raise on failure.
-      - make_hot(record) / start_update(record) / unhot(record) /
-        start_delete(record): same pattern.
+        on success, raise on failure. The update job calls the same
+        method (Ponytail D1: the start_update shim is gone — an update
+        IS a re-download of the latest version).
+      - make_hot(record) / unhot(record) / start_delete(record): same
+        pattern.
+    Update-check contract (Arch Major 1/3): check_for_updates(record) is
+    called by stats.check_record from the server side; it mutates
+    `record` in place (update_available / last_update_check / ...) and
+    NEVER raises — remote failures settle update_available=None. The
+    base default is a no-op for sources without remote state (torrent);
+    subclasses with remote state override.
     Persistence contract (Arch M3): the caller does NOT upsert the whole
     mutated record (that would clobber field updates written concurrently
     mid-job, e.g. a check_one's update_available badge during a download).
@@ -55,22 +65,26 @@ class ModelSource:
         """
         raise NotImplementedError
 
-    def start_download(self, record: dict):
+    def start_download(self, record: ModelRecord):
         raise NotImplementedError
 
-    def start_update(self, record: dict):
-        self.start_download(record)
+    def check_for_updates(self, record: ModelRecord):
+        # Arch Major 1/3: no remote update semantics by default — sources
+        # without remote state (torrent) inherit this no-op; the HF and
+        # Civitai sources override. Mutates `record` in place, never
+        # raises (see the class docstring contract).
+        pass
 
-    def make_hot(self, record: dict):
+    def make_hot(self, record: ModelRecord):
         raise NotImplementedError
 
-    def unhot(self, record: dict):
+    def unhot(self, record: ModelRecord):
         raise NotImplementedError
 
-    def start_delete(self, record: dict):
+    def start_delete(self, record: ModelRecord):
         raise NotImplementedError
 
-    def record_size(self, record: dict) -> int:
+    def record_size(self, record: ModelRecord) -> int:
         raise NotImplementedError
 
 
@@ -80,6 +94,12 @@ class CandidatesError(Exception):
     def __init__(self, candidates):
         self.candidates = candidates
         super().__init__(f"{len(candidates)} candidate models")
+
+
+class RemoteLookupError(Exception):
+    """Remote lookup (search/model fetch) failed — network or upstream
+    HTTP error (Arch Minor 3 / Tests M5). The route layer turns it into
+    a clean 400 instead of leaking transport details."""
 
 
 # Canonical Civitai base hosts — the single source of truth (Ponytail N3:

@@ -281,10 +281,12 @@ def test_update_check_flags_new_version(monkeypatch):
     """M5: remote sha differs from recorded -> update_available=True."""
     import huggingface_hub
 
+    import hf_ui.sources.huggingface as hf_src
     from hf_ui import stats
 
     # Reset the shared client so the patched HfApi is the one used.
-    monkeypatch.setattr(stats, "_HF_API", None)
+    # (Arch Major 1: the client lives in the HF source module now.)
+    monkeypatch.setattr(hf_src, "_HF_API", None)
     monkeypatch.setattr(huggingface_hub, "HfApi",
                         lambda token=None: _FakeHfApi("f" * 40))
     rec = state_mod.new_record(id="org--x", source="huggingface",
@@ -308,10 +310,12 @@ def test_update_check_flags_new_version(monkeypatch):
 def test_update_check_network_failure_marks_unknown(monkeypatch):
     import huggingface_hub
 
+    import hf_ui.sources.huggingface as hf_src
     from hf_ui import stats
 
     # Reset the shared client (a previous test may have cached a fake).
-    monkeypatch.setattr(stats, "_HF_API", None)
+    # (Arch Major 1: the client lives in the HF source module now.)
+    monkeypatch.setattr(hf_src, "_HF_API", None)
 
     def boom(token=None):
         raise ConnectionError("no network")
@@ -328,7 +332,7 @@ def test_update_check_network_failure_marks_unknown(monkeypatch):
 # ---------------------------------------------------------------- check-all throttle (M7)
 def test_check_all_throttle_and_force(monkeypatch):
     from hf_ui import stats
-    from hf_ui.server import _job_check_all
+    from hf_ui.workflows import _job_check_all
 
     calls = []
     monkeypatch.setattr(stats, "check_record", lambda rec: calls.append(rec["id"]))
@@ -393,7 +397,7 @@ def test_scrub_replaces_paths_and_secrets(monkeypatch):
     become $VAR names, the Civitai API key and the HF token never
     survive (L-NEW-5)."""
     from hf_ui import config
-    from hf_ui.server import _scrub
+    from hf_ui.workflows import _scrub
 
     msg = f"failed inside {config.MODEL_ROOT}/x and {config.HOT_MODEL_ROOT}/y"
     out = _scrub(msg)
@@ -427,7 +431,7 @@ def test_job_download_drops_result_when_record_removed_mid_job(monkeypatch):
     stale copy (regression would bring deleted records back to life)."""
 
     import hf_ui.state as s_mod
-    from hf_ui import server
+    from hf_ui import workflows
     from hf_ui.sources.huggingface import HuggingFaceSource
 
     path = os.path.join(tempfile.mkdtemp(), "s.json")
@@ -443,7 +447,7 @@ def test_job_download_drops_result_when_record_removed_mid_job(monkeypatch):
 
         monkeypatch.setattr(HuggingFaceSource, "start_download",
                            fake_start_download)
-        server._job_download("org--gone")
+        workflows._job_download("org--gone")
         assert s_mod.store().get("org--gone") is None, \
             "removed record must not be resurrected by the job's final write"
     finally:
@@ -455,7 +459,7 @@ def test_job_download_persists_error_status_on_failure(monkeypatch):
     not stuck busy) — the CRIT-2-style permanent-deadlock regression."""
 
     import hf_ui.state as s_mod
-    from hf_ui import server
+    from hf_ui import workflows
     from hf_ui.sources.huggingface import HuggingFaceSource
 
     path = os.path.join(tempfile.mkdtemp(), "s.json")
@@ -470,7 +474,7 @@ def test_job_download_persists_error_status_on_failure(monkeypatch):
 
         monkeypatch.setattr(HuggingFaceSource, "start_download",
                            fake_start_download)
-        server._job_download("org--fail")
+        workflows._job_download("org--fail")
         rec = s_mod.store().get("org--fail")
         assert rec["status"] == "error"
         assert "simulated network failure" in rec["message"]
@@ -478,9 +482,11 @@ def test_job_download_persists_error_status_on_failure(monkeypatch):
         s_mod._store = None
 
 
-# ---------------------------------------------------------------- _check_civitai (Tests B2)
-# NOTE: respx only intercepts httpx transports; stats._check_civitai uses
-# requests, so these tests monkeypatch stats' shared session's .get().
+# ---------------------------------------------------------------- update check (Tests B2)
+# NOTE: respx only intercepts httpx transports; the Civitai check now
+# goes through CivitaiSource._api_get -> hf_ui.sources.civitai.session,
+# so these tests monkeypatch that shared session's .get().
+
 
 class _FakeResponse:
     def __init__(self, json_body=None, exc=None):
@@ -497,8 +503,14 @@ class _FakeResponse:
 
 def test_check_civitai_flags_updated_version(monkeypatch):
     """The headline update-badge path for Civitai models: remote updatedAt
-    differs from the recorded one -> update_available=True."""
+    differs from the recorded one -> update_available=True.
+
+    Bugs HIGH-2: the payload faked here is the MODEL payload
+    (GET /api/v1/models/{id}) — the check fetches the model once and
+    diffs the LATEST version (newest createdAt) against the record.
+    """
     from hf_ui import stats
+    from hf_ui.sources.civitai import session as civ_session
 
     rec = state_mod.new_record(
         id="civitai-42-x", source="civitai.com", name="x",
@@ -506,13 +518,18 @@ def test_check_civitai_flags_updated_version(monkeypatch):
         remote_version_updated_at="2024-01-01T00:00:00Z",
         files=[{"name": "m.safetensors", "api_name": "m.safetensors",
                 "sha256": "ab" * 32, "size_bytes": 1000}])
-    monkeypatch.setattr(stats._session, "get",
+    monkeypatch.setattr(civ_session, "get",
                         lambda *a, **k: _FakeResponse(json_body={
-                            "updatedAt": "2024-06-01T00:00:00Z",
-                            "files": [{"name": "m.safetensors",
-                                       "primary": True,
-                                       "hashes": {"SHA256": "ab" * 32},
-                                       "sizeKB": 1000 / 1024}],
+                            "id": 42,
+                            "modelVersions": [{
+                                "id": 7, "index": 1,
+                                "createdAt": "2024-02-01T00:00:00Z",
+                                "updatedAt": "2024-06-01T00:00:00Z",
+                                "files": [{"name": "m.safetensors",
+                                           "primary": True,
+                                           "hashes": {"SHA256": "ab" * 32},
+                                           "sizeKB": 1000 / 1024}],
+                            }],
                         }))
     stats.check_record(rec)
     assert rec["update_available"] is True
@@ -521,6 +538,7 @@ def test_check_civitai_flags_updated_version(monkeypatch):
 
 def test_check_civitai_same_version_no_update(monkeypatch):
     from hf_ui import stats
+    from hf_ui.sources.civitai import session as civ_session
 
     rec = state_mod.new_record(
         id="civitai-42-x", source="civitai.com", name="x",
@@ -528,33 +546,41 @@ def test_check_civitai_same_version_no_update(monkeypatch):
         remote_version_updated_at="2024-01-01T00:00:00Z",
         files=[{"name": "m.safetensors", "api_name": "m.safetensors",
                 "sha256": "ab" * 32, "size_bytes": 1000}])
-    monkeypatch.setattr(stats._session, "get",
+    monkeypatch.setattr(civ_session, "get",
                         lambda *a, **k: _FakeResponse(json_body={
-                            "updatedAt": "2024-01-01T00:00:00Z",
-                            "files": [{"name": "m.safetensors",
-                                       "primary": True,
-                                       "hashes": {"SHA256": "ab" * 32},
-                                       "sizeKB": 1000 / 1024}],
+                            "id": 42,
+                            "modelVersions": [{
+                                "id": 7, "index": 1,
+                                "createdAt": "2024-01-01T00:00:00Z",
+                                "updatedAt": "2024-01-01T00:00:00Z",
+                                "files": [{"name": "m.safetensors",
+                                           "primary": True,
+                                           "hashes": {"SHA256": "ab" * 32},
+                                           "sizeKB": 1000 / 1024}],
+                            }],
                         }))
     stats.check_record(rec)
     assert rec["update_available"] is False
 
 
 def test_check_civitai_network_failure_marks_unknown(monkeypatch):
-    """Network failure -> update_available=None (never True/False)."""
+    """Network failure -> update_available=None (never True/False).
+    Bugs HIGH-2 contract: a failed check must NOT stamp the throttle."""
     import requests
 
     from hf_ui import stats
+    from hf_ui.sources.civitai import session as civ_session
 
     rec = state_mod.new_record(
         id="civitai-42-x", source="civitai.com", name="x",
         civitai_model_id=42, civitai_version_id=7,
         remote_version_updated_at="2024-01-01T00:00:00Z", files=[])
-    monkeypatch.setattr(stats._session, "get",
+    monkeypatch.setattr(civ_session, "get",
                         lambda *a, **k: (_ for _ in ()).throw(
                             requests.exceptions.ConnectionError("no network")))
     stats.check_record(rec)
     assert rec["update_available"] is None
+    assert rec["last_update_check"] is None
     assert rec["last_update_check"] is None   # failed check must not stamp the throttle
 
 

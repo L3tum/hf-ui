@@ -158,9 +158,9 @@ def test_add_model_hf_token_scrubbed_in_error(client, monkeypatch):
 
 def test_import_civitai_settles_version_metadata(client, monkeypatch):
     """F4 regression: importing a pre-existing civitai dir must record the
-    remote version id + files (so the update badge settles instead of
-    showing a permanent '?' / false 'new version'), and must survive a
-    metadata-fetch failure (best-effort)."""
+    remote version id + files (so the update badge is accurate from the
+    first poll — a record without them settles only on its first update
+    check), and must survive a metadata-fetch failure (best-effort)."""
     from hf_ui.sources.civitai import CivitaiSource
 
     model_payload = {
@@ -299,13 +299,18 @@ def test_import_hf_already_tracked_409(client):
 def test_update_route_settles_record_and_clears_badge(client, monkeypatch):
     """Tests M2: POST /api/models/{id}/update queues the update job; on
     success the record ends status='done' with update_available cleared
-    (the badge must not linger)."""
+    (the badge must not linger).
+
+    Bugs HIGH-2 / server-side note: an update IS a re-download of the
+    latest version (workflows._job_download with updating=True ->
+    start_download), so the fake lands on start_download — the old
+    start_update override no longer exists (base shim removed)."""
     calls = []
 
-    def fake_start_update(_self, record):
+    def fake_start_download(_self, record):
         calls.append(record["repo_id"])
 
-    monkeypatch.setattr(HuggingFaceSource, "start_update", fake_start_update)
+    monkeypatch.setattr(HuggingFaceSource, "start_download", fake_start_download)
 
     st = state_mod.store()
     st.upsert(state_mod.new_record(

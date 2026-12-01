@@ -14,7 +14,7 @@ failure isolation between records.
 """
 from datetime import datetime, timedelta, timezone
 
-from hf_ui import server, stats
+from hf_ui import server, stats, workflows
 from hf_ui import state as state_mod
 
 
@@ -41,7 +41,7 @@ def test_check_all_skips_mutating_but_checks_pending_and_error(monkeypatch):
     monkeypatch.setattr(stats, "check_record",
                         lambda r: checked.append(r["id"]))
 
-    server._job_check_all(force=True)
+    workflows._job_check_all(force=True)
 
     assert sorted(checked) == ["org--err", "org--s3"], \
         f"pending (s3) + error must be checked, mutating statuses skipped: {checked}"
@@ -72,12 +72,12 @@ def test_check_all_throttle_skips_recent_unless_forced(monkeypatch):
     checked = []
     monkeypatch.setattr(stats, "check_record", lambda r: checked.append(r["id"]))
 
-    server._job_check_all(force=False)
+    workflows._job_check_all(force=False)
     assert sorted(checked) == ["never", "stale"], \
         f"recently-checked record must be throttled: {checked}"
 
     checked.clear()
-    server._job_check_all(force=True)
+    workflows._job_check_all(force=True)
     assert sorted(checked) == ["never", "recent", "stale"], \
         "force must bypass the throttle"
 
@@ -94,7 +94,7 @@ def test_check_all_unparseable_timestamp_is_checked(monkeypatch):
     checked = []
     monkeypatch.setattr(stats, "check_record", lambda r: checked.append(r["id"]))
 
-    server._job_check_all(force=False)   # must not raise ValueError
+    workflows._job_check_all(force=False)   # must not raise ValueError
     assert checked == ["garbled"]
 
 
@@ -114,7 +114,7 @@ def test_check_all_one_failing_record_does_not_stop_others(monkeypatch):
         checked.append(r["id"])
     monkeypatch.setattr(stats, "check_record", flaky)
 
-    server._job_check_all(force=True)    # must not raise
+    workflows._job_check_all(force=True)    # must not raise
 
     assert sorted(checked) == ["org--f0", "org--f2"], \
         "the failing record must not stop its siblings"

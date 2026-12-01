@@ -1,0 +1,126 @@
+"""Startup reconciliation: settle records interrupted by a dead process
+and sweep the stale files that pass left behind.
+
+Arch Major 2: moved out of server.py — the app-assembly module no longer
+carries the recovery machinery; the lifespan just calls
+run_startup_reconciliation().
+"""
+import contextlib
+import glob
+import logging
+import os
+
+from . import config
+from . import state as state_mod
+from .records import BUSY_STATUSES
+
+log = logging.getLogger("hf_ui.reconcile")
+
+
+# ---------------------------------------------------------------------------
+# Startup reconciliation (CRIT-2)
+# ---------------------------------------------------------------------------
+
+def _reconcile_interrupted_jobs():
+    """Mark records stuck in a busy status as `error` after a restart.
+
+    status is persisted when a job starts; if the previous process died
+    mid-job (deploy, OOM, SIGTERM) no job is actually running, and without
+    this step DELETE/hot/update would refuse with 409 'model is busy'
+    forever, unrecoverable from the API.
+    """
+    st = state_mod.store()
+    for mid, rec in st.models().items():
+        if rec.get("status") in BUSY_STATUSES:
+            log.warning("%s: interrupted by server restart (was %s)",
+                        mid, rec.get("status"))
+            st.update(mid, status="error", message="interrupted by server restart",
+                      error="job interrupted by server restart")
+
+
+def _clean_stale_part_files():
+    """Remove *.part files (and their .part.meta resume sidecars) left by
+    an interrupted Civitai download.
+
+    Civitai downloads stream to <dest>.part then os.replace(); at startup
+    no job is running, so any .part file is from a dead process. Keeping
+    the partial file across a restart would let a stale byte-prefix from
+    a DIFFERENT server lifetime poison a resumed download, so we clean
+    both at boot (resume only works within one server lifetime).
+    """
+    if not os.path.isdir(config.CIVITAI_DIR_COLD):
+        return
+    for part in glob.glob(os.path.join(config.CIVITAI_DIR_COLD, "*", "*.part")):
+        for p in (part, part + ".meta"):
+            with contextlib.suppress(OSError):
+                os.unlink(p)
+                log.info("removed stale partial download: %s", p)
+
+
+def _clean_stale_state_tmp():
+    """F8: `.state-*.tmp` are the temp files of atomic state writes; they
+    only survive a SIGKILL between write and rename. At startup no write
+    is in flight, so any leftover is garbage from a dead process."""
+    d = os.path.dirname(config.STATE_FILE)
+    if not os.path.isdir(d):
+        return
+    for tmp in glob.glob(os.path.join(d, ".state-*.tmp")):
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+            log.info("removed stale state temp file: %s", tmp)
+
+
+def _gc_orphaned_hot_blobs():
+    """Arch Minor 1: unhot/delete remove the hot repo dir but leave the
+    shared content-addressed blobs under $HF_HOME_HOT/hub/blobs/ — a slow
+    disk leak. GC pass: keep every blob still referenced by a symlink
+    inside a live hot repo, delete the rest. Conservative on purpose:
+    files only, only inside hub/blobs/, only when positively unreferenced
+    (symlink targets resolve with realpath).
+
+    Arch M2 / F9 / Perf Major 1: runs at STARTUP ONLY now. The two
+    mid-operation call sites (delete job / unhot route) were removed:
+    the two-phase pass had no lock (a blob created between collect and
+    delete was treated as orphan -> dangling symlink in a just-made-hot
+    model) and it walked the entire hot library on the synchronous
+    request path (multi-second stalls on NFS/CIFS roots). Orphaned
+    blobs accumulate until the next restart — accepted trade-off."""
+    hub = os.path.join(config.HF_HOME_HOT, "hub")
+    blobs_root = os.path.join(hub, "blobs")
+    if not os.path.isdir(blobs_root):
+        return
+    blobs_real = os.path.realpath(blobs_root)
+    referenced = set()
+    for entry in os.listdir(hub):
+        repo_path = os.path.join(hub, entry)
+        if not entry.startswith("models--") or not os.path.isdir(repo_path):
+            continue
+        for root, _dirs, files in os.walk(repo_path):
+            for f in files:
+                p = os.path.join(root, f)
+                if not os.path.islink(p):
+                    continue
+                tgt = os.path.realpath(p)
+                if tgt.startswith(blobs_real + os.sep):
+                    referenced.add(tgt)
+    removed = 0
+    for root, _dirs, files in os.walk(blobs_root):
+        for f in files:
+            p = os.path.join(root, f)
+            if os.path.islink(p) or not os.path.isfile(p):
+                continue
+            if os.path.realpath(p) not in referenced:
+                with contextlib.suppress(OSError):
+                    os.unlink(p)
+                    removed += 1
+    if removed:
+        log.info("GC: removed %d orphaned blob(s) from %s", removed, blobs_root)
+
+
+def run_startup_reconciliation():
+    """Called from the app lifespan at startup (Arch Major 2): the four
+    startup passes above, in their established order."""
+    _reconcile_interrupted_jobs()
+    _clean_stale_part_files()
+    _clean_stale_state_tmp()
+    _gc_orphaned_hot_blobs()

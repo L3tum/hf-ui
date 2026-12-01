@@ -25,11 +25,15 @@ LAN.
   and then **re-runs `snapshot_download` against the hot cache**
   (`cache_dir=$HF_HOME_HOT/hub`) so anything missing or corrupt gets
   (re)downloaded there — this fixes the "hot copy sometimes incomplete"
-  problem of plain rsync.
+  problem of plain rsync. It is idempotent: make-hot on an already-hot
+  model returns `{"hot": true}` immediately without re-copying the model
+  (Perf M3).
 - **Remove from hot** (hot copy only, cold keeps).
 - **Update check**: HF compares the remote head commit (`HfApi.repo_info().sha`)
-  against the commit recorded at download time; Civitai compares file
-  SHA256/size and version `updatedAt`. Network failures mark the model
+  against the commit recorded at download time; Civitai picks the LATEST
+  version (newest `createdAt`) and detects new RELEASES (not just in-place
+  file mutation), then compares file SHA256/size and version `updatedAt`
+  within the same version id. Network failures mark the model
   "unknown" (`?`) and do **not** refresh the 6 h throttle stamp.
   "Check all" runs as a tracked background job, skips models checked within
   the last 6 h (UI force checkbox / POST body `{"force": true}` overrides).
@@ -100,6 +104,7 @@ All paths are env-overridable (defaults match the container setup):
 | `HF_UI_USERNAME` | `""` | HTTP Basic auth user (auth is OFF when unset) |
 | `HF_UI_PASSWORD` | `""` | HTTP Basic auth password |
 | `HF_UI_CHECK_INTERVAL` | `21600` | seconds before `check-updates` (all) re-checks a model again |
+| `HF_UI_ALLOW_OPEN_BIND` | `""` | set to `1` to allow a non-loopback bind in open mode (direct runs only; see Security H-1 in `docs/SECURITY.md`) |
 
 Civitai files live in `$MODEL_ROOT/civitai/<modelId>-<slug>/` (cold) and
 `$HOT_MODEL_ROOT/civitai/...` (hot).
@@ -121,9 +126,13 @@ Civitai files live in `$MODEL_ROOT/civitai/<modelId>-<slug>/` (cold) and
   fix shared-blob symlinks whose target resolves outside the repo dir (copy
   the matching file from the cold hub root) → verify/complete with
   `snapshot_download(repo_id, cache_dir=$HF_HOME_HOT/hub)` in-process.
-- **Civitai update check**: `GET {base}/api/v1/model-versions/{versionId}` →
-  compare each file's SHA256/size (matched by raw API file name) and the
-  version `updatedAt` against the recorded values.
+- **Civitai update check**: `GET {base}/api/v1/models/{modelId}` → pick the
+  LATEST version (newest `createdAt`) and compare its version id with the
+  recorded one — a new release fires the badge; when the version id is
+  unchanged, each file's SHA256/size (matched by raw API file name) and
+  the version `updatedAt` are still diffed against the recorded values.
+  Records imported without version metadata settle on their first
+  successful update check (the latest version becomes their baseline).
 - civitai.com and civitai.red expose the identical API v1 with the same
   model IDs; only the `downloadUrl` host differs, so a model downloaded from
   one domain is tracked under the other equally well.
@@ -194,7 +203,11 @@ by hand; records carry `source`, `repo_id` / `civitai_model_id`,
   Civitai downloads entirely, search/metadata still work and the download
   step will report the error in the model's `message`.)
 - Without `HF_UI_USERNAME`/`HF_UI_PASSWORD` the API is unauthenticated —
-  only expose the port to a trusted LAN.
+  only expose the port to a trusted LAN. A direct `python -m hf_ui
+  --host <non-loopback>` in open mode is refused with exit code 2 unless
+  `HF_UI_ALLOW_OPEN_BIND=1` is set explicitly (Security H-1); the Docker
+  entrypoint is unaffected (host-side port mapping is the exposure
+  control).
 - The container runs as unprivileged user `hfui` (uid 1000 by default).
   Bind-mounted model dirs must be writable by that uid; build with
   `--build-arg HFUI_UID=<your uid>` if yours differs.
@@ -218,7 +231,9 @@ by hand; records carry `source`, `repo_id` / `civitai_model_id`,
   record comes back as `status: "error"`, deletable/retryable).
 - **Secret scrubbing:** the Civitai API key **and** the HF token are
   redacted out of download errors before they are logged or persisted to
-  `state.json` (HP-1).
+  `state.json` (HP-1) — job-failure tracebacks are scrubbed with the same
+  pass before they reach the log (Security L-1), not just the persisted
+  fields.
 - **Resumable Civitai downloads:** when a Civitai file download fails
   mid-stream, the partial `.part` file — plus a tiny `.part.meta`
   sidecar identifying the logical file — is **kept**, so the next
@@ -241,6 +256,7 @@ pip install -r requirements-dev.txt     # = requirements.txt + pytest/ruff/cover
 python3 -m pytest tests/ -v            # offline suite, no network needed
 python3 -m coverage run -m pytest -q tests/ && python3 -m coverage report
 ruff check hf_ui/ tests/               # lint (repo standard: zero findings)
+node --test "tests/frontend/*.test.mjs"  # frontend esc()/formatters pins (node:test)
 ```
 
 The suite is offline by design: the sources' HTTP sessions are
@@ -253,6 +269,15 @@ monkeypatched where needed. Layout is layered:
   gates, the poll-path performance guard.
 - `tests/e2e/` — full-lifecycle tests with only the network boundary
   faked (the offline counterpart of `scripts/smoke_test.sh`).
+
+The client-side `esc()` / `humanSize()` / `fmtDate()` helpers in the
+single-file UI are pinned by `tests/frontend/helpers.test.mjs` (Node
+builtins only — zero JS dependencies); it extracts the marked helper
+block from `hf_ui/static/index.html` verbatim.
+
+`scripts/smoke_test.sh` is intentionally **not** run in CI: it needs a
+live network, live Hugging Face / Civitai repos, and writes to the hot
+cache — run it manually before releases.
 
 Coverage is gated: `.coveragerc` sets `fail_under = 85` (measured
 baseline at introduction: 87%). CI fails if the library's coverage

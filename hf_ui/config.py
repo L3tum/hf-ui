@@ -1,9 +1,9 @@
 """All paths and settings, from env vars with container defaults.
 
-IMPORTANT: we set HF_HOME before anything imports huggingface_hub, because
-huggingface_hub reads HF_HOME at import time (module-level constants).
-So importing this module (even indirectly) must happen before any
-huggingface_hub import anywhere in the process.
+Arch Minor 4: no HF_HOME env mutation here anymore — the cache location
+is pinned per call via cache_dir= (see HuggingFaceSource.start_download
+for the cold root, make_hot for the hot root), so import order no
+longer matters.
 """
 import os
 
@@ -37,8 +37,6 @@ STATE_FILE = _env("STATE_FILE", os.path.join(MODEL_ROOT, ".hf-ui", "state.json")
 CIVITAI_DIR_COLD = os.path.join(MODEL_ROOT, "civitai")
 CIVITAI_DIR_HOT = os.path.join(HOT_MODEL_ROOT, "civitai")
 
-# Point huggingface_hub at the COLD cache. This must happen before
-# huggingface_hub is imported anywhere (import-time constants).
-# Per-call overrides (e.g. the hot-cache snapshot_download) pass cache_dir=
-# explicitly and are not affected by this.
-os.environ["HF_HOME"] = HF_HOME_COLD
+# Arch Minor 4: the cache location is pinned per call via cache_dir=
+# (HuggingFaceSource.start_download -> cold root, make_hot -> hot root);
+# there is deliberately no process-wide HF_HOME env mutation here.

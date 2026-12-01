@@ -19,11 +19,12 @@ SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 
 def sizekb_to_bytes(file_meta: dict) -> int:
     """S3: Civitai API reports file sizes in KB (float); convert to
-    bytes exactly the way every consumer must (round, then *1024).
-    Single definition so the update check (stats._check_civitai) and
-    the import settlement (server.import_discovered) can't drift.
+    bytes exactly the way every consumer must (*1024, then round to an
+    int). Single definition so the update check
+    (CivitaiSource.check_for_updates in sources/civitai.py) and the
+    import settlement (server.import_discovered) can't drift.
     Missing/zero sizeKB -> 0."""
-    return int(round((file_meta.get("sizeKB") or 0) * 1024))
+    return round((file_meta.get("sizeKB") or 0) * 1024)
 
 
 def dir_size(path: str) -> int:

@@ -7,8 +7,10 @@ records sitting in busy statuses forever and wasted multi-GB downloads:
   status="error", never leave the record "making_hot").
 - H-3: JobRunner.reset() re-queue path (stale shutdown sentinels must be
   purged AND surviving real job items re-queued, order-preserving).
-- M-1: the production HF update path (base-class start_update ->
-  start_download delegation + local_dir re-validation).
+- M-1: the production HF update path (round 5: the base-class
+  start_update shim is gone — an update IS a start_download re-run;
+  the pin exercises start_download directly + local_dir
+  re-validation).
 """
 import os
 import threading
@@ -16,13 +18,12 @@ import time
 import types
 from concurrent.futures import Future
 
-from hf_ui import config, server
+from hf_ui import config, server, workflows
 from hf_ui import state as state_mod
 from hf_ui.jobs import JobRunner
 from hf_ui.sources import SOURCES
 from hf_ui.sources.base import ModelSource
 from hf_ui.sources.civitai import CivitaiSource
-from hf_ui.sources.huggingface import HuggingFaceSource
 
 
 # ------------------------------------------------------------- H-1: make-hot
@@ -42,7 +43,7 @@ def test_make_hot_failure_settles_error_not_making_hot(monkeypatch):
 
     # _job_make_hot is a plain sync function (the job-wrapper body) —
     # call it directly instead of going through the runner.
-    server._job_make_hot("civitai-42-x")
+    workflows._job_make_hot("civitai-42-x")
 
     rec = st.get("civitai-42-x")
     assert rec["status"] == "error", \
@@ -102,15 +103,18 @@ def test_runner_reset_purges_sentinels_and_reruns_surviving_jobs():
 
 # -------------------------------------------------- M-1: HF update path
 def test_hf_update_delegates_to_start_download(monkeypatch):
-    """Tests M-1: the production HF update path — HuggingFaceSource does
-    NOT override start_update, so start_update(record) is the base-class
-    ModelSource.start_update -> start_download(record), which re-validates
-    local_dir and calls snapshot_download. Never executed in tests before
-    (every other update test fakes start_update itself)."""
+    """Tests M-1 (Ponytail D1): the production HF update path. The
+    base-class start_update shim is REMOVED — an update is a plain
+    re-download (workflows._job_download(updating=True) -> start_download),
+    so this pin asserts start_update no longer exists on the protocol
+    and then exercises start_download(record) directly: it re-validates
+    local_dir and calls snapshot_download. (Pre-D1 the test drove the
+    base-class delegation; every other update test fakes the update
+    entry point itself.)"""
     import huggingface_hub
 
-    # Explicit delegation assertion: the update path IS start_download.
-    assert HuggingFaceSource.start_update is ModelSource.start_update
+    # Explicit assertion: the update shim is gone from the protocol.
+    assert not hasattr(ModelSource, "start_update")
 
     local_dir = os.path.join(config.MODEL_ROOT, "org--local-model")
     os.makedirs(local_dir, exist_ok=True)
@@ -140,7 +144,7 @@ def test_hf_update_delegates_to_start_download(monkeypatch):
         include=None))
     record = st.get("org--repo")
 
-    SOURCES["huggingface"].start_update(record)
+    SOURCES["huggingface"].start_download(record)
 
     assert calls, "snapshot_download must have been called"
     assert calls["repo_id"] == "org/repo"

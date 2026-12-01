@@ -7,8 +7,8 @@ updates to disk immediately (flush()/_FLUSH_DELAY removed).
 """
 import json
 
-from hf_ui import server, stats
 from hf_ui import state as state_mod
+from hf_ui import stats, workflows
 from hf_ui.sources.huggingface import HuggingFaceSource
 
 
@@ -20,7 +20,7 @@ def test_job_delete_unknown_source_settles_to_error():
     st.upsert(state_mod.new_record(id="bogus--del", source="bogus-source",
                                    name="bogus", status="pending"))
 
-    server._job_delete("bogus--del")
+    workflows._job_delete("bogus--del")
 
     rec = st.get("bogus--del")
     assert rec is not None, "the record must survive a failed delete"
@@ -41,7 +41,7 @@ def test_job_delete_failure_keeps_record(monkeypatch):
 
     monkeypatch.setattr(HuggingFaceSource, "start_delete", boom)
 
-    server._job_delete("org--del-fail")
+    workflows._job_delete("org--del-fail")
 
     rec = st.get("org--del-fail")
     assert rec is not None, "the record must survive a failed delete"

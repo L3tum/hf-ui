@@ -23,7 +23,7 @@ _setup_env()
 
 from fastapi.testclient import TestClient  # noqa: E402
 
-from hf_ui import config  # noqa: E402,F401  (imported AFTER env setup)
+from hf_ui import config  # noqa: E402 (imported AFTER env setup)
 from hf_ui.server import app, runner  # noqa: E402
 
 

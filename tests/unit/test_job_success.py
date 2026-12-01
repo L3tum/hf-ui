@@ -17,7 +17,7 @@ import tempfile
 
 import pytest
 
-from hf_ui import server
+from hf_ui import server, workflows
 from hf_ui import state as state_mod
 from hf_ui.sources.huggingface import HuggingFaceSource
 
@@ -43,13 +43,16 @@ def test_update_on_done_record_settles_to_done_not_updating(temp_store, monkeypa
         message="downloading...",      # leftover from the F1 cosmetic half
         update_available=True))
 
-    def fake_start_update(_self, record):
+    def fake_start_download(_self, record):
         record["status"] = "done"      # what the real sources do on success
         record["message"] = ""
         record["downloaded_at"] = "2025-01-01T00:00:00+00:00"
 
-    monkeypatch.setattr(HuggingFaceSource, "start_update", fake_start_update)
-    server._job_download("org--done", updating=True)
+    # Ponytail D1: start_update is gone from the protocol — the update
+    # job calls start_download directly (workflows._job_download,
+    # updating=True).
+    monkeypatch.setattr(HuggingFaceSource, "start_download", fake_start_download)
+    workflows._job_download("org--done", updating=True)
 
     rec = temp_store.get("org--done")
     assert rec["status"] == "done", f"F1: record stuck in {rec['status']!r}"
@@ -74,7 +77,7 @@ def test_make_hot_on_done_record_settles_to_done(temp_store, monkeypatch):
         record["message"] = ""
 
     monkeypatch.setattr(HuggingFaceSource, "make_hot", fake_make_hot)
-    server._job_make_hot("org--hot")
+    workflows._job_make_hot("org--hot")
 
     rec = temp_store.get("org--hot")
     assert rec["status"] == "done", f"F1: record stuck in {rec['status']!r}"
@@ -96,7 +99,7 @@ def test_fresh_download_success_persists_done_and_clears_message(temp_store,
         record["downloaded_at"] = "now"
 
     monkeypatch.setattr(HuggingFaceSource, "start_download", fake_start_download)
-    server._job_download("org--fresh")
+    workflows._job_download("org--fresh")
 
     rec = temp_store.get("org--fresh")
     assert rec["status"] == "done"
@@ -113,7 +116,7 @@ def test_unknown_source_ends_in_error_not_pending(temp_store, monkeypatch):
         id="bogus--id", source="bogus-source", name="bogus",
         status="pending"))
 
-    server._job_download("bogus--id")
+    workflows._job_download("bogus--id")
 
     rec = temp_store.get("bogus--id")
     assert rec["status"] == "error"
@@ -133,7 +136,7 @@ def test_failed_download_persists_size_bytes(temp_store, monkeypatch):
         raise RuntimeError("boom")
 
     monkeypatch.setattr(HuggingFaceSource, "start_download", fake_start_download)
-    server._job_download("org--fail2")
+    workflows._job_download("org--fail2")
 
     rec = temp_store.get("org--fail2")
     assert rec["status"] == "error"
@@ -153,7 +156,7 @@ def test_update_available_not_cleared_by_plain_download(temp_store, monkeypatch)
         record["message"] = ""
 
     monkeypatch.setattr(HuggingFaceSource, "start_download", fake_start_download)
-    server._job_download("org--badge")
+    workflows._job_download("org--badge")
 
     rec = temp_store.get("org--badge")
     assert rec["update_available"] is True
@@ -163,9 +166,9 @@ def test_download_success_persists_sizes_before_done(temp_store, monkeypatch):
     """MEDIUM-2 pin: _persist_sizes() must run BEFORE
     _persist_job_success() on the download success path."""
     calls = []
-    monkeypatch.setattr(server, "_persist_sizes",
+    monkeypatch.setattr(workflows, "_persist_sizes",
                         lambda mid: calls.append("sizes"))
-    monkeypatch.setattr(server, "_persist_job_success",
+    monkeypatch.setattr(workflows, "_persist_job_success",
                         lambda mid, record, extra=None: calls.append("done"))
 
     st = state_mod.store()
@@ -179,6 +182,6 @@ def test_download_success_persists_sizes_before_done(temp_store, monkeypatch):
     monkeypatch.setattr(HuggingFaceSource, "start_download",
                         fake_start_download)
 
-    server._job_download("org--order")
+    workflows._job_download("org--order")
     assert calls == ["sizes", "done"], \
         f"MEDIUM-2: sizes must persist before done, got {calls}"

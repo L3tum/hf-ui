@@ -69,7 +69,11 @@ def test_civitai_add_route_happy_path_end_to_end(client, monkeypatch):
             "publishedAt": "2024-02-01T00:00:00Z",
             "files": [{
                 "name": "pin.bin", "primary": True,
-                "downloadUrl": "https://cdn.example.com/pin.bin",
+                # Security M-2: downloadUrl hosts are allowlisted to
+                # Civitai first-party (CIVITAI_BASES) — the fixture must
+                # use a first-party URL or start_download falls back to
+                # the default /api/download/models/{id} URL anyway.
+                "downloadUrl": "https://civitai.com/api/download/models/9",
                 "sizeKB": 1.0,
                 "hashes": {"SHA256": sha_upper},
             }],
@@ -81,7 +85,7 @@ def test_civitai_add_route_happy_path_end_to_end(client, monkeypatch):
                         lambda self, mid: model_payload)
 
     def fake_get(url, **kw):
-        assert url == "https://cdn.example.com/pin.bin", url
+        assert url == "https://civitai.com/api/download/models/9", url
         return _FakeStreamResponse([payload])
     monkeypatch.setattr(civ.session, "get", fake_get)
 

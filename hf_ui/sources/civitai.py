@@ -10,25 +10,33 @@ import logging
 import os
 import re
 import shutil
+from urllib.parse import urlparse
 
 import requests
 
 from .. import config, state
-from ..util import dir_size, scrub_secrets
-from .base import CandidatesError, ModelSource, slugify
+from ..records import ModelRecord
+from ..util import dir_size, scrub_secrets, sizekb_to_bytes
+from .base import CIVITAI_BASES, CandidatesError, ModelSource, RemoteLookupError, slugify
 
 log = logging.getLogger("hf_ui.civitai")
 
 # M8: one process-wide Civitai HTTP session (connection reuse, HP/F6).
-# Public name because it is intentionally shared across modules —
-# stats.py's update checks import it (as `stats._session`) instead of
-# keeping a second private session for the same API.
+# Public name because it is intentionally shared across modules — the
+# update check (CivitaiSource.check_for_updates) runs ON this session
+# instead of a second private session for the same API.
 session = requests.Session()
 
 # Named timeouts (Lint: magic numbers). The stream read timeout must
 # cover a slow network serving a multi-GB file.
 _API_TIMEOUT_S = 30
 _STREAM_READ_TIMEOUT_S = 1800
+
+# Named constant (Lint: magic numbers). Civitai-specific size-drift
+# tolerance for the update check (moved here from stats.py, Arch Major
+# 1, value unchanged): sizeKB is a coarse float field, so drift within
+# 10 KB is API rounding, not a new version.
+SIZE_DRIFT_TOLERANCE_BYTES = 10 * 1024
 
 _URL_RE = re.compile(r"https?://(?:www\.)?civitai\.(?:com|red)/models/(\d+)")
 
@@ -278,14 +286,23 @@ class CivitaiSource(ModelSource):
     # -- API helpers -------------------------------------------------------
 
     def _api_get(self, path: str, params=None):
-        """GET `path` on the Civitai API; returns parsed JSON (dict)."""
+        """GET `path` on the Civitai API; returns parsed JSON (dict).
+
+        Arch Minor 3 / Tests M5: transport/HTTP failures surface as
+        RemoteLookupError so the route layer can map them to a clean 400.
+        No redaction needed on the wrapped message: Civitai API URLs
+        carry no secrets (the key travels in the Authorization header).
+        """
         headers = {}
         if config.CIVITAI_API_KEY:
             headers["Authorization"] = f"Bearer {config.CIVITAI_API_KEY}"
         # Arch M6 / Lint Major 2: the named constant, not a bare literal.
-        r = session.get(self.base_host + path, params=params or {},
-                         headers=headers, timeout=_API_TIMEOUT_S)
-        r.raise_for_status()
+        try:
+            r = session.get(self.base_host + path, params=params or {},
+                            headers=headers, timeout=_API_TIMEOUT_S)
+            r.raise_for_status()
+        except requests.RequestException as e:
+            raise RemoteLookupError(str(e)) from e
         data = r.json()
         if not isinstance(data, dict):
             # Review Bugs LOW-4: a valid-JSON-but-not-an-object response used
@@ -337,6 +354,17 @@ class CivitaiSource(ModelSource):
         versions = model.get("modelVersions") or []
         if not versions:
             raise RuntimeError(f"Civitai model {model.get('id')} has no versions")
+        # Bugs HIGH-1: Civitai's `index` field is NOT chronological
+        # (live-verified against real API data, model 4201: the max-index
+        # version is "V1.2" created 2023-01-15 while the actual newest
+        # release is "V5.1 Hyper (VAE)" created 2024-05-12). Newest
+        # createdAt wins — timestamps are uniform ISO-8601 UTC "...Z"
+        # strings, so lexicographic max is correct. Fall back to max
+        # index (legacy payloads without createdAt), then list order
+        # (the API lists newest first).
+        with_date = [v for v in versions if v.get("createdAt")]
+        if with_date:
+            return max(with_date, key=lambda v: v["createdAt"])
         with_index = [v for v in versions if isinstance(v.get("index"), int)]
         if with_index:
             return max(with_index, key=lambda v: v["index"])
@@ -344,7 +372,7 @@ class CivitaiSource(ModelSource):
 
     def _version_files(self, version: dict) -> list[dict]:
         # F1: delegate to the module-level selector so the download side
-        # and the update-check side (stats._check_civitai) share ONE
+        # and the update-check side (check_for_updates) share ONE
         # definition of "the file set this tool downloads".
         return select_version_files(version.get("files", []))
 
@@ -382,7 +410,120 @@ class CivitaiSource(ModelSource):
         """Public wrapper for _version_files (route layer uses this — Arch M4)."""
         return self._version_files(version)
 
-    def start_download(self, record: dict):
+    # -- update check (Bugs HIGH-2) -----------------------------------------
+
+    def check_for_updates(self, record: ModelRecord):
+        """Bugs HIGH-2: real Civitai new-release detection.
+
+        The dead predecessor (stats._check_civitai) re-fetched ONLY the
+        recorded civitai_version_id and diffed its file set — a newly
+        published version is a NEW version id, so it could NEVER be
+        detected. This fetches the model with ONE bounded call (the
+        payload already carries modelVersions), picks the latest via
+        _latest_version() (Bugs HIGH-1), then:
+
+        - no civitai_model_id        -> update_available=None (no network)
+        - fetch fails                -> update_available=None, no stamp
+        - no recorded version id yet -> settle on this first check: adopt
+                                        the latest version as baseline
+                                        (version id + files + stamps) and
+                                        report update_available=False
+        - latest id != recorded id   -> update_available=True (files stay)
+        - same id                    -> diff file set / SHA256 / size
+                                        (SIZE_DRIFT_TOLERANCE_BYTES) /
+                                        version updatedAt; any change -> True
+
+        Mutates `record` in place and NEVER raises; stamps
+        last_update_check on every successful API outcome.
+        """
+        model_id = record.get("civitai_model_id")
+        if not model_id:
+            record["update_available"] = None
+            return
+        try:
+            model = self._fetch_model(model_id)
+            latest = self._latest_version(model)
+            latest_id = latest["id"]
+        except Exception as e:  # The check path never raises (contract:
+            # check_one runs on the request path and _job_check_all
+            # isolates per record) — HEAD's _check_civitai caught broad
+            # Exception; a malformed payload (e.g. a version dict
+            # missing "id") must read as "unknown", not a 500.
+            log.warning("civitai model %s: update check failed: %s",
+                        model_id, e)
+            record["update_available"] = None
+            return
+        # Every successful API outcome stamps the throttle window (a
+        # failed check must not silence it).
+        record["last_update_check"] = state.now_iso()
+        recorded = record.get("civitai_version_id")
+        if not recorded:
+            # Settle on first check: an unresolved record (e.g. an import
+            # whose metadata fetch failed) adopts the latest version as
+            # its baseline — the "settles on the first update check"
+            # promise imports make is now actually true.
+            record["civitai_version_id"] = latest_id
+            record["remote_version_updated_at"] = latest.get("updatedAt")
+            record["publish_date"] = (model.get("createdAt")
+                                      or latest.get("publishedAt"))
+            # Same shape the import route builds (server.import_discovered).
+            record["files"] = [
+                {"name": f.get("name"),
+                 "api_name": f.get("name"),
+                 "size_bytes": sizekb_to_bytes(f),
+                 "sha256": (f.get("hashes") or {}).get("SHA256") or None}
+                for f in self._version_files(latest)
+            ]
+            record["update_available"] = False
+            return
+        if latest_id != recorded:
+            # NEW RELEASE: a new version id is the normal "new release"
+            # case — the recorded bytes are still valid, so leave files
+            # alone and just flag the badge.
+            record["update_available"] = True
+            return
+        record["update_available"] = self._version_changed(record, latest)
+
+    def _version_changed(self, record: dict, version: dict) -> bool:
+        """True when the remote `version` payload differs from what the
+        record downloaded (primary-file set / SHA256 / size / updatedAt).
+
+        Moved from stats._check_civitai (Bugs HIGH-2): the model fetch
+        already includes modelVersions, so the diff runs against the
+        latest version payload without a second API call.
+        """
+        changed = False
+        # Files are recorded with api_name = raw API file name (download
+        # time) plus name = sanitized on-disk name. Match on the raw name
+        # so a sanitized recorded name doesn't cause a permanent false
+        # positive.
+        recorded = {
+            (f.get("api_name") or f.get("name")): f for f in record.get("files", [])
+        }
+        # F1: iterate exactly the file set the downloader fetches
+        # (select_version_files = single source of truth).
+        for f in select_version_files(version.get("files", [])):
+            rec = recorded.get(f.get("name"))
+            if rec is None:
+                changed = True
+                continue
+            sha = (f.get("hashes") or {}).get("SHA256")
+            rec_sha = rec.get("sha256")
+            if sha and rec_sha and sha.lower() != rec_sha.lower():
+                changed = True
+            # size-drift tolerance; sizeKB -> bytes via util (S3: shared).
+            size_api = sizekb_to_bytes(f)
+            rec_size = rec.get("size_bytes") or 0
+            if (size_api and rec_size
+                    and abs(size_api - rec_size) > SIZE_DRIFT_TOLERANCE_BYTES):
+                changed = True
+        if (record.get("remote_version_updated_at")
+                and version.get("updatedAt")
+                and version["updatedAt"] != record["remote_version_updated_at"]):
+            changed = True
+        return changed
+
+    def start_download(self, record: ModelRecord):
         model_id = record["civitai_model_id"]
         model = self._fetch_model(model_id)
         version = self._latest_version(model)
@@ -413,8 +554,26 @@ class CivitaiSource(ModelSource):
                 n += 1
             used_names.add(fname)
             dest = os.path.join(dest_dir, fname)
-            url = (f.get("downloadUrl") or
-                   f"{self.base_host}/api/download/models/{version_id}")
+            # Security M-2: the API-provided downloadUrl is remote-
+            # controlled (a compromised/malicious API could point it at
+            # any host, and the Civitai key is appended to it later as
+            # ?token=...). Allowlist the host against the CIVITAI_BASES
+            # hosts (civitai.com / *.civitai.com / civitai.red /
+            # *.civitai.red); anything else falls back to the
+            # first-party download URL. The raw URL is safe to log — the
+            # token is not appended yet. _stream_to's non-https refusal
+            # stays as defense-in-depth.
+            default_url = f"{self.base_host}/api/download/models/{version_id}"
+            candidate = f.get("downloadUrl") or default_url
+            host = (urlparse(candidate).hostname or "").lower()
+            allowed_hosts = {base.lower() for base in CIVITAI_BASES}
+            if (host not in allowed_hosts
+                    and not any(host.endswith("." + base)
+                                for base in allowed_hosts)):
+                log.warning("Security M-2: download host %r not in "
+                            "allowlist; falling back to %s", host, default_url)
+                candidate = default_url
+            url = candidate
             if config.CIVITAI_API_KEY:
                 url += (("&" if "?" in url else "?") +
                         f"token={config.CIVITAI_API_KEY}")
@@ -451,7 +610,7 @@ class CivitaiSource(ModelSource):
 
     # -- make hot / delete ------------------------------------------------------
 
-    def make_hot(self, record: dict):
+    def make_hot(self, record: ModelRecord):
         cold = self._assert_safe(self._cold_dir(record))
         hot = self._assert_safe(self._hot_dir(record))
         if not os.path.isdir(cold) or not os.listdir(cold):
@@ -466,14 +625,14 @@ class CivitaiSource(ModelSource):
         record["status"] = "done"
         record["message"] = ""
 
-    def unhot(self, record: dict):
+    def unhot(self, record: ModelRecord):
         hot = self._assert_safe(self._hot_dir(record))
         if os.path.isdir(hot):
             shutil.rmtree(hot)
         record["hot"] = False
         record["hot_size_bytes"] = 0
 
-    def start_delete(self, record: dict):
+    def start_delete(self, record: ModelRecord):
         for path in (self._cold_dir(record), self._hot_dir(record)):
             path = self._assert_safe(path)
             if os.path.isdir(path):
@@ -482,7 +641,7 @@ class CivitaiSource(ModelSource):
 
     # -- size --------------------------------------------------------------------
 
-    def record_size(self, record: dict) -> int:
+    def record_size(self, record: ModelRecord) -> int:
         # Contract: record_size() = cold/managed bytes only. The hot copy
         # size is reported separately via stats.hot_size() / hot_size_bytes.
         return dir_size(self._cold_dir(record))

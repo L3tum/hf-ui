@@ -4,7 +4,9 @@ change detection, and size edge cases.
 import os
 import time
 
+import hf_ui.sources.civitai as civ
 from hf_ui import stats
+from hf_ui.sources.civitai import CivitaiSource
 
 
 # ------------------------------------------------------------------ P1-2: TTL
@@ -41,16 +43,29 @@ def test_poll_size_ttl_exceeds_ui_active_poll_interval():
     next poll -> a full directory walk per cycle for the duration of any
     download (the stat storm this constant exists to prevent). The TTL
     tests above age entries by the constant and pass at ANY value — this
-    assertion pins the documented invariant itself."""
-    POLL_ACTIVE_MS = 5000   # hf_ui/static/index.html POLL_ACTIVE_MS
+    assertion pins the documented invariant itself.
+
+    The UI constant is read from the real file (the old hardcoded copy
+    drifted from the source and would silently let the invariant rot —
+    pin-test culture: the pin must track the source of truth)."""
+    import re
+
+    html = os.path.join(os.path.dirname(__file__), "..", "..",
+                       "hf_ui", "static", "index.html")
+    with open(os.path.abspath(html)) as f:
+        m = re.search(r"POLL_ACTIVE_MS\s*=\s*(\d+)", f.read())
+    assert m, "POLL_ACTIVE_MS must be defined in hf_ui/static/index.html"
+    POLL_ACTIVE_MS = int(m.group(1))
     assert stats.POLL_SIZE_TTL_SECONDS * 1000 > POLL_ACTIVE_MS
 
 
 # ------------------------------------------------- P1-3: civitai change detection
-# `_check_civitai(record, base)` fetches the version payload from the
-# (faked) Civitai API via stats._session — the recorded `files` list is
-# compared against the API's current primary files + updatedAt.
-class _FakeVersionResponse:
+# Bugs HIGH-2: the check moved onto the source —
+# CivitaiSource(base).check_for_updates(rec) fetches the MODEL payload
+# (GET /api/v1/models/{id}; the payload already carries modelVersions)
+# via hf_ui.sources.civitai.session and diffs the latest version against
+# the recorded `files` list + updatedAt.
+class _FakeModelResponse:
     def __init__(self, payload):
         self._payload = payload
 
@@ -61,88 +76,95 @@ class _FakeVersionResponse:
         return self._payload
 
 
-def _pin_version(monkeypatch, version_payload):
+def _pin_model(monkeypatch, version_payload):
     def fake_get(url, **kw):
-        assert "/api/v1/model-versions/1" in url
-        return _FakeVersionResponse(version_payload)
-    monkeypatch.setattr(stats._session, "get", fake_get)
+        assert "/api/v1/models/42" in url
+        return _FakeModelResponse({"id": 42, "modelVersions": [
+            {"id": 1, "index": 1, **version_payload}]})
+    monkeypatch.setattr(civ.session, "get", fake_get)
 
 
 def _version_payload(files, updated_at="2024-02-01T00:00:00Z"):
     return {"updatedAt": updated_at, "files": files}
 
 
+def _civ_source():
+    return CivitaiSource("https://civitai.com")
+
+
 def test_check_civitai_new_file_detected(monkeypatch):
-    rec = {"civitai_version_id": 1,
+    rec = {"civitai_model_id": 42, "civitai_version_id": 1,
            "files": [{"api_name": "old.bin", "size_bytes": 1024,
                       "sha256": "aa"}]}
-    _pin_version(monkeypatch, _version_payload([
+    _pin_model(monkeypatch, _version_payload([
         {"name": "old.bin", "primary": True, "sizeKB": 1.0,
          "hashes": {"SHA256": "aa"}},
         {"name": "new.bin", "primary": True, "sizeKB": 2.0,
          "hashes": {"SHA256": "bb"}}]))
-    stats._check_civitai(rec, "https://civitai.com")
+    _civ_source().check_for_updates(rec)
     assert rec["update_available"] is True
 
 
 def test_check_civitai_sha_change_detected(monkeypatch):
-    rec = {"civitai_version_id": 1,
+    rec = {"civitai_model_id": 42, "civitai_version_id": 1,
            "files": [{"api_name": "old.bin", "size_bytes": 1024,
                       "sha256": "aa"}]}
-    _pin_version(monkeypatch, _version_payload([
+    _pin_model(monkeypatch, _version_payload([
         {"name": "old.bin", "primary": True, "sizeKB": 1.0,
          "hashes": {"SHA256": "changed"}}]))
-    stats._check_civitai(rec, "https://civitai.com")
+    _civ_source().check_for_updates(rec)
     assert rec["update_available"] is True
 
 
 def test_check_civitai_size_change_beyond_tolerance(monkeypatch):
-    rec = {"civitai_version_id": 1,
+    """Size-drift tolerance (10 KB, now owned by civitai.py): a change well
+    beyond the tolerance still flags 'new version'."""
+    rec = {"civitai_model_id": 42, "civitai_version_id": 1,
            "files": [{"api_name": "old.bin", "size_bytes": 1024,
                       "sha256": "aa"}]}
-    _pin_version(monkeypatch, _version_payload([
-        {"name": "old.bin", "primary": True, "sizeKB": 20.0,
-         "hashes": {"SHA256": "aa"}}]))   # ~20 KB vs 1 KB
-    stats._check_civitai(rec, "https://civitai.com")
+    _pin_model(monkeypatch, _version_payload([
+        {"name": "old.bin", "primary": True, "sizeKB": 8192.0,
+         "hashes": {"SHA256": "aa"}}]))   # 8 MiB vs 1 KB
+    _civ_source().check_for_updates(rec)
     assert rec["update_available"] is True
 
 
 def test_check_civitai_size_change_within_tolerance_ignored(monkeypatch):
-    """sizeKB is a coarse API field; sub-10 KB drift is API rounding,
-    not a new version."""
-    rec = {"civitai_version_id": 1,
+    """sizeKB is a coarse API field; sub-tolerance drift is API rounding,
+    not a new version (size-drift tolerance: 10 KB)."""
+    rec = {"civitai_model_id": 42, "civitai_version_id": 1,
            "files": [{"api_name": "old.bin", "size_bytes": 1024,
                       "sha256": "aa"}]}
-    _pin_version(monkeypatch, _version_payload([
+    _pin_model(monkeypatch, _version_payload([
         {"name": "old.bin", "primary": True, "sizeKB": 1.05,
          "hashes": {"SHA256": "aa"}}]))   # ~1075 B vs 1024 B
-    stats._check_civitai(rec, "https://civitai.com")
+    _civ_source().check_for_updates(rec)
     assert rec["update_available"] is False
 
 
 def test_check_civitai_updated_at_change_detected(monkeypatch):
     """A new version with identical files (rare but possible) is still
     flagged via the version updatedAt stamp."""
-    rec = {"civitai_version_id": 1,
+    rec = {"civitai_model_id": 42, "civitai_version_id": 1,
            "remote_version_updated_at": "2024-01-01T00:00:00Z",
            "files": [{"api_name": "old.bin", "size_bytes": 1024,
                       "sha256": "aa"}]}
-    _pin_version(monkeypatch, _version_payload([
+    _pin_model(monkeypatch, _version_payload([
         {"name": "old.bin", "primary": True, "sizeKB": 1.0,
          "hashes": {"SHA256": "aa"}}]))
-    stats._check_civitai(rec, "https://civitai.com")
+    _civ_source().check_for_updates(rec)
     assert rec["update_available"] is True
 
 
 def test_check_civitai_all_unchanged_no_flag(monkeypatch):
-    rec = {"civitai_version_id": 1,
+    rec = {"civitai_model_id": 42, "civitai_version_id": 1,
            "remote_version_updated_at": "2024-02-01T00:00:00Z",
            "files": [{"api_name": "old.bin", "size_bytes": 1024,
                       "sha256": "aa"}]}
-    _pin_version(monkeypatch, _version_payload([
+    _pin_model(monkeypatch, _version_payload([
         {"name": "old.bin", "primary": True, "sizeKB": 1.0,
          "hashes": {"SHA256": "aa"}}]))
-    stats._check_civitai(rec, "https://civitai.com")
+    _civ_source().check_for_updates(rec)
     assert rec["update_available"] is False
 
 
@@ -152,15 +174,15 @@ def test_check_civitai_non_primary_files_ignored(monkeypatch):
     F1 (wrong-fixture fix): the extra file originally LACKED "type";
     the real API shape has "type": "Model" on it — that exact shape is
     what caused the pre-F1 false positive."""
-    rec = {"civitai_version_id": 1,
+    rec = {"civitai_model_id": 42, "civitai_version_id": 1,
            "files": [{"api_name": "old.bin", "size_bytes": 1024,
                       "sha256": "aa"}]}
-    _pin_version(monkeypatch, _version_payload([
+    _pin_model(monkeypatch, _version_payload([
         {"name": "old.bin", "primary": True, "sizeKB": 1.0,
          "hashes": {"SHA256": "aa"}},
         {"name": "extra-lora.bin", "primary": False, "type": "Model",
          "sizeKB": 99.0, "hashes": {"SHA256": "cc"}}]))
-    stats._check_civitai(rec, "https://civitai.com")
+    _civ_source().check_for_updates(rec)
     assert rec["update_available"] is False
 
 
@@ -169,27 +191,28 @@ def test_check_civitai_added_non_primary_model_file_no_flag(monkeypatch):
     an unchanged primary (same sha/size) must NOT flag 'new version' —
     the downloader only fetches primary files, so the check must compare
     the same set."""
-    rec = {"civitai_version_id": 1,
+    rec = {"civitai_model_id": 42, "civitai_version_id": 1,
            "remote_version_updated_at": "2024-02-01T00:00:00Z",
            "files": [{"api_name": "old.bin", "size_bytes": 1024,
                       "sha256": "aa"}]}
-    _pin_version(monkeypatch, _version_payload([
+    _pin_model(monkeypatch, _version_payload([
         {"name": "old.bin", "primary": True, "sizeKB": 1.0,
          "hashes": {"SHA256": "aa"}},
         {"name": "added-lora.bin", "primary": False, "type": "Model",
          "sizeKB": 50.0, "hashes": {"SHA256": "dd"}}]))
-    stats._check_civitai(rec, "https://civitai.com")
+    _civ_source().check_for_updates(rec)
     assert rec["update_available"] is False
 
 
-def test_check_civitai_missing_version_id_returns_none(monkeypatch):
-    """'New version' is unknowable until a version id is recorded -> None
-    (UI renders a '?' badge, not a false positive), and NO network call."""
+def test_check_civitai_missing_model_id_returns_none(monkeypatch):
+    """Bugs HIGH-2: no civitai_model_id at all -> 'New version' is
+    unknowable -> None (UI renders a '?' badge, not a false positive),
+    and NO network call."""
     def _explode(*a, **k):
-        raise AssertionError("no API call before version_id is recorded")
-    monkeypatch.setattr(stats._session, "get", _explode)
+        raise AssertionError("no API call without civitai_model_id")
+    monkeypatch.setattr(civ.session, "get", _explode)
     rec = {"files": []}
-    stats._check_civitai(rec, "https://civitai.com")
+    _civ_source().check_for_updates(rec)
     assert rec["update_available"] is None
 
 
@@ -203,6 +226,16 @@ def test_check_hf_missing_repo_id_does_not_raise():
     result = stats.check_record(rec)
     assert result.get("update_available") is None
     assert result.get("last_update_check") is None
+
+
+def test_check_record_unknown_source_returns_record_unchanged():
+    """Arch Major 1/3: check_record dispatches through the registry — an
+    unknown/absent source id gets no check and the record comes back
+    unchanged (no mutation, no persistence attempt)."""
+    rec = {"id": "weird--model", "source": "bogus-source"}
+    out = stats.check_record(rec)
+    assert out is rec
+    assert "update_available" not in rec
 
 
 # ------------------------------------------------------------- P1-4: size edge cases

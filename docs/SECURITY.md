@@ -15,14 +15,16 @@ accepted by design; everything else was hardened.
 - **No rate limiting / unbounded job queue (L-5).** In open mode a hostile
   client can queue downloads until the disk fills. LAN-only use
   mitigates this; do not publish 8080 without auth.
-- **Remote-controlled `downloadUrl` (L-1 + M-1, hardened).** Civitai
-  file URLs come from the upstream API response. The downloader refuses
-  non-HTTPS initial URLs AND verifies every redirect hop — including the
-  final URL — stays on `https://` before reading a single byte, logging
-  each hop. It does **not** enforce a CDN host allowlist (civitai.red's
-  CDN hosts vary), so a compromised or spoofed API response can still
-  point the download at any HTTPS host — but never at plain-HTTP or other
-  scheme destinations (review Security M-1).
+- **Remote-controlled `downloadUrl` (L-1 + M-1 + M-2, hardened).**
+  Civitai file URLs come from the upstream API response. The initial
+  `downloadUrl` host is now allowlisted (Security M-2 — see Hardened),
+  and the downloader refuses non-HTTPS initial URLs AND verifies every
+  redirect hop — including the final URL — stays on `https://` before
+  reading a single byte, logging each hop. The redirect HOPS do **not**
+  enforce a CDN host allowlist (civitai.red's CDN hosts vary), so a
+  response served from an allowlisted Civitai host could still redirect
+  the download to any HTTPS host — but never at plain-HTTP or
+  other-scheme destinations (review Security M-1).
 - **Single-process assumption (Arch m13).** `state.json` is written
   atomically (temp file + `os.replace`) but has no file lock. Run exactly
   one server instance per `STATE_FILE`.
@@ -35,12 +37,16 @@ accepted by design; everything else was hardened.
 - **Stuck jobs (CRIT-2).** On startup, records left in a mutating status
   by a crash/restart are reconciled to `error`, and stale `.part` files
   (plus their `.part.meta` resume sidecars) are removed.
-- **`CIVITAI_API_KEY` leakage (HP-1).** Errors are scrubbed
-  (`_scrub`) before hitting state.json / responses, and the download
-  path breaks the exception chain so the original URL (which embeds
-  `token=...`) never reaches tracebacks or docker logs. Every
+- **`CIVITAI_API_KEY` leakage (HP-1 + Security L-1).** Errors are
+  scrubbed (`_scrub`) before hitting state.json / responses, and the
+  download path breaks the exception chain so the original URL (which
+  embeds `token=...`) never reaches tracebacks or docker logs. Every
   redirect-hop URL the downloader logs passes the same redaction
-  (review Security H-1). `HF_TOKEN` receives the same treatment, and the
+  (review Security H-1). Job-failure TRACEBACKS are now scrubbed with
+  the same `_scrub()` pass before they are written to the log (Security
+  L-1 — previously only the persisted state.json fields were scrubbed,
+  so the raw traceback could carry a requests URL with `token=...`
+  into docker logs). `HF_TOKEN` receives the same treatment, and the
   secret-replace loop is now single-owned in `hf_ui/util.py`
   (`scrub_secrets`).
 - **Starlette HTTP request smuggling / auth bypass (HP-2).**
@@ -66,13 +72,45 @@ accepted by design; everything else was hardened.
 - **`HF_TOKEN` leakage (L-NEW-5).** The HF token gets the same `_scrub`
   treatment as `CIVITAI_API_KEY` (it can leak into HF Hub error
   messages/URLs the same way).
-- **Request body size limit (L-NEW-6).** FastAPI has no built-in body
-  limit; in open mode a client could pin an anyio worker by uploading a
-  multi-GB body. Bodies over 1 MB are rejected with 413 before
-  processing (all legitimate bodies are tiny JSON). The cap is enforced
-  on the `Content-Length` header; a chunked request without one bypasses
-  it (accepted at the documented LAN trust level — see the middleware
-  docstring).
+- **Request body size limit (L-NEW-6 + Security M-1).** FastAPI has no
+  built-in body limit; in open mode a client could pin an anyio worker
+  by uploading a multi-GB body. Bodies over 1 MB are rejected with 413
+  before processing (all legitimate bodies are tiny JSON). The cap is
+  enforced on the `Content-Length` header, and chunked
+  (`Transfer-Encoding`) bodies — which carry no `Content-Length` and
+  used to BYPASS the cap, letting Starlette accumulate the ENTIRE body
+  in memory before JSON parsing (unbounded growth -> OOM -> all
+  in-flight downloads abandoned) — are now rejected with 411 at the
+  middleware before any byte is read (Security M-1). The pre-fix
+  "chunked requests bypass the cap" accepted risk is closed.
+- **Civitai `downloadUrl` host allowlist (Security M-2).** The
+  API-provided Civitai file URL is remote-controlled (a compromised or
+  malicious API response could point it at any host, and the Civitai
+  key is appended to it as `?token=...`). The downloader now
+  host-allowlists it to `civitai.com` / `*.civitai.com` /
+  `civitai.red` / `*.civitai.red`; anything off-list falls back to the
+  first-party `{base}/api/download/models/{id}` endpoint, and the API
+  key is appended only to allowlisted/default URLs. `_stream_to`'s
+  HTTPS-only check stays as defense-in-depth.
+- **Middleware order (Security L-2).** Registration order is
+  load-bearing: last-registered is outermost and runs first, so the
+  auth middleware (registered after the body cap) runs BEFORE it — an
+  unauthenticated oversized request gets 401, not 413.
+- **Synchronous update-check cap (Security M-3).** `check_one` performs
+  a synchronous ~30 s remote call on the request path; N parallel
+  calls used to pin all ~40 anyio worker threads. In-flight checks are
+  bounded by a semaphore (`_MAX_CONCURRENT_CHECKS = 4`, same width as
+  the check-all nested pool); past the cap the route refuses with 429
+  instead of blocking.
+- **Non-loopback bind refusal in open mode (Security H-1).** A direct
+  run (`python -m hf_ui --host ...`) refuses a non-loopback bind
+  (anything other than `127.0.0.1` / `localhost` / `::1`) with exit
+  code 2 when `HF_UI_USERNAME` / `HF_UI_PASSWORD` are unset — open
+  mode on a LAN interface would serve unauthenticated model downloads
+  on the network — unless `HF_UI_ALLOW_OPEN_BIND=1` is set explicitly.
+  The Docker entrypoint is unaffected: the container binds `0.0.0.0`
+  internally, and host-side port mapping is the exposure control (see
+  README).
 
 ## Notes
 
@@ -81,3 +119,9 @@ accepted by design; everything else was hardened.
   downloads, appears in the `token=` query of the file URL — which is
   exactly why the redaction above matters.
 - The UI is served from `hf_ui/static/`; no third-party JS, no CDN.
+- **Civitai update checks (Bugs HIGH-1 / HIGH-2).** The check fetches
+  the model and picks the LATEST version (newest `createdAt`); a new
+  RELEASE is now detectable (previously only in-place mutation of the
+  same recorded version id could fire the badge), and records imported
+  without version metadata settle on their first successful update
+  check.

@@ -25,7 +25,7 @@ def test_concurrent_updates_keep_state_consistent():
         try:
             for j in range(50):
                 st.update("org--conc", **{f"field_{i}_{j % 5}": f"{i}-{j}"})
-        except Exception as e:  # noqa: BLE001 - collect for the assertion
+        except Exception as e:  # collect for the assertion
             errors.append(e)
 
     threads = [threading.Thread(target=worker, args=(i,)) for i in range(8)]

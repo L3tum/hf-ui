@@ -41,7 +41,7 @@ class JobRunner:
             fut, fn, args, kwargs = item
             try:
                 fut.set_result(fn(*args, **kwargs))
-            except BaseException as e:   # noqa: BLE001 - deliver to the Future
+            except BaseException as e:  # deliver to the Future
                 fut.set_exception(e)
             finally:
                 self._queue.task_done()
