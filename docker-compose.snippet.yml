@@ -10,7 +10,7 @@ services:
     image: registry.mortimer.website/l3tum/hf-ui:1.1.0   # image with the UI baked in (build from this repo, or a CI-published release tag)
     container_name: hf-ui
     ports:
-      - "8080:8080"   # operator-only use: bind "127.0.0.1:8080:8080" instead (L-NEW-8)
+      - "127.0.0.1:8080:8080"   # LAN-wide exposure: change to "8080:8080" only with HF_UI_USERNAME/HF_UI_PASSWORD set (L-NEW-8)
     deploy:
       resources:
         limits:

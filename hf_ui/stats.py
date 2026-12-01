@@ -1,15 +1,14 @@
 """Size computation + HF/Civitai update checks."""
 import logging
 import os
-import re
 import threading
 import time
 
-import requests
-
 from . import config, state
 from .sources.base import CIVITAI_BASES, repo_dir_name
-from .util import dir_size, iso_value
+from .sources.civitai import select_version_files
+from .sources.civitai import session as _session
+from .util import SHA_RE, dir_size, iso_value, sizekb_to_bytes
 
 log = logging.getLogger("hf_ui.stats")
 
@@ -18,7 +17,12 @@ def _check_interval_seconds() -> int:
     """F7: a set-but-empty `HF_UI_CHECK_INTERVAL` (classic compose footgun:
     `HF_UI_CHECK_INTERVAL:` in an env block) used to crash the app at
     import time (`int('')` -> ValueError); malformed values log and fall
-    back to the default instead."""
+    back to the default instead.
+
+    Ponytail N2: the os.environ read is deliberate and call-time (not a
+    config.py constant) so tests can monkeypatch the env — every other
+    setting is import-time config.
+    """
     raw = (os.environ.get("HF_UI_CHECK_INTERVAL") or "").strip()
     if not raw:
         return 6 * 3600
@@ -37,8 +41,9 @@ CHECK_INTERVAL_SECONDS = _check_interval_seconds()
 # per model). Lazy so importing stats does not import huggingface_hub.
 _HF_API = None
 
-# One requests.Session for Civitai update checks (connection reuse, F6).
-_session = requests.Session()
+# M8: the update checks share civitai.py's process-wide Civitai HTTP
+# session (connection reuse, F6) instead of keeping a second
+# module-private session for the same API.
 
 # Named constants (Lint: magic numbers).
 _API_TIMEOUT_S = 30
@@ -59,8 +64,8 @@ def hf_repo_cache_dir(home: str, repo_id: str) -> str:
 
 # L-1: a "sha" that is not 40 lowercase hex chars (a mistagged tag like
 # "v1.2.3", or a user-supplied head_commit) would index a phantom
-# snapshot dir and report 0 bytes instead of warning.
-_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+# snapshot dir and report 0 bytes instead of warning. Validator is
+# util.SHA_RE (S2: no longer a local duplicate).
 
 
 def hf_head_commit(repo_id: str) -> str | None:
@@ -84,8 +89,8 @@ def hf_repo_size(home: str, repo_id: str, head_commit: str | None) -> int:
     (review Simplify S1)."""
     if not head_commit:
         return 0
-    # L-1: refuse non-sha head values (see _SHA_RE).
-    if not _SHA_RE.match(head_commit):
+    # L-1: refuse non-sha head values (see util.SHA_RE).
+    if not SHA_RE.match(head_commit):
         log.warning("hf_repo_size: %r is not a git sha; refusing to "
                     "measure", head_commit)
         return 0
@@ -142,7 +147,12 @@ def _ttl_store(key: tuple, value: int):
 # few-seconds-old number is fine for progress display. Job-side
 # persistence (_persist_sizes) keeps using the uncached
 # record_size()/hot_size() above.
-POLL_SIZE_TTL_SECONDS = 5
+# Perf Major 2: this TTL MUST stay strictly above the UI active-poll
+# interval (5 s, POLL_ACTIVE_MS in hf_ui/static/index.html) — at TTL ==
+# poll interval a cache hit expires before the very next poll (a read-only
+# hit never refreshes the timestamp), so a record with size_bytes=None
+# re-walks the full directory every 5 s: the stat-storm above.
+POLL_SIZE_TTL_SECONDS = 15
 
 
 def poll_record_size(record: dict) -> int | None:
@@ -227,7 +237,12 @@ def check_record(record: dict) -> dict:
 
 
 def _check_hf(record: dict):
-    repo_id = record["repo_id"]
+    # F6: a hand-edited state.json record may lack repo_id — a bare
+    # KeyError here would 500 the check-updates endpoint.
+    repo_id = record.get("repo_id")
+    if not repo_id:
+        record["update_available"] = None
+        return
     try:
         info = _hf_api().repo_info(repo_id)
     except Exception as e:
@@ -265,9 +280,12 @@ def _check_civitai(record: dict, base: str):
     recorded = {
         (f.get("api_name") or f.get("name")): f for f in record.get("files", [])
     }
-    for f in v.get("files", []):
-        if not (f.get("primary") or f.get("type") == "Model"):
-            continue
+    # F1: iterate exactly the file set the downloader fetches (civitai
+    # select_version_files = single source of truth); pre-F1 this side
+    # ALSO treated non-primary type=="Model" files as expected, which
+    # the download side ignores -> permanent false-positive 'new
+    # version' + redundant re-downloads.
+    for f in select_version_files(v.get("files", [])):
         rec = recorded.get(f.get("name"))
         if rec is None:
             changed = True
@@ -276,7 +294,7 @@ def _check_civitai(record: dict, base: str):
         rec_sha = rec.get("sha256")
         if sha and rec_sha and sha.lower() != rec_sha.lower():
             changed = True
-        size_api = int(round((f.get("sizeKB") or 0) * 1024))
+        size_api = sizekb_to_bytes(f)  # S3: shared sizeKB->bytes
         rec_size = rec.get("size_bytes") or 0
         if size_api and rec_size and abs(size_api - rec_size) > SIZE_DRIFT_TOLERANCE_BYTES:
             changed = True

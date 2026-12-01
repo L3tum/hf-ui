@@ -1,5 +1,6 @@
 """Thread-safe JSON state store with atomic writes (temp file + os.replace)."""
 import contextlib
+import copy
 import json
 import logging
 import os
@@ -106,7 +107,10 @@ class StateStore:
     def models(self) -> dict:
         """{id: record-copy} for all records."""
         with self._lock:
-            return {mid: dict(r) for mid, r in self._data["models"].items()}
+            # Arch M7: deep copy — dict(r) left `files` (and the dicts
+            # inside it) aliased between store and caller.
+            return {mid: copy.deepcopy(r)
+                    for mid, r in self._data["models"].items()}
 
     def load(self):
         """Re-read the state file from disk (replaces in-memory data)."""
@@ -116,11 +120,15 @@ class StateStore:
     def get(self, mid: str):
         with self._lock:
             r = self._data["models"].get(mid)
-            return dict(r) if r else None
+            # Arch M7: deep copy — dict(r) left `files` (and the dicts
+            # inside it) aliased between store and caller.
+            return copy.deepcopy(r) if r else None
 
     def upsert(self, record: dict):
         with self._lock:
-            self._data["models"][record["id"]] = dict(record)
+            # Arch M7: store a copy — dict(record) aliased the caller's
+            # `files` list back INTO the store.
+            self._data["models"][record["id"]] = copy.deepcopy(record)
             self._save_locked()
 
     def update(self, mid: str, **fields):
@@ -137,7 +145,8 @@ class StateStore:
                 return None
             r.update(fields)
             self._save_locked()
-            return dict(r)
+            # Arch M7: deep copy (same aliasing rationale as get()).
+            return copy.deepcopy(r)
 
     def remove(self, mid: str):
         with self._lock:

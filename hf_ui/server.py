@@ -20,7 +20,7 @@ from . import config, jobs, stats
 from . import state as state_mod
 from .sources import SOURCES, get_source
 from .sources.base import CandidatesError, is_safe_model_path, slugify
-from .util import scrub_secrets
+from .util import scrub_secrets, sizekb_to_bytes
 
 logging.basicConfig(level=logging.INFO,
                     format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -103,10 +103,18 @@ def _clean_stale_state_tmp():
 def _gc_orphaned_hot_blobs():
     """Arch Minor 1: unhot/delete remove the hot repo dir but leave the
     shared content-addressed blobs under $HF_HOME_HOT/hub/blobs/ — a slow
-    disk leak. GC pass at startup: keep every blob still referenced by a
-    symlink inside a live hot repo, delete the rest. Conservative on
-    purpose: files only, only inside hub/blobs/, only when positively
-    unreferenced (symlink targets resolve with realpath)."""
+    disk leak. GC pass: keep every blob still referenced by a symlink
+    inside a live hot repo, delete the rest. Conservative on purpose:
+    files only, only inside hub/blobs/, only when positively unreferenced
+    (symlink targets resolve with realpath).
+
+    Arch M2 / F9 / Perf Major 1: runs at STARTUP ONLY now. The two
+    mid-operation call sites (delete job / unhot route) were removed:
+    the two-phase pass had no lock (a blob created between collect and
+    delete was treated as orphan -> dangling symlink in a just-made-hot
+    model) and it walked the entire hot library on the synchronous
+    request path (multi-second stalls on NFS/CIFS roots). Orphaned
+    blobs accumulate until the next restart — accepted trade-off."""
     hub = os.path.join(config.HF_HOME_HOT, "hub")
     blobs_root = os.path.join(hub, "blobs")
     if not os.path.isdir(blobs_root):
@@ -166,6 +174,15 @@ app = FastAPI(title="hf-ui", lifespan=_lifespan,
               # mode; the README documents the API.
               docs_url=None, redoc_url=None, openapi_url=None)
 runner = jobs.JobRunner(max_workers=2)
+
+
+@app.exception_handler(HTTPException)
+def _http_exception_handler(request, exc):
+    """Arch M5: single error envelope {"error": ...} for every HTTPException
+    (FastAPI's default renders {"detail"}); app-returned JSONResponses
+    already use {"error"}."""
+    return JSONResponse(status_code=exc.status_code,
+                        content={"error": exc.detail}, headers=exc.headers)
 
 STATIC_DIR = os.path.join(os.path.dirname(__file__), "static")
 
@@ -252,10 +269,12 @@ def _persist_sizes(record_id: str):
     measured zero (genuinely empty model) and stops future re-walks (F10);
     an unmeasurable size (None) is no longer persisted as a fake 0."""
     st = state_mod.store()
-    if st.get(record_id) is None:
+    # Ponytail S1: fetch once — the old code took two full record copies
+    # of the same data (the None-check copy + the use copy).
+    rec = st.get(record_id)
+    if rec is None:
         return
     try:
-        rec = st.get(record_id)
         fields = {}
         sz = stats.record_size(rec)
         # Arch m11: None means "not yet measured" -- persisting a fake 0
@@ -404,9 +423,9 @@ def _job_delete(record_id: str):
         return
     st.remove(record_id)
     log.info("%s: deleted", label)
-    # Arch m8: a deleted/unhoted model can orphan hot-cache blobs
-    # that the startup GC would otherwise only collect at the next restart.
-    _gc_orphaned_hot_blobs()
+    # Arch M2 / F9: mid-operation GC removed here (unlocked race +
+    # worker-thread cost) — orphaned hot blobs wait for the startup pass
+    # (see _gc_orphaned_hot_blobs docstring).
 
 
 def _job_check_all(force: bool = False):
@@ -498,8 +517,9 @@ def record_id_for(source: str, *, repo_id: str | None = None,
 
 def _enrich(record: dict) -> dict:
     """Fill in size bytes for records whose size is not yet known.
-    Perf H1: live walks are TTL-cached (5 s window) so UI polling does not
-    re-walk a growing download on every poll.
+    Perf H1: live walks are TTL-cached (stats.POLL_SIZE_TTL_SECONDS
+    window, kept above the UI poll interval — see that constant) so UI
+    polling does not re-walk a growing download on every poll.
 
     Prefer sizes persisted by jobs on completion (H6). None = "not yet
     measured" → compute live (TTL-cached); a persisted 0 is a measured
@@ -554,7 +574,17 @@ def _discover(tracked_repo_ids: set, tracked_civitai_dirs: set,
                 continue
             m = re.match(r"^(\d+)-(.*)$", entry)
             discovered.append({
-                "source": "civitai",
+                # Arch M9: host identity is not recoverable from disk, so
+                # discovered civitai dirs default to civitai.com — the
+                # import route only accepts "civitai.com"/"civitai.red",
+                # and the old bare "civitai" value was not a usable source
+                # id (which is why the UI hardcoded "civitai.com"). A
+                # civitai.red-origin dir imported this way is
+                # checked/downloaded through civitai.com — documented
+                # limitation; the UI pass switches index.html to send
+                # d.source verbatim, making the server the single owner
+                # of the default.
+                "source": "civitai.com",
                 "cache_dir": entry,
                 "model_dir": entry,
                 "model_id": int(m.group(1)) if m else None,
@@ -687,10 +717,25 @@ def add_model(req: AddModelRequest):
         **meta,
     )
     st.upsert(rec)
-    # Arch m6: if the runner refused (shutting down), settle the record
-    # now instead of leaving it "pending" until the next boot's
-    # reconciliation marks it error.
     if not runner.submit(mid, _job_download, mid):
+        # F3: submit() returns False for TWO reasons — runner closed
+        # (terminal) vs a job with the same key already in flight (two
+        # concurrent adds of the same NEW model both passed the
+        # st.get(mid) 409 check before either upserted). Same disambiguation
+        # as _queue_model_job: the same-key case is 202 — the concurrent
+        # request's job will run the download.
+        # Arch M5 (status note): the two refusal statuses differ on
+        # purpose — add-route refusal is TERMINAL (the record was just
+        # created and the job can never run, so the user must re-add:
+        # 503), while queue-route refusal is TRANSIENT (the record exists
+        # and the same operation can simply be retried once the runner
+        # is healthy: 202 + queued:false).
+        if mid in runner.running_keys():
+            log.info("%s: download already in flight (concurrent add)", mid)
+            return {"id": mid}
+        # Arch m6: if the runner refused (shutting down), settle the record
+        # now instead of leaving it "pending" until the next boot's
+        # reconciliation marks it error.
         state_mod.store().update(
             mid, status="error",
             message="server is shutting down; re-add the model",
@@ -771,9 +816,9 @@ def unhot(mid: str):
     # concurrently during the unhot (e.g. check_one's update_available
     # badge + throttle stamp).
     state_mod.store().update(mid, hot=False, hot_size_bytes=0)
-    # Arch m8: a deleted/unhoted model can orphan hot-cache blobs
-    # that the startup GC would otherwise only collect at the next restart.
-    _gc_orphaned_hot_blobs()
+    # Arch M2 / F9: mid-operation GC removed here (unlocked race +
+    # synchronous request-path cost) — orphaned hot blobs wait for the
+    # startup pass (see _gc_orphaned_hot_blobs docstring).
     return {"hot": False}
 
 
@@ -901,8 +946,10 @@ def import_discovered(req: ImportRequest):
         if model_id is not None:
             try:
                 src = get_source(req.source)
-                model = src._fetch_model(model_id)
-                version = src._latest_version(model)
+                # Arch M4: public wrappers — the route layer no longer
+                # reaches into CivitaiSource privates.
+                model = src.fetch_model(model_id)
+                version = src.latest_version(model)
                 rec["civitai_version_id"] = version["id"]
                 rec["remote_version_updated_at"] = version.get("updatedAt")
                 rec["publish_date"] = (model.get("createdAt")
@@ -913,9 +960,9 @@ def import_discovered(req: ImportRequest):
                 rec["files"] = [
                     {"name": f.get("name"),
                      "api_name": f.get("name"),
-                     "size_bytes": int(round((f.get("sizeKB") or 0) * 1024)),
+                     "size_bytes": sizekb_to_bytes(f),  # S3
                      "sha256": (f.get("hashes") or {}).get("SHA256") or None}
-                    for f in src._version_files(version)
+                    for f in src.version_files(version)
                 ]
             except Exception as e:
                 log.warning("%s: remote metadata fetch failed at import "

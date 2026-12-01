@@ -3,7 +3,22 @@
 # Install with: pip install -r requirements.txt -r requirements-dev.txt
 -r requirements.txt
 
-pytest==9.1.1
-ruff==0.16.1
+pytest==9.1.1 \
+    --hash=sha256:37a86b45efb9a47a61a36449063e8e18d0cab3161329fc099eb21783169c4f0c
+ruff==0.16.1 \
+    --hash=sha256:39897739f112253ee4fdd2e8aa9a4f9ded99fb2be367d5f31dfa4ded6025584c
 # S-1: coverage gate (see .coveragerc, fail_under=85).
-coverage==7.17.5
+# coverage ships CPython-specific wheels: cp312 hash = Docker image / CI,
+# cp313 hash = local dev (Python 3.12/3.13 per requirements.txt header).
+coverage==7.17.5 \
+    --hash=sha256:f3c892bf8861acd9e8fe18060672ad736d0ec983ad1f64c12eb0abd6cf17b02e \
+    --hash=sha256:94d743e8431478a96291cdf2de4ff38458a4d3ffb008fb056d6d70493a9c82f8
+
+# pytest's transitive deps, pinned + hashed for pip's hash-checking mode
+# (see requirements.txt for why the full set is locked).
+iniconfig==2.3.1 \
+    --hash=sha256:9121e2c1fdb355232495be3194c8dfe87ccc2d5dee45947b78e68f499790d7a7
+pluggy==1.7.0 \
+    --hash=sha256:7dd7b0d8832ba3cb632c306926ded123429211b83641b35dc5c41ad2d34f9bec
+pygments==2.21.0 \
+    --hash=sha256:2363c69b61c4a97c838da3b130dcd6468f4848992b21a82f2a63ec34377137d9

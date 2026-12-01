@@ -1,0 +1,155 @@
+"""Round-4 review pins (unit level): stuck-in-busy + job-runner re-queue.
+
+These guard the failure classes this project has shipped before —
+records sitting in busy statuses forever and wasted multi-GB downloads:
+
+- H-1: _job_make_hot failure path (a make-hot exception must settle
+  status="error", never leave the record "making_hot").
+- H-3: JobRunner.reset() re-queue path (stale shutdown sentinels must be
+  purged AND surviving real job items re-queued, order-preserving).
+- M-1: the production HF update path (base-class start_update ->
+  start_download delegation + local_dir re-validation).
+"""
+import os
+import threading
+import time
+import types
+from concurrent.futures import Future
+
+from hf_ui import config, server
+from hf_ui import state as state_mod
+from hf_ui.jobs import JobRunner
+from hf_ui.sources import SOURCES
+from hf_ui.sources.base import ModelSource
+from hf_ui.sources.civitai import CivitaiSource
+from hf_ui.sources.huggingface import HuggingFaceSource
+
+
+# ------------------------------------------------------------- H-1: make-hot
+def test_make_hot_failure_settles_error_not_making_hot(monkeypatch):
+    """Tests H-1: a make-hot exception must settle the record to
+    status="error" — never leave it in "making_hot" (stuck-in-busy:
+    409 on every subsequent operation until a server restart)."""
+    st = state_mod.store()
+    st.upsert(state_mod.new_record(
+        id="civitai-42-x", source="civitai.com", name="x",
+        civitai_model_id=42, civitai_dir="42-x", status="done"))
+
+    def boom(_self, record):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(CivitaiSource, "make_hot", boom)
+
+    # _job_make_hot is a plain sync function (the job-wrapper body) —
+    # call it directly instead of going through the runner.
+    server._job_make_hot("civitai-42-x")
+
+    rec = st.get("civitai-42-x")
+    assert rec["status"] == "error", \
+        f"H-1: make-hot exception left the record in {rec['status']!r}"
+    assert rec["status"] not in server.BUSY_STATUSES, \
+        "record must be actionable again after a failed make-hot"
+    assert "make hot failed" in rec["message"], \
+        f"message must name the failed operation, got {rec['message']!r}"
+    assert rec["error"], "the error field must carry the failure reason"
+    assert "boom" in rec["error"]
+
+
+# -------------------------------------------------- H-3: JobRunner.reset()
+def test_runner_reset_purges_sentinels_and_reruns_surviving_jobs():
+    """Tests H-3: JobRunner.reset() re-queue path — the exact scenario from
+    reset()'s docstring: shutdown(wait=False) queues N sentinels; if a job
+    was in flight when that happened, the worker that finished it consumes
+    at most one of them, and any REAL job item queued behind the leftover
+    sentinels would never run (a respawned worker dies on the first stale
+    sentinel). reset() must purge the Nones AND re-queue the surviving
+    real items, order-preserving."""
+    r = JobRunner(max_workers=1)
+    first = threading.Event()
+    assert r.submit("job-1", first.set)
+    assert first.wait(5), "trivial job must run to completion"
+
+    # The server-shutdown path: queue the sentinel(s), do not join.
+    r.shutdown(wait=False)
+    deadline = time.time() + 5
+    while r._threads[0].is_alive() and time.time() < deadline:
+        time.sleep(0.01)
+    assert not r._threads[0].is_alive(), \
+        "the idle worker must have consumed the shutdown sentinel"
+
+    # White-box simulation of the documented scenario: one leftover stale
+    # sentinel with one real item queued BEHIND it. Item shape is
+    # (fut, fn, args, kwargs) — verified against _worker's unpacking.
+    second = threading.Event()
+    r._queue.put(None)
+    r._queue.put((Future(), second.set, (), {}))
+
+    r.reset()
+
+    assert second.wait(5), \
+        "the real item queued behind the stale sentinel must actually run"
+
+    # A fresh submit() after reset() must also run — the runner is re-opened
+    # (submit would otherwise refuse with _closed=True) and the respawned
+    # worker is alive.
+    third = threading.Event()
+    assert r.submit("new-key", third.set), \
+        "submit() must succeed again after reset()"
+    assert third.wait(5), "a job submitted after reset() must run"
+
+    r.shutdown(wait=True)
+
+
+# -------------------------------------------------- M-1: HF update path
+def test_hf_update_delegates_to_start_download(monkeypatch):
+    """Tests M-1: the production HF update path — HuggingFaceSource does
+    NOT override start_update, so start_update(record) is the base-class
+    ModelSource.start_update -> start_download(record), which re-validates
+    local_dir and calls snapshot_download. Never executed in tests before
+    (every other update test fakes start_update itself)."""
+    import huggingface_hub
+
+    # Explicit delegation assertion: the update path IS start_download.
+    assert HuggingFaceSource.start_update is ModelSource.start_update
+
+    local_dir = os.path.join(config.MODEL_ROOT, "org--local-model")
+    os.makedirs(local_dir, exist_ok=True)
+
+    calls: dict = {}
+
+    def fake_snapshot_download(**kwargs):
+        calls.update(kwargs)
+        return "/nonexistent/snap"   # basename is not a git sha
+
+    monkeypatch.setattr(huggingface_hub, "snapshot_download",
+                        fake_snapshot_download)
+
+    sha = "c" * 40
+    info = types.SimpleNamespace(sha=sha, created_at=None, last_modified=None)
+
+    class _FakeApi:
+        def repo_info(self, repo_id, **kw):
+            return info
+
+    monkeypatch.setattr(huggingface_hub, "HfApi", lambda *a, **k: _FakeApi())
+
+    st = state_mod.store()
+    st.upsert(state_mod.new_record(
+        id="org--repo", source="huggingface", name="org/repo",
+        repo_id="org/repo", status="done", local_dir=local_dir,
+        include=None))
+    record = st.get("org--repo")
+
+    SOURCES["huggingface"].start_update(record)
+
+    assert calls, "snapshot_download must have been called"
+    assert calls["repo_id"] == "org/repo"
+    # local_dir re-validation passed (it is inside $MODEL_ROOT) and the dir
+    # was handed to snapshot_download; include=None -> no allow_patterns.
+    assert calls["local_dir"] == local_dir
+    assert calls["allow_patterns"] is None
+    # Terminal state settled on the record. local_dir mode has no local
+    # refs/main, so remote_sha comes from repo_info() — the documented
+    # fallback for exactly this case.
+    assert record["status"] == "done"
+    assert record["remote_sha"] == sha

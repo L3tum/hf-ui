@@ -147,7 +147,7 @@ def test_add_model_hf_token_scrubbed_in_error(client, monkeypatch):
         def __exit__(self, *a):
             return False
 
-    monkeypatch.setattr(civ._session, "get", lambda *a, **k: _NoIdResponse())
+    monkeypatch.setattr(civ.session, "get", lambda *a, **k: _NoIdResponse())
 
     r = client.post("/api/models",
                     headers={"Authorization": f"Basic {creds}"},
@@ -395,7 +395,7 @@ def test_check_one_busy_is_409(client):
 def test_unhot_failure_is_400_and_keeps_hot_flag(client, monkeypatch):
     """A failing unhot is a clean 400 — the route raises
     HTTPException(400, "unhot failed: ..."), which FastAPI renders as
-    {"detail": ...} — and the record must still be hot=True in the
+    {"error": ...} — and the record must still be hot=True in the
     store: the field-level update only runs on success, so a failed
     operation cannot de-hot on paper."""
     def boom(_self, record):
@@ -410,7 +410,7 @@ def test_unhot_failure_is_400_and_keeps_hot_flag(client, monkeypatch):
 
     r = client.post("/api/models/org--uh/unhot")
     assert r.status_code == 400, r.text
-    assert "unhot failed" in r.json()["detail"], r.text
+    assert "unhot failed" in r.json()["error"], r.text
 
     rec = st.get("org--uh")
     assert rec["hot"] is True, "a failed unhot must not clear the hot flag"

@@ -19,8 +19,11 @@ from .base import CandidatesError, ModelSource, slugify
 
 log = logging.getLogger("hf_ui.civitai")
 
-# One Session for the lifetime of the process (connection reuse, HP/F6).
-_session = requests.Session()
+# M8: one process-wide Civitai HTTP session (connection reuse, HP/F6).
+# Public name because it is intentionally shared across modules —
+# stats.py's update checks import it (as `stats._session`) instead of
+# keeping a second private session for the same API.
+session = requests.Session()
 
 # Named timeouts (Lint: magic numbers). The stream read timeout must
 # cover a slow network serving a multi-GB file.
@@ -36,6 +39,17 @@ def _sha256_file(path: str) -> str:
         for chunk in iter(lambda: f.read(1024 * 1024), b""):
             h.update(chunk)
     return h.hexdigest()
+
+
+def select_version_files(files: list[dict]) -> list[dict]:
+    """The file set this tool downloads for a Civitai version — and, by
+    design, the SAME set the update check compares against (F1: pre-F1
+    the two sides disagreed, so primary + non-primary-Model-file
+    versions flagged 'new version' forever). Primary files win; fall
+    back to type=="Model" when no file is flagged primary."""
+    files = list(files or [])
+    primary = [f for f in files if f.get("primary")]
+    return primary or [f for f in files if f.get("type") == "Model"]
 
 
 def _stream_to(url: str, dest: str, expected_sha256: str | None = None,
@@ -80,7 +94,10 @@ def _stream_to(url: str, dest: str, expected_sha256: str | None = None,
     intentionally not done (civitai.red CDNs vary).
     """
     if not url.startswith("https://"):
-        raise RuntimeError(f"refusing non-HTTPS download URL: {url[:80]}")
+        # M-1: this raise happens BEFORE any redacting wrapper, and the
+        # URL can carry ?token=<CIVITAI_API_KEY> — redact explicitly or
+        # the key leaks into tracebacks/docker logs.
+        raise RuntimeError(_redact(f"refusing non-HTTPS download URL: {url[:80]}"))
     tmp = dest + ".part"
     meta_path = tmp + ".meta"
 
@@ -115,15 +132,20 @@ def _stream_to(url: str, dest: str, expected_sha256: str | None = None,
     attempt_headers = headers
     try:
         while True:
-            with _session.get(url, stream=True, headers=attempt_headers,
+            with session.get(url, stream=True, headers=attempt_headers,
                               allow_redirects=True,
                               timeout=(_API_TIMEOUT_S,
                                       _STREAM_READ_TIMEOUT_S)) as r:
                 if attempt_headers and r.status_code == 416:
                     # .part already holds every byte (previous attempt
                     # finished the write but crashed before rename).
+                    # F4: the Civitai API's SHA256 field is UPPERCASE —
+                    # compare case-insensitively (same style as the
+                    # sha-mismatch check below), or an already-complete
+                    # .part never matched and was re-downloaded.
                     if (expected_sha256
-                            and _sha256_file(tmp) == expected_sha256):
+                            and _sha256_file(tmp).lower()
+                            == str(expected_sha256).lower()):
                         os.replace(tmp, dest)
                         with contextlib.suppress(OSError):
                             os.unlink(meta_path)
@@ -151,9 +173,12 @@ def _stream_to(url: str, dest: str, expected_sha256: str | None = None,
                 # would break the os.replace(tmp, dest) below.)
                 for target in [h.url for h in r.history] + [r.url]:
                     if not target.startswith("https://"):
-                        raise RuntimeError(
+                        # M-1 (follow-on): the chain includes the augmented
+                        # URL with ?token=<key> — redact like every other
+                        # refusal message on this path.
+                        raise RuntimeError(_redact(
                             f"refusing non-HTTPS redirect destination: "
-                            f"{target[:80]}")
+                            f"{target[:80]}"))
                 for hop in r.history:
                     # Security H-1: hop.url is the redirect SOURCE, i.e. the
                     # download URL we augmented with ?token=<key> -- redact it
@@ -224,6 +249,28 @@ def _is_safe_civitai_dir(path: str) -> bool:
         path, (config.CIVITAI_DIR_COLD, config.CIVITAI_DIR_HOT))
 
 
+def _prune_stale_files(dest_dir: str, expected_names: set[str]):
+    """F5: after a successful (re-)download, delete regular files left
+    over from an OLDER version whose file names changed — otherwise they
+    inflate record size_bytes and ride into the next make_hot copytree.
+    A `.part`/`.part.meta` entry is judged by its base name (suffixes
+    stripped); anything whose base name IS expected is kept
+    defensively (should not exist after a successful download)."""
+    try:
+        entries = list(os.listdir(dest_dir))
+    except OSError:
+        return
+    for entry in entries:
+        base = entry
+        for suffix in (".part.meta", ".part"):
+            if base.endswith(suffix):
+                base = base[: -len(suffix)]
+        path = os.path.join(dest_dir, entry)
+        if base not in expected_names and os.path.isfile(path):
+            with contextlib.suppress(OSError):
+                os.unlink(path)
+
+
 class CivitaiSource(ModelSource):
     def __init__(self, base_host: str):
         self.base_host = base_host.rstrip("/")
@@ -235,8 +282,9 @@ class CivitaiSource(ModelSource):
         headers = {}
         if config.CIVITAI_API_KEY:
             headers["Authorization"] = f"Bearer {config.CIVITAI_API_KEY}"
-        r = _session.get(self.base_host + path, params=params or {},
-                         headers=headers, timeout=30)
+        # Arch M6 / Lint Major 2: the named constant, not a bare literal.
+        r = session.get(self.base_host + path, params=params or {},
+                         headers=headers, timeout=_API_TIMEOUT_S)
         r.raise_for_status()
         data = r.json()
         if not isinstance(data, dict):
@@ -295,10 +343,10 @@ class CivitaiSource(ModelSource):
         return versions[0]  # API lists latest first
 
     def _version_files(self, version: dict) -> list[dict]:
-        files = [f for f in version.get("files", []) if f.get("primary")]
-        if not files:
-            files = [f for f in version.get("files", []) if f.get("type") == "Model"]
-        return files
+        # F1: delegate to the module-level selector so the download side
+        # and the update-check side (stats._check_civitai) share ONE
+        # definition of "the file set this tool downloads".
+        return select_version_files(version.get("files", []))
 
     def _model_dirname(self, record: dict) -> str:
         return (record.get("civitai_dir") or
@@ -315,6 +363,24 @@ class CivitaiSource(ModelSource):
         if not _is_safe_civitai_dir(path):
             raise RuntimeError(f"unsafe civitai path refused: {path}")
         return path
+
+    # -- public wrappers (Arch M4) --------------------------------------------
+    # The route layer (server.import_discovered) reaches into CivitaiSource
+    # privates; these thin wrappers let it stop doing so. The private
+    # methods stay exactly as they are (internal callers + existing tests
+    # monkeypatch the privates; delegation keeps those tests working).
+
+    def fetch_model(self, model_id: int) -> dict:
+        """Public wrapper for _fetch_model (route layer uses this — Arch M4)."""
+        return self._fetch_model(model_id)
+
+    def latest_version(self, model: dict) -> dict:
+        """Public wrapper for _latest_version (route layer uses this — Arch M4)."""
+        return self._latest_version(model)
+
+    def version_files(self, version: dict) -> list[dict]:
+        """Public wrapper for _version_files (route layer uses this — Arch M4)."""
+        return self._version_files(version)
 
     def start_download(self, record: dict):
         model_id = record["civitai_model_id"]
@@ -370,6 +436,10 @@ class CivitaiSource(ModelSource):
                 "size_bytes": os.path.getsize(dest),
                 "sha256": _sha,
             })
+        # F5: file names may have changed between versions — prune
+        # old-version leftovers from the cold dir before the record is
+        # rewritten (size_bytes inflation + make_hot junk otherwise).
+        _prune_stale_files(dest_dir, {f["name"] for f in recorded_files})
         record["files"] = recorded_files
         record["civitai_version_id"] = version_id
         record["remote_version_updated_at"] = version.get("updatedAt")
@@ -387,7 +457,11 @@ class CivitaiSource(ModelSource):
         if not os.path.isdir(cold) or not os.listdir(cold):
             raise RuntimeError(f"cold civitai dir missing or empty: {cold}")
         os.makedirs(os.path.dirname(hot), exist_ok=True)
-        shutil.copytree(cold, hot, dirs_exist_ok=True)
+        # F8: failed downloads leave *.part / *.part.meta junk in the
+        # cold dir and nothing ever cleans the hot side — keep it out of
+        # the hot copy.
+        shutil.copytree(cold, hot, dirs_exist_ok=True,
+                        ignore=shutil.ignore_patterns("*.part", "*.part.meta"))
         record["hot"] = True
         record["status"] = "done"
         record["message"] = ""

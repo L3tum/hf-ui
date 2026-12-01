@@ -7,7 +7,23 @@ private reach-ins (`stats._dir_size`, `stats._iso`) live here now
 (Linting M1 + Ponytail D1/N5).
 """
 import os
+import re
 from datetime import datetime
+
+# S2: canonical "is this a 40-char lowercase git sha" validator. Pre-fix
+# it was defined twice (stats.py + sources/huggingface.py) as
+# byte-identical `_SHA_RE` copies — one definition here so the two
+# consumers can't drift.
+SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+
+
+def sizekb_to_bytes(file_meta: dict) -> int:
+    """S3: Civitai API reports file sizes in KB (float); convert to
+    bytes exactly the way every consumer must (round, then *1024).
+    Single definition so the update check (stats._check_civitai) and
+    the import settlement (server.import_discovered) can't drift.
+    Missing/zero sizeKB -> 0."""
+    return int(round((file_meta.get("sizeKB") or 0) * 1024))
 
 
 def dir_size(path: str) -> int:

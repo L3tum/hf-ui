@@ -76,7 +76,7 @@ def test_civitai_download_end_to_end(monkeypatch, tmp_path):
     def fake_get(url, **kw):
         assert url == "https://cdn.example.com/weights.safetensors"
         return _FakeStreamResponse([payload])
-    monkeypatch.setattr(civ._session, "get", fake_get)
+    monkeypatch.setattr(civ.session, "get", fake_get)
 
     st = state_mod.store()
     rec = state_mod.new_record(id="civitai-42-test-model", source="civitai.com",
@@ -111,6 +111,24 @@ def test_civitai_download_no_primary_falls_back_to_model_type(monkeypatch):
     assert [f["name"] for f in src._version_files(version)] == ["a.bin"]
 
 
+def test_select_version_files_single_source_of_truth():
+    """F1: select_version_files is what BOTH the download side and the
+    update check (stats._check_civitai) use — primary files win; fall
+    back to type=='Model' ONLY when nothing is flagged primary."""
+    from hf_ui.sources.civitai import select_version_files
+
+    files = [
+        {"name": "p.bin", "primary": True, "type": "Model"},
+        {"name": "n.bin", "primary": False, "type": "Model"},
+        {"name": "o.bin", "primary": False, "type": "Other"},
+    ]
+    assert [f["name"] for f in select_version_files(files)] == ["p.bin"]
+    # No primary -> type=='Model' files (the n.bin case above).
+    assert [f["name"] for f in select_version_files(files[1:])] == ["n.bin"]
+    assert select_version_files([]) == []
+    assert select_version_files(None) == []
+
+
 def test_civitai_download_degenerate_remote_name_falls_back(monkeypatch):
     """Remote name '.' would place the stream outside the model dir —
     the pipeline must fall back to file-<i> (Security L-2)."""
@@ -131,6 +149,41 @@ def test_stream_to_refuses_non_https(tmp_path):
         _stream_to("http://cdn.example.com/f.bin", str(tmp_path / "f.bin"))
 
 
+def test_stream_to_refuses_non_https_redacts_token_in_message(monkeypatch,
+                                                              tmp_path):
+    """M-1: the pre-wrapper 'refusing non-HTTPS' raise used to print the
+    raw URL (which start_download appends ?token=<CIVITAI_API_KEY> to)
+    into the RuntimeError -> tracebacks/docker logs. The message must be
+    redacted."""
+    monkeypatch.setattr(config, "CIVITAI_API_KEY", "sekrit-token-123")
+    dest = str(tmp_path / "f.bin")
+    with pytest.raises(RuntimeError, match="non-HTTPS") as exc:
+        _stream_to("http://cdn.example.com/f?token=sekrit-token-123", dest)
+    assert "[REDACTED]" in str(exc.value)
+    assert "sekrit-token-123" not in str(exc.value)
+
+
+def test_stream_to_redirect_hop_refusal_redacts_token(monkeypatch, tmp_path):
+    """M-1 follow-on: the redirect-chain refusal message ALSO carries the
+    augmented URL (?token=<key> rides along in the hop chain) — it must
+    be redacted exactly like the initial-URL refusal."""
+    import hf_ui.sources.civitai as civ
+
+    monkeypatch.setattr(config, "CIVITAI_API_KEY", "sekrit-token-123")
+
+    class _Hop:
+        url = "http://cdn.example.com/f?token=sekrit-token-123"
+
+    resp = _FakeStreamResponse([], history=[_Hop()],
+                              url="https://cdn.example.com/f")
+    monkeypatch.setattr(civ.session, "get", lambda *a, **k: resp)
+
+    with pytest.raises(RuntimeError, match="non-HTTPS redirect") as exc:
+        _stream_to("https://cdn.example.com/f", str(tmp_path / "f.bin"))
+    assert "[REDACTED]" in str(exc.value)
+    assert "sekrit-token-123" not in str(exc.value)
+
+
 def test_stream_to_request_exception_redacts_and_cleans_part(monkeypatch, tmp_path):
     """HP-1 (pinned): requests-level failure -> redacted RuntimeError,
     no dest created, exception chain broken. (The .part contract moved
@@ -142,7 +195,7 @@ def test_stream_to_request_exception_redacts_and_cleans_part(monkeypatch, tmp_pa
     def fake_get(url, **kw):
         raise requests.exceptions.ConnectionError(
             "failed https://cdn.example.com/x?token=sekrit-token-123")
-    monkeypatch.setattr(civ._session, "get", fake_get)
+    monkeypatch.setattr(civ.session, "get", fake_get)
 
     dest = str(tmp_path / "x.bin")
     with pytest.raises(RuntimeError, match="download failed") as exc:
@@ -169,7 +222,7 @@ def test_stream_to_oserror_keeps_part_for_resume_and_wraps_runtimeerror(
             yield b"partial-data"
             raise OSError("No space left on device")
 
-    monkeypatch.setattr(civ._session, "get", lambda *a, **k: _OSErrorStream([]))
+    monkeypatch.setattr(civ.session, "get", lambda *a, **k: _OSErrorStream([]))
 
     with pytest.raises(RuntimeError, match="No space left on device"):
         _stream_to("https://cdn.example.com/big.bin", dest)
@@ -192,7 +245,7 @@ def test_stream_to_non_http_failure_is_redacted(monkeypatch, tmp_path):
         def iter_content(self, chunk_size=1):
             raise OSError("write failed url=https://cdn?token=sekrit-token-123")
 
-    monkeypatch.setattr(civ._session, "get", lambda *a, **k: _EvilStream([]))
+    monkeypatch.setattr(civ.session, "get", lambda *a, **k: _EvilStream([]))
     with pytest.raises(RuntimeError) as exc:
         _stream_to("https://cdn.example.com/evil.bin", str(tmp_path / "e.bin"))
     assert "sekrit-token-123" not in str(exc.value)
@@ -205,7 +258,7 @@ def test_stream_to_sha_mismatch_raises_after_replace(monkeypatch, tmp_path):
     import hf_ui.sources.civitai as civ
 
     payload = b"corrupted-bytes"
-    monkeypatch.setattr(civ._session, "get",
+    monkeypatch.setattr(civ.session, "get",
                         lambda *a, **k: _FakeStreamResponse([payload]))
     dest = str(tmp_path / "f.bin")
 
@@ -224,7 +277,7 @@ def test_stream_to_sha_match_passes(monkeypatch, tmp_path):
 
     payload = b"good-bytes"
     sha = hashlib.sha256(payload).hexdigest()
-    monkeypatch.setattr(civ._session, "get",
+    monkeypatch.setattr(civ.session, "get",
                         lambda *a, **k: _FakeStreamResponse([payload]))
     dest = str(tmp_path / "g.bin")
     _stream_to("https://cdn.example.com/g.bin", dest, expected_sha256=sha)
@@ -260,7 +313,7 @@ def test_stream_to_resumes_with_range(monkeypatch, tmp_path):
     def fake_get(url, **kw):
         seen["headers"] = kw.get("headers")
         return _FakeStreamResponse([b"tes"], status_code=206)
-    monkeypatch.setattr(civ._session, "get", fake_get)
+    monkeypatch.setattr(civ.session, "get", fake_get)
 
     _stream_to(URL, dest, identity=ID)
     assert seen["headers"] == {"Range": "bytes=7-"}
@@ -278,7 +331,7 @@ def test_stream_to_restarts_when_range_ignored(monkeypatch, tmp_path):
 
     full = b"0123456789"
     dest = _seed_partial(tmp_path, b"stale-")
-    monkeypatch.setattr(civ._session, "get",
+    monkeypatch.setattr(civ.session, "get",
                         lambda *a, **k: _FakeStreamResponse([full]))
 
     _stream_to(URL, dest, identity=ID)
@@ -294,7 +347,7 @@ def test_stream_to_no_resume_when_meta_mismatch(monkeypatch, tmp_path):
     full = b"brand-new-content"
     dest = _seed_partial(tmp_path, b"other-model-bytes",
                          identity="civitai:42:6:weights.safetensors")
-    monkeypatch.setattr(civ._session, "get",
+    monkeypatch.setattr(civ.session, "get",
                         lambda *a, **k: _FakeStreamResponse([full]))
 
     _stream_to(URL, dest, identity=ID)
@@ -316,7 +369,29 @@ def test_stream_to_416_verifies_complete_part(monkeypatch, tmp_path):
     def fake_get(url, **kw):
         calls.append(kw.get("headers"))
         return _FakeStreamResponse([], status_code=416)
-    monkeypatch.setattr(civ._session, "get", fake_get)
+    monkeypatch.setattr(civ.session, "get", fake_get)
+
+    _stream_to(URL, dest, expected_sha256=sha, identity=ID)
+    assert len(calls) == 1, "no re-download when the part is complete"
+    with open(dest, "rb") as f:
+        assert f.read() == payload
+
+
+def test_stream_to_416_adopts_part_with_uppercase_sha(monkeypatch, tmp_path):
+    """F4: the Civitai API reports SHA256 in UPPERCASE; the pre-F4
+    case-sensitive compare never matched, so an already-complete .part
+    was re-downloaded instead of adopted."""
+    import hf_ui.sources.civitai as civ
+
+    payload = b"complete-upper-sha-bytes"
+    sha = hashlib.sha256(payload).hexdigest().upper()
+    dest = _seed_partial(tmp_path, payload, sha=sha)
+    calls = []
+
+    def fake_get(url, **kw):
+        calls.append(kw.get("headers"))
+        return _FakeStreamResponse([], status_code=416)
+    monkeypatch.setattr(civ.session, "get", fake_get)
 
     _stream_to(URL, dest, expected_sha256=sha, identity=ID)
     assert len(calls) == 1, "no re-download when the part is complete"
@@ -331,7 +406,7 @@ def test_stream_to_416_without_sha_restarts(monkeypatch, tmp_path):
 
     full = b"restarted-content"
     dest = _seed_partial(tmp_path, b"unverified-prefix")
-    monkeypatch.setattr(civ._session, "get", lambda *a, **k:
+    monkeypatch.setattr(civ.session, "get", lambda *a, **k:
                         _FakeStreamResponse([full]))
 
     _stream_to(URL, dest, identity=ID)
@@ -344,7 +419,7 @@ def test_stream_to_no_sidecar_without_identity(monkeypatch, tmp_path):
     import hf_ui.sources.civitai as civ
 
     dest = str(tmp_path / "plain.bin")
-    monkeypatch.setattr(civ._session, "get",
+    monkeypatch.setattr(civ.session, "get",
                         lambda *a, **k: _FakeStreamResponse([b"x" * 4]))
     _stream_to("https://cdn.example.com/plain.bin", dest)
     assert not os.path.exists(dest + ".part.meta")
@@ -363,7 +438,7 @@ def test_stream_to_redacts_token_in_redirect_hop_logs(monkeypatch, tmp_path,
     monkeypatch.setattr(config, "CIVITAI_API_KEY", "sekrit-token-123")
     hop = types.SimpleNamespace(
         status_code=302, url="https://cdn.example.com/f?token=sekrit-token-123")
-    monkeypatch.setattr(civ._session, "get",
+    monkeypatch.setattr(civ.session, "get",
                         lambda *a, **k: _FakeStreamResponse([b"ok"],
                                                            history=(hop,)))
     dest = str(tmp_path / "f.bin")
@@ -395,7 +470,7 @@ def test_stream_to_resume_with_sha_covers_prefix_and_suffix(monkeypatch,
     def fake_get(url, **kw):
         assert kw.get("headers") == {"Range": "bytes=10-"}
         return _FakeStreamResponse([tail], status_code=206)
-    monkeypatch.setattr(civ._session, "get", fake_get)
+    monkeypatch.setattr(civ.session, "get", fake_get)
 
     _stream_to(URL, dest, expected_sha256=sha, identity=ID)
     with open(dest, "rb") as f:
@@ -409,7 +484,7 @@ def test_stream_to_resume_prefix_corruption_fails_sha(monkeypatch, tmp_path):
     import hf_ui.sources.civitai as civ
 
     dest = _seed_partial(tmp_path, b"stale-prefix-bytes", sha="0" * 64)
-    monkeypatch.setattr(civ._session, "get",
+    monkeypatch.setattr(civ.session, "get",
                         lambda *a, **k: _FakeStreamResponse(
                             [b"new-tail-bytes"], status_code=206))
 
@@ -421,7 +496,7 @@ def test_stream_to_416_without_sha_actually_restarts(monkeypatch, tmp_path):
     """Tests M7: the OLD test named like this sent a 200, not a 416 —
     this pins the real 416-without-SHA branch: first response 416 ->
     restart from byte 0, second response is the full 200 body, final
-    file = full body, and _session.get was called twice."""
+    file = full body, and session.get was called twice."""
     import hf_ui.sources.civitai as civ
 
     dest = _seed_partial(tmp_path, b"orphaned-prefix-bytes")
@@ -432,7 +507,7 @@ def test_stream_to_416_without_sha_actually_restarts(monkeypatch, tmp_path):
     def fake_get(url, **kw):
         calls.append(kw.get("headers"))
         return responses.pop(0)
-    monkeypatch.setattr(civ._session, "get", fake_get)
+    monkeypatch.setattr(civ.session, "get", fake_get)
 
     _stream_to(URL, dest, identity=ID)
 
@@ -452,7 +527,7 @@ def test_stream_to_refuses_http_final_destination(monkeypatch, tmp_path):
     failed' by the existing exception handler)."""
     import hf_ui.sources.civitai as civ
 
-    monkeypatch.setattr(civ._session, "get",
+    monkeypatch.setattr(civ.session, "get",
                         lambda *a, **k: _FakeStreamResponse(
                             [b"x"], url="http://plain.example.com/f"))
     dest = str(tmp_path / "f.bin")
@@ -472,7 +547,7 @@ def test_stream_to_refuses_http_redirect_hop(monkeypatch, tmp_path):
 
     hop = types.SimpleNamespace(
         status_code=302, url="http://evil.internal/f")
-    monkeypatch.setattr(civ._session, "get",
+    monkeypatch.setattr(civ.session, "get",
                         lambda *a, **k: _FakeStreamResponse(
                             [b"x"], history=(hop,),
                             url="https://ok.example.com/f"))
@@ -490,7 +565,7 @@ def test_stream_to_accepts_https_hop_chain(monkeypatch, tmp_path):
 
     hop = types.SimpleNamespace(
         status_code=302, url="https://cdn1.example.com/f")
-    monkeypatch.setattr(civ._session, "get",
+    monkeypatch.setattr(civ.session, "get",
                         lambda *a, **k: _FakeStreamResponse(
                             [b"chain-bytes"], history=(hop,),
                             url="https://cdn2.example.com/f"))
@@ -548,7 +623,7 @@ def test_civitai_start_download_appends_token_to_url(monkeypatch, tmp_path):
     def fake_get(url, **kw):
         seen.append(url)
         return _FakeStreamResponse([b"token-test-bytes"])
-    monkeypatch.setattr(civ._session, "get", fake_get)
+    monkeypatch.setattr(civ.session, "get", fake_get)
 
     record = state_mod.new_record(id="civitai-42-test-model",
                                   source="civitai.com", name="Test Model",
@@ -564,6 +639,40 @@ def test_civitai_start_download_appends_token_to_url(monkeypatch, tmp_path):
     dest = os.path.join(config.CIVITAI_DIR_COLD, "42-test-model", "w.bin")
     with open(dest, "rb") as f:
         assert f.read() == b"token-test-bytes"
+
+
+def test_civitai_start_download_prunes_stale_version_files(monkeypatch):
+    """F5: when file names change between versions, old-version files
+    used to linger in the cold dir (size_bytes inflation + make_hot
+    junk); a successful (re-)download now prunes them."""
+    import hf_ui.sources.civitai as civ
+
+    src = CivitaiSource("https://civitai.com")
+    files = [{"name": "new-name.safetensors", "primary": True,
+              "downloadUrl": "https://cdn.example.com/new-name.safetensors"}]
+    monkeypatch.setattr(src, "_fetch_model", lambda mid: _model_payload(files))
+    monkeypatch.setattr(civ.session, "get", lambda *a, **k:
+                        _FakeStreamResponse([b"new-version-bytes"]))
+
+    dest_dir = os.path.join(config.CIVITAI_DIR_COLD, "42-test-model")
+    os.makedirs(dest_dir, exist_ok=True)
+    for stale in ("old-name.bin", "old-name.bin.part",
+                  "old-name.bin.part.meta"):
+        with open(os.path.join(dest_dir, stale), "wb") as f:
+            f.write(b"stale")
+
+    record = state_mod.new_record(id="civitai-42-test-model",
+                                  source="civitai.com", name="Test Model",
+                                  civitai_model_id=42,
+                                  civitai_dir="42-test-model")
+    state_mod.store().upsert(record)
+
+    src.start_download(record)
+
+    assert os.path.isfile(os.path.join(dest_dir, "new-name.safetensors"))
+    for stale in ("old-name.bin", "old-name.bin.part",
+                  "old-name.bin.part.meta"):
+        assert not os.path.exists(os.path.join(dest_dir, stale)), stale
 
 
 def test_civitai_start_download_corrupt_part_meta_does_fresh_download(
@@ -587,7 +696,7 @@ def test_civitai_start_download_corrupt_part_meta_does_fresh_download(
     with open(dest + ".part.meta", "wb") as f:
         f.write(b"corrupt{{{")
 
-    monkeypatch.setattr(civ._session, "get",
+    monkeypatch.setattr(civ.session, "get",
                         lambda *a, **k: _FakeStreamResponse([fresh]))
 
     record = state_mod.new_record(id="civitai-42-test-model",
@@ -626,7 +735,7 @@ def test_search_no_results_raises_value_error(monkeypatch):
     (maps to a clean 400 on the add route, not a 500)."""
     import hf_ui.sources.civitai as civ
 
-    monkeypatch.setattr(civ._session, "get",
+    monkeypatch.setattr(civ.session, "get",
                         lambda *a, **k: _fake_api_response({"items": []}))
     src = CivitaiSource("https://civitai.com")
     with pytest.raises(ValueError, match="no Civitai model found"):
@@ -640,7 +749,7 @@ def test_search_exact_name_shortcut(monkeypatch):
 
     item = {"id": 7, "name": "Exact Model", "type": "Checkpoint",
             "modelVersions": [1]}
-    monkeypatch.setattr(civ._session, "get",
+    monkeypatch.setattr(civ.session, "get",
                         lambda *a, **k: _fake_api_response({"items": [item]}))
     src = CivitaiSource("https://civitai.com")
     result = src._search("Exact Model")
@@ -656,7 +765,7 @@ def test_search_single_unambiguous_result(monkeypatch):
 
     item = {"id": 9, "name": "Completely Different Name",
             "type": "Checkpoint", "modelVersions": [1]}
-    monkeypatch.setattr(civ._session, "get",
+    monkeypatch.setattr(civ.session, "get",
                         lambda *a, **k: _fake_api_response({"items": [item]}))
     src = CivitaiSource("https://civitai.com")
     result = src._search("Exact Model")
@@ -673,7 +782,7 @@ def test_search_ambiguous_raises_candidates_error(monkeypatch):
               "modelVersions": [1]},
              {"id": 22, "name": "Ambig Model B", "type": "Checkpoint",
               "modelVersions": [1]}]
-    monkeypatch.setattr(civ._session, "get",
+    monkeypatch.setattr(civ.session, "get",
                         lambda *a, **k: _fake_api_response({"items": items}))
     src = CivitaiSource("https://civitai.com")
     with pytest.raises(CandidatesError) as exc:
@@ -702,6 +811,29 @@ def test_civitai_make_hot_copies_and_sets_flags(monkeypatch):
     assert record["hot"] is True
     assert record["status"] == "done"
     assert record["message"] == ""
+
+
+def test_civitai_make_hot_skips_part_junk(monkeypatch):
+    """F8: make_hot must NOT copy failed-download leftovers
+    (*.part / *.part.meta) into the hot dir (nothing cleans the hot
+    side)."""
+    cold = os.path.join(config.CIVITAI_DIR_COLD, "42-x")
+    os.makedirs(cold)
+    for name, data in (("w.bin", b"weights"),
+                       ("w.bin.part", b"junk"),
+                       ("w.bin.part.meta", b"junk-meta")):
+        with open(os.path.join(cold, name), "wb") as f:
+            f.write(data)
+
+    src = CivitaiSource("https://civitai.com")
+    record = state_mod.new_record(id="civitai-42-x", source="civitai.com",
+                                  name="x", civitai_dir="42-x")
+    src.make_hot(record)
+
+    hot = os.path.join(config.CIVITAI_DIR_HOT, "42-x")
+    assert sorted(os.listdir(hot)) == ["w.bin"], \
+        "only real model files belong in the hot copy"
+    assert record["hot"] is True
 
 
 def test_civitai_make_hot_missing_cold_dir_raises(monkeypatch):

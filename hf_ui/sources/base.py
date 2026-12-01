@@ -34,8 +34,16 @@ class ModelSource:
         on success, raise on failure.
       - make_hot(record) / start_update(record) / unhot(record) /
         start_delete(record): same pattern.
-    The caller persists the mutated record via state.upsert() after success
-    and sets status="error" if the function raised.
+    Persistence contract (Arch M3): the caller does NOT upsert the whole
+    mutated record (that would clobber field updates written concurrently
+    mid-job, e.g. a check_one's update_available badge during a download).
+    Instead it persists only the job's DELTA — `_apply_job_changes(record_id,
+    before, after)` re-reads current state and writes just the fields the
+    job changed — plus an explicit terminal settle,
+    `_persist_job_success(record_id, record)`, which writes status="done"
+    + cleared message/error even when they equal the pre-job snapshot
+    (where the delta write would drop them). On failure the wrapper
+    settles status="error" the same way.
     """
 
     def resolve(self, name, local_dir=None, include=None) -> dict:

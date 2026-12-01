@@ -1,4 +1,8 @@
-FROM python:3.12-slim
+# Pinned distro series (bookworm) instead of floating `python:3.12-slim`,
+# which tracks the newest Debian release. Still floats the 3.12.x patch
+# level; a digest pin (python:3.12-slim-bookworm@sha256:...) is the
+# further step for full reproducibility.
+FROM python:3.12-slim-bookworm
 
 # The server writes to /models and /hot_models (bind mounts) and /app.
 # Run as an unprivileged user; match the host user's uid/gid at build time
@@ -11,7 +15,7 @@ RUN set -eux; \
     useradd -u ${HFUI_UID} -g hfui -m -s /usr/sbin/nologin hfui
 
 COPY requirements.txt /app/requirements.txt
-RUN pip install --no-cache-dir -r /app/requirements.txt
+RUN pip install --no-cache-dir --require-hashes -r /app/requirements.txt
 
 COPY hf_ui/ /app/hf_ui/
 WORKDIR /app

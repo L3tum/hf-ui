@@ -333,7 +333,6 @@ def test_check_all_throttle_and_force(monkeypatch):
     calls = []
     monkeypatch.setattr(stats, "check_record", lambda rec: calls.append(rec["id"]))
 
-
     path = os.path.join(tempfile.mkdtemp(), "s.json")
     import hf_ui.state as s_mod
     s_mod._store = state_mod.StateStore(path)
@@ -601,7 +600,7 @@ def test_discover_finds_untracked_models_on_disk():
 
     disc = server._discover(set(), set())
     hf_ids = {d["repo_id"] for d in disc if d["source"] == "huggingface"}
-    civ_dirs = {d.get("model_dir") for d in disc if d["source"] == "civitai"}
+    civ_dirs = {d.get("model_dir") for d in disc if d["source"] == "civitai.com"}
     assert "org/untrk" in hf_ids
     assert "99-untracked" in civ_dirs
     untrk = next(d for d in disc if d.get("model_dir") == "99-untracked")

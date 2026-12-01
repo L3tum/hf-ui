@@ -201,7 +201,7 @@ def test_add_model_ambiguous_search_returns_candidates_409(client, monkeypatch):
                  "modelVersions": [1]},
             ]}
 
-    monkeypatch.setattr(civ._session, "get", lambda *a, **k: _Resp())
+    monkeypatch.setattr(civ.session, "get", lambda *a, **k: _Resp())
     r = client.post("/api/models",
                     json={"source": "civitai.com", "name": "ambig model"})
     assert r.status_code == 409

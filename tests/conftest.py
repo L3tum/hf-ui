@@ -55,6 +55,16 @@ def _clean_state():
     yield
 
 
+@pytest.fixture(autouse=True)
+def _clean_ttl_cache():
+    """Tests M-7: stats._discover_cache is module-global; a stale entry from
+    one test (e.g. an aged-down TTL entry) would leak into the next."""
+    from hf_ui import stats
+
+    with stats._discover_cache_lock:
+        stats._discover_cache.clear()
+
+
 @pytest.fixture(scope="session", autouse=True)
 def _teardown():
     yield

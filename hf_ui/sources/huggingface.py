@@ -2,16 +2,13 @@
 copytree + shared-blob repair + a hot-cache snapshot_download run."""
 import logging
 import os
-import re
 import shutil
 
 from .. import config, state, stats
-from ..util import dir_size, iso_value
+from ..util import SHA_RE, dir_size, iso_value
 from .base import ModelSource, is_safe_model_path, repo_dir_name
 
 log = logging.getLogger("hf_ui.huggingface")
-
-_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 
 
 def _downloaded_commit_sha(repo_id: str, result) -> str | None:
@@ -22,10 +19,11 @@ def _downloaded_commit_sha(repo_id: str, result) -> str | None:
     ==1.31.0 returns the snapshot dir path in cache-only mode).
     """
     sha = stats.hf_head_commit(repo_id)
-    if sha and _SHA_RE.match(sha):
+    # S2: shared validator (util.SHA_RE), not a local copy.
+    if sha and SHA_RE.match(sha):
         return sha
     base = os.path.basename(os.path.normpath(str(result or "")))
-    return base if _SHA_RE.match(base) else None
+    return base if SHA_RE.match(base) else None
 
 
 class HuggingFaceSource(ModelSource):
@@ -104,6 +102,11 @@ class HuggingFaceSource(ModelSource):
             repo_id=repo_id,
             token=config.HF_TOKEN or None,
             cache_dir=os.path.join(config.HF_HOME_HOT, "hub"),
+            # F2: honor the record's include filter on the hot side too —
+            # without it this run pulled the ENTIRE repo into the hot
+            # cache, including files the user excluded from the cold copy.
+            # Same expression as start_download.
+            allow_patterns=record.get("include") or None,
         )
         record["hot"] = True
         record["status"] = "done"

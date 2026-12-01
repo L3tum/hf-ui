@@ -33,6 +33,19 @@ def test_ttl_cache_no_speculative_eviction():
     stats._discover_cache.clear()
 
 
+def test_poll_size_ttl_exceeds_ui_active_poll_interval():
+    """Perf Major 2 guard: POLL_SIZE_TTL_SECONDS MUST stay strictly above
+    the UI active-poll interval (5000 ms = POLL_ACTIVE_MS in
+    hf_ui/static/index.html). At TTL == interval a read-only cache hit
+    never refreshes its timestamp, so the entry is always expired by the
+    next poll -> a full directory walk per cycle for the duration of any
+    download (the stat storm this constant exists to prevent). The TTL
+    tests above age entries by the constant and pass at ANY value — this
+    assertion pins the documented invariant itself."""
+    POLL_ACTIVE_MS = 5000   # hf_ui/static/index.html POLL_ACTIVE_MS
+    assert stats.POLL_SIZE_TTL_SECONDS * 1000 > POLL_ACTIVE_MS
+
+
 # ------------------------------------------------- P1-3: civitai change detection
 # `_check_civitai(record, base)` fetches the version payload from the
 # (faked) Civitai API via stats._session — the recorded `files` list is
@@ -134,15 +147,37 @@ def test_check_civitai_all_unchanged_no_flag(monkeypatch):
 
 
 def test_check_civitai_non_primary_files_ignored(monkeypatch):
-    """Only primary (or type==Model) files drive the update badge."""
+    """Only the files the downloader would fetch drive the update badge.
+
+    F1 (wrong-fixture fix): the extra file originally LACKED "type";
+    the real API shape has "type": "Model" on it — that exact shape is
+    what caused the pre-F1 false positive."""
     rec = {"civitai_version_id": 1,
            "files": [{"api_name": "old.bin", "size_bytes": 1024,
                       "sha256": "aa"}]}
     _pin_version(monkeypatch, _version_payload([
         {"name": "old.bin", "primary": True, "sizeKB": 1.0,
          "hashes": {"SHA256": "aa"}},
-        {"name": "extra-lora.bin", "primary": False, "sizeKB": 99.0,
-         "hashes": {"SHA256": "cc"}}]))
+        {"name": "extra-lora.bin", "primary": False, "type": "Model",
+         "sizeKB": 99.0, "hashes": {"SHA256": "cc"}}]))
+    stats._check_civitai(rec, "https://civitai.com")
+    assert rec["update_available"] is False
+
+
+def test_check_civitai_added_non_primary_model_file_no_flag(monkeypatch):
+    """F1 regression pin: an ADDED non-primary type=='Model' file next to
+    an unchanged primary (same sha/size) must NOT flag 'new version' —
+    the downloader only fetches primary files, so the check must compare
+    the same set."""
+    rec = {"civitai_version_id": 1,
+           "remote_version_updated_at": "2024-02-01T00:00:00Z",
+           "files": [{"api_name": "old.bin", "size_bytes": 1024,
+                      "sha256": "aa"}]}
+    _pin_version(monkeypatch, _version_payload([
+        {"name": "old.bin", "primary": True, "sizeKB": 1.0,
+         "hashes": {"SHA256": "aa"}},
+        {"name": "added-lora.bin", "primary": False, "type": "Model",
+         "sizeKB": 50.0, "hashes": {"SHA256": "dd"}}]))
     stats._check_civitai(rec, "https://civitai.com")
     assert rec["update_available"] is False
 
@@ -156,6 +191,18 @@ def test_check_civitai_missing_version_id_returns_none(monkeypatch):
     rec = {"files": []}
     stats._check_civitai(rec, "https://civitai.com")
     assert rec["update_available"] is None
+
+
+# ------------------------------------------------------------------ F6: HF
+# ------------------------------------------------------------------
+def test_check_hf_missing_repo_id_does_not_raise():
+    """F6: a hand-edited record lacking repo_id used to KeyError ->
+    HTTP 500 on /api/models/{id}/check-updates; now the check is skipped
+    with update_available=None and no exception."""
+    rec = {"id": "x", "source": "huggingface"}
+    result = stats.check_record(rec)
+    assert result.get("update_available") is None
+    assert result.get("last_update_check") is None
 
 
 # ------------------------------------------------------------- P1-4: size edge cases

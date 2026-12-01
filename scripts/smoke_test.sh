@@ -279,4 +279,4 @@ echo
 echo "=== SUMMARY: $PASS passed, $FAIL failed ==="
 [ "$FAIL" -eq 0 ] || { echo "(leaving $TEST_ROOT for debugging)"; exit 1; }
 rm -rf "$TEST_ROOT"   # N7: no /tmp leak on success
- echo "ALL PASS"
+echo "ALL PASS"

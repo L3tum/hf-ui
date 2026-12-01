@@ -334,7 +334,7 @@ function nameLink(m) {
   if (m.source === "huggingface" && m.repo_id)
     return `<a href="https://huggingface.co/${esc(m.repo_id)}" target="_blank" rel="noopener">${esc(m.name)}</a>`;
   if (m.source && m.source.startsWith("civitai") && m.civitai_model_id)
-    return `<a href="https://${m.source}/models/${m.civitai_model_id}" target="_blank" rel="noopener">${esc(m.name)}</a>`;
+    return `<a href="https://${esc(m.source)}/models/${esc(m.civitai_model_id)}" target="_blank" rel="noopener">${esc(m.name)}</a>`;
   return esc(m.name);
 }
 function rowHtml(m) {
@@ -381,7 +381,7 @@ function discItemHtml(d) {
   const sub = isHf ? `cache: ${esc(d.cache_dir)}` : `dir: ${esc(d.cache_dir)}`;
   const body = isHf
     ? { source: "huggingface", repo_id: d.repo_id }
-    : { source: "civitai.com", model_dir: d.cache_dir };
+    : { source: d.source, model_dir: d.cache_dir };
   return `<div class="disc-item">
     <span class="nm">${esc(nm)} ${d.hot ? '<span class="badge hot">HOT</span>' : ""}
       <small>${sub}</small></span>
@@ -468,7 +468,7 @@ function closeCand() { $("cand-modal").classList.remove("open"); }
 async function callOp(url, id) {
   const { status, body } = await api(url, { method: "POST" });
   if (status === 409) {
-    toast((body && body.error) || "model is busy", true);
+    toast((body && (body.error || body.detail)) || "model is busy", true);
     return;
   }
   if (status >= 400) {
