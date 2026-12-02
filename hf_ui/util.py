@@ -8,13 +8,22 @@ private reach-ins (`stats._dir_size`, `stats._iso`) live here now
 """
 import os
 import re
-from datetime import datetime
+from datetime import datetime, timezone
 
 # S2: canonical "is this a 40-char lowercase git sha" validator. Pre-fix
 # it was defined twice (stats.py + sources/huggingface.py) as
 # byte-identical `_SHA_RE` copies — one definition here so the two
 # consumers can't drift.
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+
+
+def now_iso() -> str:
+    """UTC now, second-granularity ISO string.
+
+    R6-Arch-1: moved here from state.py — util is the leaf module
+    (no internal imports), so sources can stamp timestamps without
+    importing the persistence module."""
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
 def sizekb_to_bytes(file_meta: dict) -> int:

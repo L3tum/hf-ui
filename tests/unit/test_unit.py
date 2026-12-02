@@ -12,7 +12,7 @@ from hf_ui.jobs import JobRunner
 from hf_ui.sources.base import slugify
 from hf_ui.sources.civitai import CivitaiSource
 from hf_ui.sources.huggingface import HuggingFaceSource, _downloaded_commit_sha, repo_dir_name
-from hf_ui.util import iso_value
+from hf_ui.util import iso_value, now_iso
 
 
 # ---------------------------------------------------------------- state
@@ -341,7 +341,8 @@ def test_check_all_throttle_and_force(monkeypatch):
     import hf_ui.state as s_mod
     s_mod._store = state_mod.StateStore(path)
     st = s_mod.store()
-    recent = state_mod.now_iso()
+    # R6-Arch-1: now_iso() moved to hf_ui.util (leaf clock module).
+    recent = now_iso()
     st.upsert(state_mod.new_record(id="m-recent", source="huggingface",
                                    repo_id="a/b", last_update_check=recent))
     st.upsert(state_mod.new_record(id="m-old", source="huggingface",

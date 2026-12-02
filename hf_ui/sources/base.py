@@ -54,6 +54,13 @@ class ModelSource:
     + cleared message/error even when they equal the pre-job snapshot
     (where the delta write would drop them). On failure the wrapper
     settles status="error" the same way.
+    R6-Arch-1: one documented exception — a source MAY persist transient
+    progress mid-job via `state.store().update(record_id, message=...)`
+    (Civitai's per-file progress line is user-visible in the UI, which
+    polls state.json). Those writes touch ONLY the `message` field, never
+    a field the job-delta comparison reads, so they cannot clobber
+    concurrent writes. (`now_iso()` lives in util.py — a clock utility,
+    not a persistence concern.)
     """
 
     def resolve(self, name, local_dir=None, include=None) -> dict:

@@ -1,0 +1,103 @@
+"""Round-6 pins for the update-job hot re-sync (R6-B1) and the pre-job
+snapshot deepcopy (R6-Arch-3), at the wrapper level.
+
+The end-to-end behavior pins (the hot copy actually re-synced through
+the real routes, settle-to-error through the real job pool) live in
+tests/e2e/test_e2e_offline.py; these tests exercise `_job_download`
+with updating=True directly — the real wrapper path, no routing.
+"""
+import os
+import tempfile
+
+import pytest
+
+from hf_ui import state as state_mod
+from hf_ui import workflows
+from hf_ui.sources.huggingface import HuggingFaceSource
+
+
+@pytest.fixture()
+def temp_store():
+    """Point the global state singleton at a throwaway file (try/finally
+    reset — Tests P2-1: the reset must survive an assertion failure).
+    Same fixture shape as tests/unit/test_job_success.py."""
+    path = os.path.join(tempfile.mkdtemp(), "s.json")
+    state_mod._store = state_mod.StateStore(path)
+    try:
+        yield state_mod.store()
+    finally:
+        state_mod._store = None
+
+
+def test_update_hot_resync_failure_settles_error_and_keeps_hot(temp_store,
+                                                               monkeypatch):
+    """R6-B1 failure path (wrapper level): make_hot raising during the
+    update re-sync must settle status='error' with message AND error
+    citing the hot resync failure, keep hot=True (the stale hot copy is
+    the last working copy), persist sizes, and NOT run
+    _persist_job_success (no 'done' settle on a failed resync)."""
+    temp_store.upsert(state_mod.new_record(
+        id="org--hotfail", source="huggingface", name="org/hotfail",
+        repo_id="org/hotfail", status="done", hot=True))
+
+    def fake_start_download(_self, record):
+        record["remote_sha"] = "c" * 40    # the cold update applied
+        record["status"] = "done"
+        record["message"] = ""
+
+    def fake_make_hot(_self, record):
+        # Partial mutation before the raise — the settle must NOT trust
+        # record fields, only the scrubbed exception text.
+        record["hot"] = False
+        record["message"] = "half-baked"
+        raise RuntimeError("resync boom")
+
+    monkeypatch.setattr(HuggingFaceSource, "start_download",
+                        fake_start_download)
+    monkeypatch.setattr(HuggingFaceSource, "make_hot", fake_make_hot)
+
+    settled = []
+    monkeypatch.setattr(workflows, "_persist_job_success",
+                        lambda mid, record, extra=None: settled.append(mid))
+
+    workflows._job_download("org--hotfail", updating=True)
+
+    rec = temp_store.get("org--hotfail")
+    assert rec["status"] == "error", f"got {rec['status']!r}"
+    assert "hot resync failed" in rec["message"], rec["message"]
+    assert "resync boom" in rec["message"], rec["message"]
+    assert rec["error"] == rec["message"], \
+        "error field must carry the same scrubbed settle string"
+    assert rec["hot"] is True, \
+        "hot must stay True — the partial make_hot mutation is ignored"
+    assert settled == [], "_persist_job_success must not run on failure"
+    assert rec["update_available"] is None, \
+        "a failed update must not clear the 'new version' badge"
+    assert rec["size_bytes"] is not None, \
+        "R6-B1: _persist_sizes must run on the failure path too"
+
+
+def test_in_place_files_mutation_reaches_state_json(temp_store, monkeypatch):
+    """R6-Arch-3: a source that appends to record["files"] IN PLACE
+    during start_download must see the change persisted — the old
+    shallow `before = dict(record)` aliased the list between the
+    pre-job snapshot and the record, so the delta comparison saw
+    identical objects and dropped the change from state.json."""
+    temp_store.upsert(state_mod.new_record(
+        id="org--mut", source="huggingface", name="org/mut",
+        repo_id="org/mut", status="pending",
+        files=[{"name": "v1.bin", "size_bytes": 1}]))
+
+    def fake_start_download(_self, record):
+        record["files"].append({"name": "v2.bin", "size_bytes": 1})
+        record["status"] = "done"
+        record["message"] = ""
+
+    monkeypatch.setattr(HuggingFaceSource, "start_download",
+                        fake_start_download)
+
+    workflows._job_download("org--mut")
+
+    rec = temp_store.get("org--mut")
+    assert [f["name"] for f in rec["files"]] == ["v1.bin", "v2.bin"], \
+        f"R6-Arch-3: in-place files mutation lost, got {rec['files']!r}"

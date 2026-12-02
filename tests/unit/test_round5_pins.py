@@ -10,6 +10,10 @@ exit-2), Security L-1 (job traceback scrubbing), Tests M3 (Civitai
 duplicate sanitized names), Tests M4a-M4d (HuggingFace source
 behavior), m3 (_search multi-item exact-top arm), m5 (_api_get
 non-dict JSON), m7 (hf_repo_size non-sha head).
+
+Round-6 pins: R6-Sec-M1 (half-configured auth + H-1 refusal, via the
+real main() env-read path), R6-Lint-2 (HF_UI_PORT set-but-empty /
+malformed -> 8080 without crashing).
 """
 import os
 import subprocess
@@ -20,6 +24,7 @@ import pytest
 from hf_ui import config
 from hf_ui import state as state_mod
 from hf_ui.sources.civitai import CivitaiSource
+from tests.fakes import _FakeStreamResponse  # R6-S2
 
 # ---------------------------------------------------------------------------
 # Security H-1: non-loopback bind refusal in open mode
@@ -65,6 +70,112 @@ def test_cli_open_mode_non_loopback_bind_exits_2():
     assert proc.returncode == 2, \
         f"Security H-1: expected exit 2, got {proc.returncode}\n{proc.stderr}"
     assert "Security H-1" in proc.stderr
+
+
+# ---------------------------------------------------------------------------
+# R6-Sec-M1: half-configured auth must not lift the H-1 open-bind refusal
+# (continuation of the H-1 CLI section above — pins the real main()
+# env-read path with a recorder uvicorn.run)
+# ---------------------------------------------------------------------------
+
+def _main_with_env_and_argv(monkeypatch, env_updates, argv):
+    """Invoke hf_ui.__main__.main() with controlled env + argv and a
+    recorder uvicorn.run. Returns (exit_code_or_None, recorded_kwargs):
+    exit_code is set when main() refused via sys.exit(2); recorded
+    kwargs is None when uvicorn.run was never reached."""
+    import hf_ui.__main__ as hfmain
+
+    calls = []
+
+    def fake_uvicorn_run(app, **kw):
+        calls.append({"app": app, **kw})
+
+    monkeypatch.setattr(hfmain.uvicorn, "run", fake_uvicorn_run)
+    for key, value in env_updates.items():
+        if value is None:
+            monkeypatch.delenv(key, raising=False)
+        else:
+            monkeypatch.setenv(key, value)
+    monkeypatch.setattr(sys, "argv", ["hf_ui"] + argv)
+    try:
+        hfmain.main()
+    except SystemExit as exc:
+        return exc.code, (calls[0] if calls else None)
+    return None, (calls[0] if calls else None)
+
+
+def test_username_only_does_not_lift_open_bind_refusal(monkeypatch,
+                                                       capsys):
+    """R6-Sec-M1: with ONLY HF_UI_USERNAME set (auth HALF-configured),
+    `--host 0.0.0.0` must still refuse — server.py's _auth_middleware
+    engages Basic auth only when BOTH HF_UI_USERNAME and
+    HF_UI_PASSWORD are set, so a USERNAME-only env serves
+    UNAUTHENTICATED on all interfaces, exactly the exposure the H-1
+    refusal exists to prevent. Pins the real env-read path in
+    main() (monkeypatched argv + env + recorder uvicorn.run, which
+    must never be called)."""
+    code, call = _main_with_env_and_argv(
+        monkeypatch,
+        {"HF_UI_USERNAME": "admin", "HF_UI_PASSWORD": None,
+         "HF_UI_ALLOW_OPEN_BIND": None},
+        ["--host", "0.0.0.0"])
+    assert code == 2, "USERNAME-only auth must still be refused (exit 2)"
+    assert call is None, "uvicorn.run must never be reached"
+    assert "Security H-1" in capsys.readouterr().err
+
+
+def test_password_only_does_not_lift_open_bind_refusal(monkeypatch,
+                                                       capsys):
+    """R6-Sec-M1 (mirror pin): with ONLY HF_UI_PASSWORD set,
+    `--host 0.0.0.0` must still refuse — the same half-configured
+    state, other var first."""
+    code, call = _main_with_env_and_argv(
+        monkeypatch,
+        {"HF_UI_USERNAME": None, "HF_UI_PASSWORD": "hunter2",
+         "HF_UI_ALLOW_OPEN_BIND": None},
+        ["--host", "0.0.0.0"])
+    assert code == 2, "PASSWORD-only auth must still be refused (exit 2)"
+    assert call is None, "uvicorn.run must never be reached"
+    assert "Security H-1" in capsys.readouterr().err
+
+
+def test_both_auth_vars_set_lets_open_bind_through(monkeypatch):
+    """R6-Sec-M1 (no over-refusal): with BOTH HF_UI_USERNAME and
+    HF_UI_PASSWORD set, `--host 0.0.0.0` must NOT refuse — the `and`
+    semantics match the middleware (both set = auth configured), so
+    uvicorn.run IS called."""
+    code, call = _main_with_env_and_argv(
+        monkeypatch,
+        {"HF_UI_USERNAME": "admin", "HF_UI_PASSWORD": "hunter2",
+         "HF_UI_ALLOW_OPEN_BIND": None},
+        ["--host", "0.0.0.0"])
+    assert code is None, "both vars set -> no refusal"
+    assert call is not None, "uvicorn.run must be called"
+    assert call["host"] == "0.0.0.0"
+
+
+def test_empty_hf_ui_port_env_falls_back_to_8080(monkeypatch):
+    """R6-Lint-2: HF_UI_PORT="" (set-but-empty, classic compose
+    footgun) must resolve to the default 8080 instead of crashing
+    main() with a raw `int('')` ValueError before argparse runs."""
+    code, call = _main_with_env_and_argv(
+        monkeypatch, {"HF_UI_PORT": ""}, [])
+    assert code is None, "no refusal, no traceback"
+    assert call is not None and call["port"] == 8080
+
+
+def test_malformed_hf_ui_port_env_warns_and_falls_back(monkeypatch,
+                                                       capsys):
+    """R6-Lint-2: a non-integer HF_UI_PORT (e.g. 'notanumber') must
+    warn on stderr and fall back to 8080 — mirroring the F7
+    HF_UI_CHECK_INTERVAL behavior in stats.py — not crash."""
+    code, call = _main_with_env_and_argv(
+        monkeypatch, {"HF_UI_PORT": "notanumber"}, [])
+    assert code is None, "malformed HF_UI_PORT must not crash main()"
+    assert call is not None and call["port"] == 8080
+    err = capsys.readouterr().err
+    assert "HF_UI_PORT" in err and "notanumber" in err, \
+        "the fallback must be LOUD (stderr warning), not silent"
 
 
 # ---------------------------------------------------------------------------
@@ -120,29 +231,6 @@ def test_job_failure_traceback_is_scrubbed_before_logging(monkeypatch, caplog):
 # ---------------------------------------------------------------------------
 # Tests M3: Civitai download — duplicate sanitized file names
 # ---------------------------------------------------------------------------
-
-class _FakeStreamResponse:
-    """Mimics a requests streaming response (ctx manager + iter_content)."""
-
-    def __init__(self, chunks, status_code=200,
-                 url="https://civitai.com/api/download/models/7"):
-        self._chunks = list(chunks)
-        self.status_code = status_code
-        self.history = []
-        self.url = url
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *exc):
-        return False
-
-    def raise_for_status(self):
-        if self.status_code >= 400:
-            raise RuntimeError(f"HTTP {self.status_code}")
-
-    def iter_content(self, chunk_size=1):
-        yield from self._chunks
 
 
 def test_civitai_download_duplicate_sanitized_names_deduped(monkeypatch):

@@ -1,12 +1,19 @@
-"""Round-4 review pins (unit level): stuck-in-busy + job-runner re-queue.
+"""Round-4 review pins (unit level): stuck-in-busy + job-runner queue
+handling.
 
 These guard the failure classes this project has shipped before —
 records sitting in busy statuses forever and wasted multi-GB downloads:
 
 - H-1: _job_make_hot failure path (a make-hot exception must settle
   status="error", never leave the record "making_hot").
-- H-3: JobRunner.reset() re-queue path (stale shutdown sentinels must be
-  purged AND surviving real job items re-queued, order-preserving).
+- H-3/R6-B4: JobRunner.reset() queue handling (stale shutdown sentinels
+  are purged AND surviving real job items are DROPPED — R6-B4 supersedes
+  the round-4 re-queue pin: those items were interrupted by shutdown
+  and their records were already settled to status=error by startup
+  reconciliation).
+- R6-T1: JobRunner._worker exception propagation (a raising job must
+  deliver its exception to the submitted Future AND the worker must
+  survive to run subsequent jobs).
 - M-1: the production HF update path (round 5: the base-class
   start_update shim is gone — an update IS a start_download re-run;
   the pin exercises start_download directly + local_dir
@@ -56,15 +63,22 @@ def test_make_hot_failure_settles_error_not_making_hot(monkeypatch):
     assert "boom" in rec["error"]
 
 
-# -------------------------------------------------- H-3: JobRunner.reset()
-def test_runner_reset_purges_sentinels_and_reruns_surviving_jobs():
-    """Tests H-3: JobRunner.reset() re-queue path — the exact scenario from
-    reset()'s docstring: shutdown(wait=False) queues N sentinels; if a job
-    was in flight when that happened, the worker that finished it consumes
-    at most one of them, and any REAL job item queued behind the leftover
-    sentinels would never run (a respawned worker dies on the first stale
-    sentinel). reset() must purge the Nones AND re-queue the surviving
-    real items, order-preserving."""
+# -------------------------------------------------- H-3/R6-B4: JobRunner.reset()
+def test_runner_reset_purges_sentinels_and_drops_surviving_jobs():
+    """Tests H-3 / R6-B4: JobRunner.reset() queue handling — the exact
+    scenario from reset()'s docstring: shutdown(wait=False) queues N
+    sentinels; if a job was in flight when that happened, the worker
+    that finished it consumes at most one of them, and any REAL job
+    item queued behind the leftover sentinels would never run (a
+    respawned worker dies on the first stale sentinel).
+
+    R6-B4 (supersedes the round-4 re-queue pin): reset() must purge the
+    Nones AND DROP the surviving real items. Those items are jobs
+    interrupted by the previous shutdown; startup reconciliation has
+    ALREADY marked their records status=error before reset() runs (the
+    lifespan calls run_startup_reconciliation() first), so re-running
+    them would re-touch records just settled. The dropped items'
+    Futures never complete — acceptable, futures are internal."""
     r = JobRunner(max_workers=1)
     first = threading.Event()
     assert r.submit("job-1", first.set)
@@ -82,13 +96,18 @@ def test_runner_reset_purges_sentinels_and_reruns_surviving_jobs():
     # sentinel with one real item queued BEHIND it. Item shape is
     # (fut, fn, args, kwargs) — verified against _worker's unpacking.
     second = threading.Event()
+    second_fut = Future()
     r._queue.put(None)
-    r._queue.put((Future(), second.set, (), {}))
+    r._queue.put((second_fut, second.set, (), {}))
 
     r.reset()
 
-    assert second.wait(5), \
-        "the real item queued behind the stale sentinel must actually run"
+    # R6-B4: the surviving item is DROPPED — it must NOT re-run, and
+    # its Future must never settle.
+    assert not second.wait(2), \
+        "R6-B4: surviving items are dropped on reset(), never re-run"
+    assert not second_fut.done(), \
+        "R6-B4: the dropped item's Future must never settle"
 
     # A fresh submit() after reset() must also run — the runner is re-opened
     # (submit would otherwise refuse with _closed=True) and the respawned
@@ -98,6 +117,43 @@ def test_runner_reset_purges_sentinels_and_reruns_surviving_jobs():
         "submit() must succeed again after reset()"
     assert third.wait(5), "a job submitted after reset() must run"
 
+    r.shutdown(wait=True)
+
+
+# -------------------------------------------------- R6-T1: exception propagation
+def test_runner_delivers_worker_exception_and_survives():
+    """R6-T1: JobRunner._worker exception propagation — a job that raises
+    through the REAL worker loop must (a) deliver its exception to the
+    submitted Future and (b) leave the worker alive to run subsequent
+    jobs. If the except block in _worker were ever removed, the worker
+    thread would die silently on the first raising job (permanently
+    shrinking the pool) and nothing would notice."""
+    r = JobRunner(max_workers=1)
+
+    def boom():
+        raise ValueError("boom")
+
+    assert r.submit("boom-key", boom)
+    fut = r._futures["boom-key"]   # private, but tests may reach it
+    deadline = time.time() + 5
+    while time.time() < deadline and not fut.done():
+        time.sleep(0.01)
+    assert fut.done(), "the Future must settle once the job raises"
+    exc = fut.exception()         # also marks it retrieved (no GC warning)
+    assert isinstance(exc, ValueError), \
+        f"R6-T1: the Future must carry the raised exception, got {exc!r}"
+    assert str(exc) == "boom", f"R6-T1: wrong message: {exc!r}"
+
+    # (b) the worker survived: a subsequent job still runs to completion.
+    ran = []
+    assert r.submit("after-key", ran.append, "ran")
+    fut2 = r._futures["after-key"]
+    deadline = time.time() + 5
+    while time.time() < deadline and not fut2.done():
+        time.sleep(0.01)
+    assert fut2.done() and fut2.exception() is None, \
+        "the worker must have survived the raising job to run the next one"
+    assert ran == ["ran"]
     r.shutdown(wait=True)
 
 

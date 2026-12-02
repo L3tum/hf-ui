@@ -75,6 +75,53 @@ def test_add_model_reserved_subpath_400(client):
     assert r.status_code == 400, "reserved sub-path must be rejected"
 
 
+def test_add_model_safe_local_dir_accepted_202(client):
+    """R6-T3: the local_dir SUCCESS path through POST /api/models — every
+    API-level local_dir test so far was a REJECTION case (unsafe path,
+    reserved sub-path), so _is_reserved_model_path's final `return False`
+    and the route's local_dir success branch had no API-level pin. A
+    safe, non-reserved dir under $MODEL_ROOT must be accepted (202) and
+    the persisted record must carry local_dir verbatim. The queued
+    download job is deliberately NOT faked here: offline it settles
+    status='error' (unknown repo) — route-level acceptance + the record
+    field are the pin (the local_dir download path is unit-covered
+    elsewhere, so no terminal-state wait).
+    """
+    local_dir = os.path.join(config.MODEL_ROOT, "models", "my-model")
+    os.makedirs(local_dir, exist_ok=True)
+
+    r = client.post("/api/models",
+                    json={"source": "huggingface",
+                          "name": "hfui-pin-r6/no-such-repo-t3",
+                          "local_dir": local_dir})
+    assert r.status_code == 202, r.text
+    mid = r.json()["id"]
+    assert mid == "hfui-pin-r6--no-such-repo-t3"
+
+    st = state_mod.store()
+    rec = st.get(mid)
+    assert rec is not None, "the record must exist right after the POST"
+    assert rec["local_dir"] == local_dir, \
+        "R6-T3: the persisted record must carry the client's local_dir"
+    assert rec["repo_id"] == "hfui-pin-r6/no-such-repo-t3"
+
+    # The 202 means runner.submit() accepted the job -> it must actually
+    # START (the _job_download wrapper writes status='downloading' before
+    # any download work, so leaving 'pending' proves the job ran).
+    deadline = time.time() + 10
+    started = False
+    while time.time() < deadline:
+        rec = st.get(mid)
+        if rec and rec["status"] != "pending":
+            started = True
+            break
+        time.sleep(0.05)
+    assert started, \
+        "R6-T3: the accepted job must have started (status left 'pending')"
+    assert st.get(mid)["local_dir"] == local_dir, \
+        "local_dir must survive the job lifecycle (the job never rewrites it)"
+
+
 def test_add_model_happy_path_end_to_end(client, monkeypatch):
     """API-level F1 regression: POST /api/models -> queued background
     job -> the STORE ends at status='done' (not stuck 'downloading' /
@@ -294,6 +341,26 @@ def test_import_hf_already_tracked_409(client):
     assert r.status_code == 409
 
 
+def test_import_hf_case_variant_is_409_already_tracked(client):
+    """R6-B5: the import route canonicalizes case too — importing
+    'Org/Imp' while 'org/imp' is tracked must be a 409, not a
+    fabricated case-variant twin record (record id + cache dir are
+    case-sensitive strings). Without the normalization this would
+    answer 400 'not found in the local HF cache' instead."""
+    _seed_hf_cold_cache("org/imp")
+    state_mod.store().upsert(
+        state_mod.new_record(id="org--imp", source="huggingface",
+                             name="org/imp", repo_id="org/imp",
+                             status="done"))
+
+    r = client.post("/api/discovered/import",
+                    json={"source": "huggingface", "repo_id": "Org/Imp"})
+    assert r.status_code == 409, r.text
+    assert "already tracked" in r.json()["error"]
+    assert state_mod.store().get("Org--Imp") is None, \
+        "the case-variant twin must not be tracked"
+
+
 # ------------------------------------------- update / busy / dup / validation
 
 def test_update_route_settles_record_and_clears_badge(client, monkeypatch):
@@ -381,6 +448,78 @@ def test_add_duplicate_is_409(client, monkeypatch):
         time.sleep(0.05)
     assert calls == ["org/dup"], \
         f"the queued download job must have run once offline, got {calls}"
+
+
+def test_add_civitai_same_model_id_after_remote_rename_is_409(client, monkeypatch):
+    """R6-B5: record-id dedup is slug-based, so after a remote rename
+    (same civitai_model_id, new name/slug) the add route used to slip
+    past st.get(mid) and download the same model TWICE under a second
+    record id. Same source + same civitai_model_id must now be a 409
+    before any record is created."""
+    import hf_ui.sources.civitai as civ
+
+    def fake_start_download(_self, record):
+        record["status"] = "done"
+        record["message"] = ""
+
+    monkeypatch.setattr(civ.CivitaiSource, "start_download", fake_start_download)
+    monkeypatch.setattr(civ.CivitaiSource, "_fetch_model",
+                        lambda self, mid: {"id": 123, "name": "Original Name",
+                                           "modelVersions": []})
+
+    r = client.post("/api/models",
+                    json={"source": "civitai.com", "name": "123"})
+    assert r.status_code == 202, r.text
+    assert r.json()["id"] == "civitai-123-original-name"
+
+    # The remote model got renamed -> same id, new name/slug.
+    monkeypatch.setattr(civ.CivitaiSource, "_fetch_model",
+                        lambda self, mid: {"id": 123, "name": "Renamed Model",
+                                           "modelVersions": []})
+    r2 = client.post("/api/models",
+                     json={"source": "civitai.com", "name": "123"})
+    assert r2.status_code == 409, r2.text
+    assert r2.json()["error"] == \
+        "model already tracked (civitai model id 123)"
+
+    st = state_mod.store()
+    assert st.get("civitai-123-renamed-model") is None, \
+        "the renamed twin must not be tracked"
+    civ_records = [rec for rec in st.models().values()
+                   if rec.get("civitai_model_id") == 123]
+    assert len(civ_records) == 1, \
+        f"exactly one record may track civitai id 123, got {len(civ_records)}"
+
+
+def test_add_hf_case_variant_is_409_already_tracked(client, monkeypatch):
+    """R6-B5: HF repo ids are case-insensitive — adding 'Org/Repo' then
+    'org/repo' must be a 409, NOT two records + two distinct cache
+    dirs (record id + repo_dir_name are case-sensitive strings). The
+    canonicalization happens at resolve() time (HF resolve is local —
+    no network)."""
+    calls = []
+
+    def fake_start_download(_self, record):
+        calls.append(record["repo_id"])
+        record["status"] = "done"
+        record["message"] = ""
+
+    monkeypatch.setattr(HuggingFaceSource, "start_download", fake_start_download)
+
+    r = client.post("/api/models",
+                    json={"source": "huggingface", "name": "Org/Repo"})
+    assert r.status_code == 202, r.text
+    assert r.json()["id"] == "org--repo", \
+        "the record id must be derived from the lowercased repo id"
+
+    r2 = client.post("/api/models",
+                     json={"source": "huggingface", "name": "org/repo"})
+    assert r2.status_code == 409, r2.text
+    assert "already tracked" in r2.json()["error"]
+    assert calls == ["org/repo"], \
+        f"the download job must have run once, for the canonical id: {calls}"
+    assert state_mod.store().get("Org--Repo") is None, \
+        "the case-variant twin must not be tracked"
 
 
 def test_check_one_busy_is_409(client):

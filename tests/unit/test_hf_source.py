@@ -11,7 +11,7 @@ import pytest
 
 from hf_ui import config
 from hf_ui import state as state_mod
-from hf_ui.sources.huggingface import HuggingFaceSource, repo_dir_name
+from hf_ui.sources.huggingface import HuggingFaceSource, hf_head_commit, hf_repo_size, repo_dir_name
 
 
 # --------------------------------------------------------------------- resolve
@@ -49,10 +49,10 @@ def test_resolve_local_dir_is_ignored_by_source():
 
 # --------------------------------------------------------------- start_download
 def test_hf_start_download_sets_done_remote_sha(monkeypatch):
-    """Happy path: snapshot_download (HF_HOME points at the cold cache
-    process-wide), sha from repo_info, terminal status settled on the
-    record. Without an explicit local_dir the source passes None — the
-    cold home does the placement."""
+    """Happy path: snapshot_download (the cold cache root is pinned per
+    call via cache_dir= — no process-wide HF_HOME mutation), sha from
+    repo_info, terminal status settled on the record. Without an explicit
+    local_dir the source passes None — the cold home does the placement."""
     import huggingface_hub
 
     src = HuggingFaceSource()
@@ -202,6 +202,50 @@ def test_hf_make_hot_copies_files_and_sets_hot(monkeypatch):
     assert record["status"] == "done"
 
 
+def test_hf_make_hot_offline_validation_settles_done(monkeypatch, caplog):
+    """R6-Arch-4: the validation snapshot_download (cache_dir under the
+    HOT hub) raises when offline, but the cold->hot copytree already
+    produced a complete local copy -> make_hot must still settle
+    hot=True + status='done' (done-with-warning, not error), log a
+    WARNING naming the repo_id, and scrub any token embedded in the
+    exception text."""
+    import huggingface_hub
+
+    _make_cold_snapshot("org/offline-hot")
+    monkeypatch.setattr(config, "HF_TOKEN", "hf_test_secret_token")
+
+    def fake_snapshot_download(repo_id=None, token=None, local_dir=None,
+                               allow_patterns=None, cache_dir=None, **kw):
+        # Only the hot-hub validation call carries cache_dir= in make_hot.
+        if cache_dir == os.path.join(config.HF_HOME_HOT, "hub"):
+            raise RuntimeError("401: token hf_test_secret_token invalid")
+        return "/tmp/fake-cold"
+
+    monkeypatch.setattr(huggingface_hub, "snapshot_download",
+                        fake_snapshot_download)
+
+    src = HuggingFaceSource()
+    record = state_mod.new_record(id="org--offline-hot", source="huggingface",
+                                  name="org/offline-hot",
+                                  repo_id="org/offline-hot")
+
+    with caplog.at_level("WARNING", logger="hf_ui.huggingface"):
+        src.make_hot(record)
+
+    assert record["hot"] is True
+    assert record["status"] == "done", \
+        "offline validation must degrade to done-with-warning, not error"
+    hot = os.path.join(config.HF_HOME_HOT, "hub",
+                       repo_dir_name("org/offline-hot"), "snapshots",
+                       "abc123def456", "weights.safetensors")
+    assert os.path.isfile(hot), \
+        "the local copy must survive the validation failure"
+    assert any("org/offline-hot" in m for m in caplog.messages), \
+        "the warning must name the repo_id"
+    assert not any("hf_test_secret_token" in m for m in caplog.messages), \
+        "the token must be scrubbed from the logged exception"
+
+
 def test_hf_unhot_removes_hot_dir_and_resets_hot_size_bytes():
     """Arch Minor 9 regression: unhot must zero hot_size_bytes like the
     Civitai source does, or _enrich() keeps re-walking a removed dir."""
@@ -236,14 +280,114 @@ def test_hf_start_delete_missing_dir_is_noop():
     assert record["hot"] is False
 
 
+def test_hf_start_delete_removes_existing_local_dir_and_cold_cache():
+    """R6-T4: the local_dir branch of start_delete with an EXISTING
+    local_dir — the noop test above only pins the isdir()==False path.
+    A populated local_dir must be rmtree'd, the cold cache dir
+    (models--org--ldel under $HF_HOME_COLD/hub) removed, and hot reset
+    to False. start_delete owns NO status bookkeeping (that belongs to
+    the server's _job_delete wrapper), so status is asserted unchanged.
+    """
+    local_dir = os.path.join(config.MODEL_ROOT, "ldel-model")
+    os.makedirs(local_dir, exist_ok=True)
+    with open(os.path.join(local_dir, "weights.safetensors"), "wb") as f:
+        f.write(b"x" * 64)
+    with open(os.path.join(local_dir, "config.json"), "wb") as f:
+        f.write(b"{}")
+
+    cold = os.path.join(config.HF_HOME_COLD, "hub",
+                        repo_dir_name("org/ldel"))
+    os.makedirs(os.path.join(cold, "snapshots", "abc123def456"), exist_ok=True)
+    with open(os.path.join(cold, "snapshots", "abc123def456", "m.bin"),
+              "wb") as f:
+        f.write(b"x" * 32)
+
+    src = HuggingFaceSource()
+    record = state_mod.new_record(id="org--ldel", source="huggingface",
+                                  name="org/ldel", repo_id="org/ldel",
+                                  local_dir=local_dir)
+    record["hot"] = True
+
+    src.start_delete(record)
+
+    assert not os.path.exists(local_dir), \
+        "R6-T4: an EXISTING local_dir must be rmtree'd"
+    assert not os.path.isdir(cold), "the cold cache dir must be removed"
+    assert record["hot"] is False
+    assert record["status"] == "pending", \
+        "start_delete owns no status bookkeeping (that is _job_delete's)"
+
+
 # -------------------------------------------------------------------- record_size
 def test_hf_repo_size_missing_snapshot_dir_is_zero():
     """Perf M-1 precondition: an un-downloaded repo must measure 0 (and be
     persistable), not re-walk on every poll via a None size."""
-    from hf_ui import stats
+    # R6-D1: call the canonical location directly, not the stats.* alias.
+    assert hf_repo_size(config.HF_HOME_COLD, "org/never-downloaded", None) == 0
 
-    assert stats.hf_repo_size(config.HF_HOME_COLD, "org/never-downloaded",
-                              None) == 0
+
+# --------------------------------------------------------------------- R6-B2
+# hf_head_commit must resolve the LOCAL refs head generically:
+# huggingface_hub writes refs/<default-branch>, not only refs/main.
+
+def _write_ref(repo_id: str, branch: str, sha: str) -> str:
+    refs_dir = os.path.join(config.HF_HOME_COLD, "hub",
+                            repo_dir_name(repo_id), "refs")
+    os.makedirs(refs_dir, exist_ok=True)
+    p = os.path.join(refs_dir, branch)
+    with open(p, "w") as f:
+        f.write(sha + "\n")
+    return p
+
+
+def _write_snapshot_dir(repo_id: str, sha: str, mtime: float) -> str:
+    d = os.path.join(config.HF_HOME_COLD, "hub",
+                     repo_dir_name(repo_id), "snapshots", sha)
+    os.makedirs(d, exist_ok=True)
+    with open(os.path.join(d, "model.bin"), "wb") as f:
+        f.write(b"weights")
+    os.utime(d, (mtime, mtime))
+    return d
+
+
+def test_hf_head_commit_reads_non_main_default_branch_ref():
+    """R6-B2: a repo whose default branch is 'master' gets refs/master
+    (refs/main never exists) -> head commit must still be read from the
+    single regular file under refs/."""
+    sha = "c" * 40
+    _write_ref("org/master-default", "master", sha)
+    assert hf_head_commit("org/master-default") == sha
+
+
+def test_hf_head_commit_no_refs_falls_back_to_newest_snapshot():
+    """R6-B2: NO refs dir at all -> newest snapshots/<sha> dir by mtime
+    wins; a non-sha dir name is ignored even when it has the newest
+    mtime (only util.SHA_RE-named dirs qualify)."""
+    older, newer = "d" * 40, "e" * 40
+    t0 = 1_700_000_000.0
+    _write_snapshot_dir("org/no-refs", older, t0)
+    _write_snapshot_dir("org/no-refs", newer, t0 + 3600)
+    garbage = os.path.join(config.HF_HOME_COLD, "hub",
+                           repo_dir_name("org/no-refs"), "snapshots",
+                           "not-a-sha")
+    os.makedirs(garbage, exist_ok=True)
+    os.utime(garbage, (t0 + 9999, t0 + 9999))
+    assert hf_head_commit("org/no-refs") == newer
+
+
+def test_hf_head_commit_ambiguous_refs_falls_back_to_newest_snapshot():
+    """R6-B2: >1 ref files (and no refs/main) is ambiguous ->
+    deterministic fallback to the newest snapshots/<sha> dir by mtime.
+    The newer sha ('0' * 40) also sorts lexicographically FIRST here, so
+    the assertion proves mtime — not name order or first-match — decides.
+    """
+    older_sha, newer_sha = "f" * 40, "0" * 40
+    _write_ref("org/ambiguous", "master", older_sha)
+    _write_ref("org/ambiguous", "develop", newer_sha)
+    t0 = 1_700_000_000.0
+    _write_snapshot_dir("org/ambiguous", older_sha, t0)
+    _write_snapshot_dir("org/ambiguous", newer_sha, t0 + 7200)
+    assert hf_head_commit("org/ambiguous") == newer_sha
 
 
 # ---------------------------------------------------------------- update check

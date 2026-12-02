@@ -18,7 +18,6 @@ from .records import BUSY_STATUSES, MUTATING_STATUSES, ModelRecord
 from .sources import SOURCES, get_source
 from .sources.base import CandidatesError, RemoteLookupError, is_safe_model_path, slugify
 from .sources.huggingface import hf_head_commit, hf_repo_cache_dir
-from .util import sizekb_to_bytes
 from .workflows import _job_check_all, _job_delete, _job_download, _job_make_hot, _scrub
 
 logging.basicConfig(level=logging.INFO,
@@ -36,6 +35,17 @@ ERR_RESPONSE_MAX = 300  # HTTP 400 response `error` fields
 # the check-all nested pool below) and refuse with 429 past the cap.
 _MAX_CONCURRENT_CHECKS = 4
 _CHECK_SEM = threading.Semaphore(_MAX_CONCURRENT_CHECKS)
+
+# R6-P4 (Security M-3): the M-3 rationale now also covers the REMOTE
+# portions of the add + import routes — Civitai's add-route resolve()
+# (_search/_fetch_model) and import-route metadata fetch are the same
+# class of up-to-30 s synchronous remote call. An open-mode hostile
+# LAN client opening >40 concurrent Civitai adds/imports would
+# otherwise starve polling and every other route by pinning all ~40
+# anyio worker threads. Same non-blocking acquire + 429 treatment as
+# _CHECK_SEM. (HF paths make no remote calls and stay unbounded.)
+_MAX_CONCURRENT_REMOTE_LOOKUPS = 4
+_REMOTE_SEM = threading.Semaphore(_MAX_CONCURRENT_REMOTE_LOOKUPS)
 
 if not (config.HF_UI_USERNAME and config.HF_UI_PASSWORD):
     log.warning(
@@ -234,7 +244,11 @@ def _discover(tracked_repo_ids: set, tracked_civitai_dirs: set,
             repo_id = entry[len("models--"):].replace("--", "/", 1)
             if repo_id in tracked_repo_ids:
                 continue
-            head = hf_head_commit(repo_id)
+            # R6-P1: TTL-cached — re-reading every untracked repo's refs
+            # head on every 5-15 s poll was the one uncached per-poll
+            # disk access that scales with library size (NFS/SMB
+            # $MODEL_ROOT).
+            head = stats.discover_head_commit(repo_id)
             discovered.append({
                 "source": "huggingface",
                 "cache_dir": entry,
@@ -305,12 +319,18 @@ def _is_reserved_model_path(path: str) -> bool:
 def index():
     # L-NEW-7: clickjacking overlay on the static UI (open mode); the UI
     # has no external assets, so the CSP only whitelists self + inline.
+    # R6-Sec-L3: object-src 'none' blocks <object>/<embed> plugin
+    # injection; base-uri + form-action 'self' pin <base> rewrites and
+    # form submission targets.
     return FileResponse(os.path.join(STATIC_DIR, "index.html"),
                         headers={"X-Frame-Options": "DENY",
                                  "Content-Security-Policy":
                                      "default-src 'self'; "
                                      "script-src 'unsafe-inline'; "
-                                     "style-src 'unsafe-inline'"})
+                                     "style-src 'unsafe-inline'; "
+                                     "object-src 'none'; "
+                                     "base-uri 'self'; "
+                                     "form-action 'self'"})
 
 
 @app.get("/api/health")
@@ -362,6 +382,15 @@ def add_model(req: AddModelRequest):
     if not name:
         return JSONResponse(status_code=400, content={"error": "name is required"})
 
+    # R6-P4 (Security M-3): resolve() is the route's only remote call
+    # for Civitai (up-to-30 s synchronous _search/_fetch_model).
+    # Non-blocking acquire — refuse with 429 instead of pinning another
+    # anyio worker. The HF path does no remote call -> no sem.
+    remote_lookup = req.source in ("civitai.com", "civitai.red")
+    if remote_lookup and not _REMOTE_SEM.acquire(blocking=False):
+        return JSONResponse(
+            status_code=429,
+            content={"error": "too many concurrent adds in flight; retry shortly"})
     try:
         meta = src.resolve(name, local_dir=local_dir, include=include)
     except CandidatesError as e:
@@ -377,6 +406,10 @@ def add_model(req: AddModelRequest):
         # F6: KeyError = malformed upstream response (e.g. Civitai JSON
         # missing `id`) -> clean 400, not a 500.
         return JSONResponse(status_code=400, content={"error": _scrub(str(e))[:ERR_RESPONSE_MAX]})
+    finally:
+        # R6-P4: release only what was acquired (the HF path skips).
+        if remote_lookup:
+            _REMOTE_SEM.release()
 
     st = state_mod.store()
     if req.source == "huggingface":
@@ -387,6 +420,21 @@ def add_model(req: AddModelRequest):
                             slug=slugify(meta.get("name") or ""))
     if st.get(mid):
         return JSONResponse(status_code=409, content={"error": f"model already tracked: {mid}"})
+
+    # R6-B5: record-id dedup is slug-based, so a remote rename (same
+    # civitai_model_id, new name/slug) would slip past st.get(mid) and
+    # download the same model twice under a second id. Scan existing
+    # records for same source + civitai_model_id — one full deepcopy
+    # pass over st.models(), fine at LAN scale (the same cost
+    # list_models pays on every poll).
+    if meta.get("civitai_model_id") is not None:
+        for rec in st.models().values():
+            if (rec.get("source") == req.source
+                    and rec.get("civitai_model_id") == meta["civitai_model_id"]):
+                return JSONResponse(
+                    status_code=409,
+                    content={"error": f"model already tracked "
+                                      f"(civitai model id {meta['civitai_model_id']})"})
 
     rec = state_mod.new_record(
         id=mid,
@@ -591,6 +639,10 @@ def import_discovered(req: ImportRequest):
     if req.source == "huggingface":
         if not req.repo_id or "/" not in req.repo_id:
             return JSONResponse(status_code=400, content={"error": "repo_id 'org/repo' required"})
+        # R6-B5: HF repo ids are case-insensitive — canonicalize after the
+        # format check so a client cannot fabricate a case-variant twin
+        # of a tracked repo (record id + cache dir are case-sensitive).
+        req.repo_id = req.repo_id.lower()
         # Arch m10: verify the repo actually exists in the local cold cache
         # before tracking it — otherwise a client could fabricate
         # status="done" records for repos that are not on disk.
@@ -650,30 +702,31 @@ def import_discovered(req: ImportRequest):
         # fetch failure keeps the (unresolved) record and the first
         # successful update check settles it instead.
         if model_id is not None:
+            # R6-P4 (Security M-3): the metadata fetch is a synchronous
+            # remote call — same non-blocking acquire + 429 as the
+            # add-route resolve. The record upsert happens AFTER this
+            # block, so a 429 has no side effects.
+            if not _REMOTE_SEM.acquire(blocking=False):
+                return JSONResponse(
+                    status_code=429,
+                    content={"error": "too many concurrent imports in flight; retry shortly"})
             try:
                 src = get_source(req.source)
                 # Arch M4: public wrappers — the route layer no longer
                 # reaches into CivitaiSource privates.
                 model = src.fetch_model(model_id)
                 version = src.latest_version(model)
-                rec["civitai_version_id"] = version["id"]
-                rec["remote_version_updated_at"] = version.get("updatedAt")
-                rec["publish_date"] = (model.get("createdAt")
-                                       or version.get("publishedAt"))
-                # size/sha from the API (same baseline download uses), so
-                # the first update check compares equal values and does
-                # not flag a false positive from API sizeKB rounding.
-                rec["files"] = [
-                    {"name": f.get("name"),
-                     "api_name": f.get("name"),
-                     "size_bytes": sizekb_to_bytes(f),  # S3
-                     "sha256": (f.get("hashes") or {}).get("SHA256") or None}
-                    for f in src.version_files(version)
-                ]
+                # R6-S1: shared stamp trio + files-record builder (was
+                # triplicated / verbatim-duplicated vs civitai.py).
+                rec.update(src.version_meta_stamps(model, version))
+                rec["files"] = src.version_files_as_records(version)
             except Exception as e:
                 log.warning("%s: remote metadata fetch failed at import "
                             "(%s); record settles on the first update check",
                             model_dir, _scrub(e))
+            finally:
+                # R6-P4: release only what was acquired.
+                _REMOTE_SEM.release()
         rec["size_bytes"] = stats.record_size(rec)
         st.upsert(rec)
         log.info("imported discovered Civitai model dir: %s", model_dir)

@@ -13,40 +13,10 @@ import hashlib
 import os
 import time
 
-import requests
-
 from hf_ui import config, stats
 from hf_ui import state as state_mod
 from hf_ui.sources.civitai import CivitaiSource
-
-
-class _FakeStreamResponse:
-    """Mimics a requests streaming response (ctx manager + iter_content).
-
-    The _FakeStreamResponse pattern from tests/unit/test_civitai_pipeline.py,
-    duplicated here because the two test directories have no shared import
-    path (no __init__.py packages)."""
-
-    def __init__(self, chunks, history=(), status_code=200,
-                 url="https://cdn.example.com/resp"):
-        self._chunks = list(chunks)
-        self.history = list(history)
-        self.status_code = status_code
-        # _stream_to inspects r.url (final destination) for the HTTPS check.
-        self.url = url
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *exc):
-        return False
-
-    def raise_for_status(self):
-        if self.status_code >= 400:
-            raise requests.HTTPError(f"HTTP {self.status_code}")
-
-    def iter_content(self, chunk_size=1):
-        yield from self._chunks
+from tests.fakes import _FakeStreamResponse  # R6-S2
 
 
 # ------------------------------------------------------- H-4: civitai add

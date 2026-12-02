@@ -96,12 +96,21 @@ accepted by design; everything else was hardened.
   load-bearing: last-registered is outermost and runs first, so the
   auth middleware (registered after the body cap) runs BEFORE it — an
   unauthenticated oversized request gets 401, not 413.
-- **Synchronous update-check cap (Security M-3).** `check_one` performs
-  a synchronous ~30 s remote call on the request path; N parallel
-  calls used to pin all ~40 anyio worker threads. In-flight checks are
-  bounded by a semaphore (`_MAX_CONCURRENT_CHECKS = 4`, same width as
-  the check-all nested pool); past the cap the route refuses with 429
-  instead of blocking.
+- **Synchronous update-check cap (Security M-3, extended R6-P4).**
+  `check_one` performs a synchronous ~30 s remote call on the request
+  path; N parallel calls used to pin all ~40 anyio worker threads.
+  In-flight checks are bounded by a semaphore
+  (`_MAX_CONCURRENT_CHECKS = 4`, same width as the check-all nested
+  pool); past the cap the route refuses with 429 instead of blocking.
+  The same non-blocking cap now also bounds the REMOTE portions of the
+  add and import routes (R6-P4): the Civitai `resolve()` call on
+  `POST /api/models` (up to 30 s `_search`/`_fetch_model`) and the
+  Civitai metadata fetch on `POST /api/discovered/import` are bounded
+  by `_MAX_CONCURRENT_REMOTE_LOOKUPS = 4` (`_REMOTE_SEM`), refusing
+  with 429 past the cap — otherwise an open-mode hostile LAN client
+  opening >40 concurrent Civitai adds/imports could starve polling
+  and every other route. The HF paths make no remote calls and stay
+  unbounded.
 - **Non-loopback bind refusal in open mode (Security H-1).** A direct
   run (`python -m hf_ui --host ...`) refuses a non-loopback bind
   (anything other than `127.0.0.1` / `localhost` / `::1`) with exit

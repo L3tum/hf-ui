@@ -4,9 +4,11 @@ import logging
 import os
 import shutil
 
-from .. import config, state
+from .. import config
 from ..records import ModelRecord
-from ..util import SHA_RE, dir_size, iso_value
+
+# R6-Arch-1: now_iso() moved to util.py (leaf clock utility).
+from ..util import SHA_RE, dir_size, iso_value, now_iso, scrub_secrets
 from .base import ModelSource, is_safe_model_path, repo_dir_name
 
 log = logging.getLogger("hf_ui.huggingface")
@@ -29,15 +31,49 @@ def hf_repo_cache_dir(home: str, repo_id: str) -> str:
 
 
 def hf_head_commit(repo_id: str) -> str | None:
-    """Head commit of a repo in the cold cache (content of refs/main)."""
-    refs = os.path.join(hf_repo_cache_dir(config.HF_HOME_COLD, repo_id), "refs", "main")
-    if os.path.isfile(refs):
+    """Head commit of a repo in the cold cache (the local refs head).
+
+    R6-B2: huggingface_hub writes refs/<default-branch>, not always
+    refs/main — for a repo whose default branch is e.g. 'master',
+    refs/main never exists. Resolution order:
+    1. refs/main, if present (preserves the common-case behavior);
+    2. else the single regular file under refs/ (any default-branch name);
+    3. else (zero files, or ambiguous >1) the newest snapshots/<sha>
+       dir by mtime (sha-named dirs only), or None if none qualifies.
+    """
+    repo_dir = hf_repo_cache_dir(config.HF_HOME_COLD, repo_id)
+    refs_dir = os.path.join(repo_dir, "refs")
+    refs_main = os.path.join(refs_dir, "main")
+    if os.path.isfile(refs_main):
         try:
-            with open(refs) as f:
+            with open(refs_main) as f:
                 return f.read().strip() or None
         except OSError:
             return None
-    return None
+    # R6-B2: exactly one other ref file -> that IS the default branch.
+    try:
+        ref_files = [n for n in os.listdir(refs_dir)
+                     if os.path.isfile(os.path.join(refs_dir, n))]
+    except OSError:
+        ref_files = []
+    if len(ref_files) == 1:
+        try:
+            with open(os.path.join(refs_dir, ref_files[0])) as f:
+                return f.read().strip() or None
+        except OSError:
+            return None
+    # R6-B2: zero or ambiguous refs -> newest snapshots/<sha> by mtime.
+    snaps_dir = os.path.join(repo_dir, "snapshots")
+    try:
+        names = [n for n in os.listdir(snaps_dir)
+                 if SHA_RE.match(n)
+                 and os.path.isdir(os.path.join(snaps_dir, n))]
+    except OSError:
+        return None
+    if not names:
+        return None
+    newest = max(names, key=lambda n: os.path.getmtime(os.path.join(snaps_dir, n)))
+    return newest
 
 
 def hf_repo_size(home: str, repo_id: str, head_commit: str | None) -> int:
@@ -75,8 +111,10 @@ def _hf_api():
 def _downloaded_commit_sha(repo_id: str, result) -> str | None:
     """Commit sha of what snapshot_download just wrote.
 
-    Prefer the local refs/main (authoritative for what we have on disk),
-    fall back to extracting the sha from the return value (huggingface-hub
+    Prefer the local refs head (authoritative for what we have on disk;
+    R6-B2: hf_head_commit() resolves refs/main or the single
+    refs/<default-branch> file, or the newest snapshot dir), fall back
+    to extracting the sha from the return value (huggingface-hub
     ==1.31.0 returns the snapshot dir path in cache-only mode).
     """
     sha = hf_head_commit(repo_id)
@@ -92,7 +130,13 @@ class HuggingFaceSource(ModelSource):
     # -- resolution ------------------------------------------------------
 
     def resolve(self, name, local_dir=None, include=None) -> dict:
+        """HF repo ids are case-insensitive, so ids are canonicalized
+        (lowercased) at resolve time — otherwise 'Org/Repo' vs
+        'org/repo' would derive two record ids + two distinct cache
+        dirs (R6-B5)."""
         name = (name or "").strip()
+        # R6-B5: canonicalize case at the entry point (see docstring).
+        name = name.lower()
         parts = name.split("/")
         if len(parts) != 2 or not all(parts):
             raise ValueError("expected '<org>/<repo>' for Hugging Face models")
@@ -139,7 +183,7 @@ class HuggingFaceSource(ModelSource):
             _downloaded_commit_sha(repo_id, result) or info_sha
         )
         record["status"] = "done"
-        record["downloaded_at"] = state.now_iso()
+        record["downloaded_at"] = now_iso()   # R6-Arch-1: util clock
         record["message"] = ""
         log.info("%s: download done (commit %s)", repo_id, record["remote_sha"])
 
@@ -168,7 +212,7 @@ class HuggingFaceSource(ModelSource):
             return
         # Only stamp last_update_check on a successful check, so a failed
         # check does not silence the 6 h throttle window.
-        record["last_update_check"] = state.now_iso()
+        record["last_update_check"] = now_iso()   # R6-Arch-1: util clock
         baseline = record.get("remote_sha") or hf_head_commit(repo_id)
         record["remote_last_modified"] = iso_value(getattr(info, "last_modified", None))
         record["update_available"] = (info.sha != baseline) if baseline else None
@@ -193,16 +237,28 @@ class HuggingFaceSource(ModelSource):
         # mutation), so this works in-process — no subprocess needed.
         from huggingface_hub import snapshot_download
 
-        snapshot_download(
-            repo_id=repo_id,
-            token=config.HF_TOKEN or None,
-            cache_dir=os.path.join(config.HF_HOME_HOT, "hub"),
-            # F2: honor the record's include filter on the hot side too —
-            # without it this run pulled the ENTIRE repo into the hot
-            # cache, including files the user excluded from the cold copy.
-            # Same expression as start_download.
-            allow_patterns=record.get("include") or None,
-        )
+        # R6-Arch-4: this validation pass is network-bound — offline or
+        # rate-limited runs raise here even though the copytree above
+        # already produced a complete local copy (asymmetric failure vs
+        # the purely-local Civitai make-hot). The networked repair run
+        # happens first; only ITS failure degrades to a warning, and
+        # make-hot still settles done — not error — on the local copy.
+        try:
+            snapshot_download(
+                repo_id=repo_id,
+                token=config.HF_TOKEN or None,
+                cache_dir=os.path.join(config.HF_HOME_HOT, "hub"),
+                # F2: honor the record's include filter on the hot side too —
+                # without it this run pulled the ENTIRE repo into the hot
+                # cache, including files the user excluded from the cold copy.
+                # Same expression as start_download.
+                allow_patterns=record.get("include") or None,
+            )
+        except Exception as e:
+            # HF exceptions can embed the token — scrub before logging.
+            log.warning("%s: hot-cache validation failed (offline? rate "
+                        "limit?); settling done on the local copy: %s",
+                        repo_id, scrub_secrets(str(e), (config.HF_TOKEN,)))
         record["hot"] = True
         record["status"] = "done"
         record["message"] = ""

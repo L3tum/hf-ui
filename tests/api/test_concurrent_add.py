@@ -11,8 +11,14 @@ test_make_hot_busy_says_job_already_running in test_review_api_fixes.py)
 must yield 202 {"id": mid} and must NOT settle the record to error.
 The truly-closed-runner case (503 + record settled to error) stays
 pinned by test_add_model_runner_closed_503_settles_record_to_error.
+
+Also pins R6-P4: with every _REMOTE_SEM slot already held, the
+Civitai add + import routes must refuse with 429 instead of pinning
+an anyio worker with a ~30 s synchronous remote call.
 """
-from hf_ui import server
+import os
+
+from hf_ui import config, server
 from hf_ui import state as state_mod
 
 
@@ -63,3 +69,43 @@ def test_closed_runner_still_503_when_nothing_in_flight(client, monkeypatch):
     rec = state_mod.store().get(mid)
     assert rec is not None and rec["status"] == "error", \
         "a truly closed runner must still settle the record to error"
+
+
+# ---------------------------------------------------------------------- R6-P4
+def test_add_civitai_429_when_remote_slots_held(client):
+    """R6-P4: with ALL _REMOTE_SEM slots pre-acquired, POST
+    /api/models (civitai) must refuse with 429 — not run the
+    up-to-30 s synchronous remote resolve and pin an anyio worker.
+    (The HF path does no remote call and is NOT gated by the sem.)"""
+    for _ in range(server._MAX_CONCURRENT_REMOTE_LOOKUPS):
+        server._REMOTE_SEM.acquire()
+    try:
+        r = client.post("/api/models",
+                        json={"source": "civitai.com", "name": "some-model"})
+        assert r.status_code == 429, r.text
+        assert "too many concurrent adds in flight" in r.json()["error"]
+    finally:
+        for _ in range(server._MAX_CONCURRENT_REMOTE_LOOKUPS):
+            server._REMOTE_SEM.release()
+
+
+def test_import_civitai_429_when_remote_slots_held(client):
+    """R6-P4: with ALL _REMOTE_SEM slots pre-acquired, POST
+    /api/discovered/import (civitai) must refuse with 429 BEFORE the
+    remote metadata fetch — and a 429 has no side effects (the record
+    upsert happens after the fetch block, so nothing gets tracked)."""
+    os.makedirs(os.path.join(config.CIVITAI_DIR_COLD, "123-test-model"),
+                exist_ok=True)
+    for _ in range(server._MAX_CONCURRENT_REMOTE_LOOKUPS):
+        server._REMOTE_SEM.acquire()
+    try:
+        r = client.post("/api/discovered/import",
+                        json={"source": "civitai.com",
+                              "model_dir": "123-test-model"})
+        assert r.status_code == 429, r.text
+        assert "too many concurrent imports in flight" in r.json()["error"]
+    finally:
+        for _ in range(server._MAX_CONCURRENT_REMOTE_LOOKUPS):
+            server._REMOTE_SEM.release()
+    assert state_mod.store().get("civitai-123-test-model") is None, \
+        "a 429 must not have upserted the record"

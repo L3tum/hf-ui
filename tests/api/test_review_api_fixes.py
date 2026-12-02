@@ -15,6 +15,9 @@ from hf_ui import config, server
 from hf_ui import state as state_mod
 from hf_ui.sources.huggingface import HuggingFaceSource
 
+# R6-Arch-1: now_iso() moved to hf_ui.util (leaf clock module).
+from hf_ui.util import now_iso
+
 
 def test_unhot_unknown_source_is_400_not_500(client):
     """An unknown source value in the record is a data-validity failure
@@ -77,7 +80,7 @@ def test_unhot_does_not_clobber_concurrent_field_writes(client, monkeypatch):
     def fake_unhot(self, record):
         # A check_one running mid-unhot writes these fields.
         state_mod.store().update("org--unhot", update_available=True,
-                                 last_update_check=state_mod.now_iso())
+                                 last_update_check=now_iso())
 
     monkeypatch.setattr(HuggingFaceSource, "unhot", fake_unhot)
 
@@ -156,6 +159,48 @@ def test_discover_does_not_list_tracked_dashdash_repo(client):
     discovered_repo_ids = [d["repo_id"] for d in r.json()["discovered"]]
     assert "a/b--c" not in discovered_repo_ids, \
         "the lossy '--' -> '/' inverse must not fabricate a repo id"
+
+
+def test_discover_excludes_tracked_repo_via_repo_id_branch(client):
+    """R6-TM1 (review Tests Minor T-M1): _discover's SECOND exclusion
+    branch — the naive "--" -> "/" inverse of the on-disk dir name
+    checked against the tracked repo_id set — must exclude a tracked
+    repo whose record-id does NOT match the dir-name form (the first,
+    record-id branch misses it). Without this branch the dir would leak
+    into "discovered" and offer an import that fabricates a dead twin
+    record."""
+    state_mod.store().upsert(
+        state_mod.new_record(id="custom-id-not-a-slug", source="huggingface",
+                             name="org/x", repo_id="org/x", status="done"))
+    os.makedirs(os.path.join(config.HF_HOME_COLD, "hub",
+                             "models--org--x", "snapshots"),
+                exist_ok=True)
+
+    r = client.get("/api/models")
+    assert r.status_code == 200
+    discovered_repo_ids = [d["repo_id"] for d in r.json()["discovered"]]
+    assert "org/x" not in discovered_repo_ids, \
+        "tracked repo (via repo_id branch) leaked into discovered"
+
+
+def test_discover_excludes_tracked_civitai_dir(client):
+    """R6-TM1 (review Tests Minor T-M1): a tracked Civitai model dir that
+    also exists on disk must NOT appear in "discovered" (the
+    `entry in tracked_civitai_dirs` exclusion) — otherwise the UI offers
+    to import it again and the import route answers 409 (the
+    duplicate-import -> 409 loop risk)."""
+    state_mod.store().upsert(
+        state_mod.new_record(id="civitai-77-t", source="civitai.com",
+                             name="t", civitai_model_id=77,
+                             civitai_dir="77-tracked-model", status="done"))
+    os.makedirs(os.path.join(config.CIVITAI_DIR_COLD, "77-tracked-model"),
+                exist_ok=True)
+
+    r = client.get("/api/models")
+    assert r.status_code == 200
+    discovered_dirs = [d["cache_dir"] for d in r.json()["discovered"]]
+    assert "77-tracked-model" not in discovered_dirs, \
+        "tracked civitai dir leaked into discovered"
 
 
 def test_list_endpoint_does_not_ship_files_metadata(client):

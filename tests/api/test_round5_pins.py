@@ -17,32 +17,7 @@ import types
 
 from hf_ui import config, server
 from hf_ui import state as state_mod
-
-
-class _FakeStreamResponse:
-    """Mimics a requests streaming response (ctx manager + iter_content)
-    — deliberately re-implemented here (the two test directories have
-    no shared import path)."""
-
-    def __init__(self, chunks, status_code=200, url=None):
-        self._chunks = list(chunks)
-        self.status_code = status_code
-        self.history = []
-        self.url = url or "https://civitai.red/api/download/models/10"
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *exc):
-        return False
-
-    def raise_for_status(self):
-        if self.status_code >= 400:
-            raise RuntimeError(f"HTTP {self.status_code}")
-
-    def iter_content(self, chunk_size=1):
-        yield from self._chunks
-
+from tests.fakes import _FakeStreamResponse  # R6-S2
 
 # ---------------------------------------------------------------------------
 # Security M-1: chunked Transfer-Encoding rejected with 411

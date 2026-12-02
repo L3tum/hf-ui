@@ -7,14 +7,14 @@ import time
 from . import config, state
 from .records import ModelRecord
 from .sources.base import CIVITAI_BASES
-from .sources.huggingface import hf_head_commit, hf_repo_cache_dir, hf_repo_size  # noqa: F401
+from .sources.huggingface import hf_head_commit, hf_repo_size  # R6-D1
 from .util import dir_size
 
 log = logging.getLogger("hf_ui.stats")
 
-# back-compat re-export (moved to sources/huggingface.py in round 5, Arch
-# Major 1): stats.hf_head_commit / hf_repo_size / hf_repo_cache_dir
-# aliases keep working until a later phase migrates the call sites.
+# R6-lint: named owner for the 6 h default used by _check_interval_seconds'
+# empty + malformed fallbacks (was two bare `6 * 3600` literals).
+_DEFAULT_CHECK_INTERVAL_SECONDS = 6 * 3600
 
 
 def _check_interval_seconds() -> int:
@@ -29,13 +29,13 @@ def _check_interval_seconds() -> int:
     """
     raw = (os.environ.get("HF_UI_CHECK_INTERVAL") or "").strip()
     if not raw:
-        return 6 * 3600
+        return _DEFAULT_CHECK_INTERVAL_SECONDS
     try:
         return int(raw)
     except ValueError:
         log.warning("HF_UI_CHECK_INTERVAL=%r is not an integer; "
                     "using the default (6 h)", raw)
-        return 6 * 3600
+        return _DEFAULT_CHECK_INTERVAL_SECONDS
 
 
 CHECK_INTERVAL_SECONDS = _check_interval_seconds()
@@ -63,11 +63,12 @@ def record_size(record: ModelRecord) -> int | None:
 # ---------------------------------------------------------------------------
 
 DISCOVER_TTL_SECONDS = 300  # 5 min is plenty for "what is on disk" answers
-_discover_cache: dict[tuple, tuple[float, int]] = {}
+# R6-P1: values are ints (sizes) or str heads (discover_head_commit).
+_discover_cache: dict[tuple, tuple[float, int | str]] = {}
 _discover_cache_lock = threading.Lock()
 
 
-def _ttl_lookup(key: tuple, ttl_seconds: int) -> int | None:
+def _ttl_lookup(key: tuple, ttl_seconds: int) -> int | str | None:
     """Value if the entry exists and is younger than `ttl_seconds`."""
     with _discover_cache_lock:
         ent = _discover_cache.get(key)
@@ -76,7 +77,7 @@ def _ttl_lookup(key: tuple, ttl_seconds: int) -> int | None:
     return None
 
 
-def _ttl_store(key: tuple, value: int):
+def _ttl_store(key: tuple, value: int | str):
     with _discover_cache_lock:
         # N3 (Ponytail): no speculative eviction — the cache is bounded by
         # the number of model dirs on disk, which a LAN tool does not have
@@ -141,6 +142,26 @@ def discover_dir_size(path: str) -> int:
         return cached
     v = dir_size(path)
     _ttl_store(key, v)
+    return v
+
+
+def discover_head_commit(repo_id: str) -> str | None:
+    """TTL-cached hf_head_commit for the poll hot path (R6-P1).
+
+    _discover() used to re-read every untracked HF repo's local refs
+    head on every 5-15 s poll — the only uncached per-poll disk access
+    that scales with library size (bites on NFS/SMB-mounted
+    $MODEL_ROOT). Cache ONLY non-None values: a missing refs head is
+    cheap to re-read and can legitimately appear between polls (a
+    download finishing), so caching None would pin a dead head for the
+    whole TTL."""
+    key = ("hf-head", repo_id)
+    cached = _ttl_lookup(key, DISCOVER_TTL_SECONDS)
+    if cached is not None:
+        return cached
+    v = hf_head_commit(repo_id)
+    if v is not None:
+        _ttl_store(key, v)
     return v
 
 

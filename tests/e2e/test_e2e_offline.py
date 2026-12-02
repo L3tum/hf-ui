@@ -67,6 +67,90 @@ def _wait_status(mid, want=("done", "error"), timeout=10):
                          f"last state: {state_mod.store().get(mid)}")
 
 
+def _wait_job_started(mid, timeout=10):
+    """Wait until the queued update job flipped the record off its
+    pre-job status ('done' -> 'updating'). Without this, _wait_status()
+    can return the STALE pre-job 'done' before the worker thread even
+    starts (the route returns 202 the moment the job is submitted,
+    not when it runs)."""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        rec = state_mod.store().get(mid)
+        if rec and rec["status"] in ("updating", "error"):
+            return
+        time.sleep(0.02)
+    raise AssertionError(f"{mid}: update job never started; "
+                         f"last state: {state_mod.store().get(mid)}")
+
+
+# ---------------------------------------------------------------------------
+# R6-B1 pins: updating a HOT model must re-sync the hot copy
+# ---------------------------------------------------------------------------
+
+V2_SHA = "b" * 40
+V2_CONTENT = b"weights-v2" * 100
+
+
+def _install_versioned_remote(monkeypatch):
+    """Version-aware fakes driven by a TEST-LOCAL mutable holder — the
+    test flips v1 -> v2 between steps (a module-global holder would
+    leak the flip into test_full_lifecycle_offline).
+
+    Returns the holder dict {"sha", "content"}.
+    """
+    remote = {"sha": SHA, "content": b"weights" * 100}
+
+    def _snapshot_download(repo_id, token=None, local_dir=None,
+                           allow_patterns=None, cache_dir=None):
+        """Writes the snapshot dir named by `remote["sha"]` + refs/main
+        pointing at it, under `cache_dir` (hot-cache validation path)
+        or the cold home (default)."""
+        hub = cache_dir if cache_dir else os.path.join(config.HF_HOME_COLD, "hub")
+        repo_dir = os.path.join(hub, "models--" + repo_id.replace("/", "--"))
+        snap = os.path.join(repo_dir, "snapshots", remote["sha"])
+        os.makedirs(snap, exist_ok=True)
+        with open(os.path.join(snap, "model.bin"), "wb") as f:
+            f.write(remote["content"])
+        os.makedirs(os.path.join(repo_dir, "refs"), exist_ok=True)
+        with open(os.path.join(repo_dir, "refs", "main"), "w") as f:
+            f.write(remote["sha"] + "\n")
+        return snap
+
+    class _HfApi:
+        def __init__(self, token=None):
+            pass
+
+        def repo_info(self, repo_id):
+            return SimpleNamespace(sha=remote["sha"], created_at=None,
+                                   last_modified=None)
+
+    monkeypatch.setattr(huggingface_hub, "snapshot_download",
+                        _snapshot_download)
+    monkeypatch.setattr(huggingface_hub, "HfApi",
+                        lambda token=None: _HfApi(token))
+    monkeypatch.setattr(hf_src, "_HF_API", _HfApi())
+    return remote
+
+
+def _add_download_make_hot_v1(client, mid_want="org--e2e"):
+    """Shared first half of the R6-B1 tests: add -> download v1 -> make
+    hot; returns the model id once the hot copy holds v1."""
+    r = client.post("/api/models",
+                    json={"source": "huggingface", "name": REPO})
+    assert r.status_code == 202, r.text
+    mid = r.json()["id"]
+    assert mid == mid_want
+    rec = _wait_status(mid)
+    assert rec["status"] == "done", f"download failed: {rec['message']}"
+    r = client.post(f"/api/models/{mid}/hot")
+    assert r.status_code == 202, r.text
+    rec = _wait_status(mid)
+    assert rec["status"] == "done", f"make-hot failed: {rec['message']}"
+    rec = state_mod.store().get(mid)
+    assert rec["hot"] is True
+    return mid
+
+
 def test_full_lifecycle_offline(client, monkeypatch):
     # ---- the network boundaries, faked -----------------------------
     monkeypatch.setattr(huggingface_hub, "snapshot_download",
@@ -127,3 +211,94 @@ def test_full_lifecycle_offline(client, monkeypatch):
     assert not os.path.exists(hot), "hot cache must be removed"
     assert os.path.isdir(config.MODEL_ROOT), \
         "the model root itself must survive the delete"
+
+
+# ---------------------------------------------------------------------------
+# R6-B1: updating a HOT model must re-sync the hot copy
+# ---------------------------------------------------------------------------
+
+def test_update_of_hot_model_resyncs_hot_copy(client, monkeypatch):
+    """R6-B1 success path: updating a HOT model re-downloads into the
+    COLD root — without the re-sync the hot copy (what consumers load)
+    silently keeps serving the old version while status=done +
+    update_available=False affirms 'HOT and up to date'. The hot
+    snapshot dir must end up holding the NEW version's bytes."""
+    remote = _install_versioned_remote(monkeypatch)
+    mid = _add_download_make_hot_v1(client)
+
+    # ADVANCE the fake remote to v2 (new sha, new bytes) ---------------
+    remote["sha"] = V2_SHA
+    remote["content"] = V2_CONTENT
+
+    # UPDATE (re-download cold + re-sync hot) ---------------------------
+    r = client.post(f"/api/models/{mid}/update")
+    assert r.status_code == 202, r.text
+    _wait_job_started(mid)
+    rec = _wait_status(mid)
+    assert rec["status"] == "done", f"update failed: {rec.get('message')}"
+
+    # The record bookkeeping --------------------------------------------
+    rec = state_mod.store().get(mid)
+    assert rec["hot"] is True, "record must stay hot after the update"
+    assert rec["update_available"] is False, \
+        "a successful update must clear the badge"
+    assert rec["hot_size_bytes"] and rec["hot_size_bytes"] > 0, \
+        "hot size must be re-measured against the NEW hot copy"
+
+    # The HOT snapshot dir serves v2, not v1 -----------------------------
+    hot = os.path.join(config.HF_HOME_HOT, "hub", "models--org--e2e")
+    v2_path = os.path.join(hot, "snapshots", V2_SHA, "model.bin")
+    assert os.path.isfile(v2_path), \
+        "hot cache must contain the NEW version's snapshot dir"
+    with open(v2_path, "rb") as f:
+        assert f.read() == V2_CONTENT, \
+            "hot copy must serve v2 bytes, not the old v1 bytes"
+    with open(os.path.join(hot, "refs", "main")) as f:
+        assert f.read().strip() == V2_SHA, \
+            "hot refs/main must track the new head"
+
+
+def test_update_hot_resync_failure_keeps_hot_and_settles_error(client,
+                                                               monkeypatch):
+    """R6-B1 failure path: make_hot raising during the update re-sync must
+    settle status='error' (message citing the hot resync failure) while
+    KEEPING hot=True — the stale hot copy is the last working copy and
+    must survive intact; the cold side DID receive the new version."""
+    remote = _install_versioned_remote(monkeypatch)
+    mid = _add_download_make_hot_v1(client)
+
+    hot = os.path.join(config.HF_HOME_HOT, "hub", "models--org--e2e")
+    v1_hot = os.path.join(hot, "snapshots", SHA, "model.bin")
+    with open(v1_hot, "rb") as f:
+        old_bytes = f.read()
+
+    # The remote moves to v2; the re-sync's make_hot blows up -----------
+    remote["sha"] = V2_SHA
+    remote["content"] = V2_CONTENT
+
+    def _boom(self, record):
+        raise RuntimeError("hot resync boom")
+
+    monkeypatch.setattr(hf_src.HuggingFaceSource, "make_hot", _boom)
+
+    r = client.post(f"/api/models/{mid}/update")
+    assert r.status_code == 202, r.text
+    _wait_job_started(mid)
+    rec = _wait_status(mid)
+
+    # Settled to error, hot kept True, message cites the resync failure -
+    assert rec["status"] == "error", \
+        f"resync failure must settle status=error, got: {rec}"
+    assert rec["hot"] is True, \
+        "hot must stay True — the stale hot copy is the last working copy"
+    assert "hot resync failed" in rec["message"], rec["message"]
+    assert "hot resync boom" in rec["message"], rec["message"]
+    assert "hot resync failed" in (rec["error"] or ""), rec["error"]
+    with open(v1_hot, "rb") as f:
+        assert f.read() == old_bytes, \
+            "the old-version hot copy must survive intact"
+
+    # The cold side DID receive the new version (update applied) --------
+    cold = os.path.join(config.HF_HOME_COLD, "hub", "models--org--e2e")
+    with open(os.path.join(cold, "refs", "main")) as f:
+        assert f.read().strip() == V2_SHA

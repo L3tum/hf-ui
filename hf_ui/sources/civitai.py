@@ -16,7 +16,7 @@ import requests
 
 from .. import config, state
 from ..records import ModelRecord
-from ..util import dir_size, scrub_secrets, sizekb_to_bytes
+from ..util import dir_size, now_iso, scrub_secrets, sizekb_to_bytes
 from .base import CIVITAI_BASES, CandidatesError, ModelSource, RemoteLookupError, slugify
 
 log = logging.getLogger("hf_ui.civitai")
@@ -60,6 +60,25 @@ def select_version_files(files: list[dict]) -> list[dict]:
     return primary or [f for f in files if f.get("type") == "Model"]
 
 
+def version_files_as_records(version: dict) -> list[dict]:
+    """R6-S1: the `files` record list for a Civitai version payload —
+    [{"name", "api_name", "size_bytes", "sha256"}] — shared by the import
+    route (server.import_discovered) and check_for_updates' settle-on-
+    first-check (was duplicated verbatim in both). name == api_name
+    (the raw API name); the download side sanitizes + dedupes at write
+    time. Size/sha come from the API (the same baseline download uses)
+    so the first update check compares equal values and does not flag a
+    false positive from API sizeKB rounding. Uses select_version_files
+    (the shared file-set definition) + util.sizekb_to_bytes (S3)."""
+    return [
+        {"name": f.get("name"),
+         "api_name": f.get("name"),
+         "size_bytes": sizekb_to_bytes(f),
+         "sha256": (f.get("hashes") or {}).get("SHA256") or None}
+        for f in select_version_files(version.get("files", []))
+    ]
+
+
 def _stream_to(url: str, dest: str, expected_sha256: str | None = None,
                identity: str | None = None):
     """Stream GET url -> dest (written to dest.part first, then os.replace).
@@ -91,8 +110,14 @@ def _stream_to(url: str, dest: str, expected_sha256: str | None = None,
 
     L-NEW-4 (defense-in-depth): when `expected_sha256` (the API's
     SHA256) is given, a running SHA-256 is maintained while writing
-    (the resume path hashes the existing prefix first), so a mismatch
-    after the rename raises RuntimeError with zero extra I/O.
+    (the resume path hashes the existing prefix first). R6-B3:
+    verify-BEFORE-replace — the hasher already holds the complete hash
+    when the write loop ends, so checking first costs zero I/O; a
+    mismatch deletes the untrustworthy tmp file + `.part.meta`
+    sidecar and raises RuntimeError WITHOUT touching `dest`, so a
+    pre-existing known-good copy survives (the pre-R6-B3 order
+    os.replace'd first and THEN detected the mismatch, leaving corrupt
+    bytes at `dest`).
 
     Security L-1/M-1: the downloadUrl is remote-controlled, so we refuse
     http:// (MITM downgrade). Security M-1 goes further: EVERY hop in
@@ -213,15 +238,24 @@ def _stream_to(url: str, dest: str, expected_sha256: str | None = None,
         _fail(e)
     except Exception as e:   # F3: non-HTTP failure (OSError/ENOSPC, ...)
         _fail(e)
-    os.replace(tmp, dest)
-    with contextlib.suppress(OSError):
-        os.unlink(meta_path)
+    # R6-B3: verify BEFORE the rename — a mismatch must not destroy a
+    # known-good `dest` copy (the pre-R6-B3 order os.replace'd first,
+    # so `dest` ended up holding the corrupt bytes).
     if expected_sha256:
         actual = hasher.hexdigest()
         if actual.lower() != str(expected_sha256).lower():
+            # The .part bytes are untrustworthy — Range-resume from a
+            # corrupt prefix is meaningless, so delete tmp + sidecar.
+            with contextlib.suppress(OSError):
+                os.unlink(tmp)
+            with contextlib.suppress(OSError):
+                os.unlink(meta_path)
             raise RuntimeError(
                 f"sha256 mismatch for {os.path.basename(dest)}: "
                 f"expected {expected_sha256[:12]}..., got {actual[:12]}...")
+    os.replace(tmp, dest)
+    with contextlib.suppress(OSError):
+        os.unlink(meta_path)
 
 
 def _redact(s: str) -> str:
@@ -410,6 +444,22 @@ class CivitaiSource(ModelSource):
         """Public wrapper for _version_files (route layer uses this — Arch M4)."""
         return self._version_files(version)
 
+    def version_files_as_records(self, version: dict) -> list[dict]:
+        """Public wrapper for the module-level version_files_as_records
+        (route layer uses this — Arch M4 / R6-S1)."""
+        return version_files_as_records(version)
+
+    def version_meta_stamps(self, model: dict, version: dict) -> dict:
+        """R6-S1: the version-meta stamp trio — civitai_version_id +
+        remote_version_updated_at + publish_date — shared by
+        check_for_updates' settle-on-first-check, start_download and
+        server.import_discovered (was triplicated)."""
+        return {
+            "civitai_version_id": version["id"],
+            "remote_version_updated_at": version.get("updatedAt"),
+            "publish_date": model.get("createdAt") or version.get("publishedAt"),
+        }
+
     # -- update check (Bugs HIGH-2) -----------------------------------------
 
     def check_for_updates(self, record: ModelRecord):
@@ -455,25 +505,18 @@ class CivitaiSource(ModelSource):
             return
         # Every successful API outcome stamps the throttle window (a
         # failed check must not silence it).
-        record["last_update_check"] = state.now_iso()
+        record["last_update_check"] = now_iso()   # R6-Arch-1: util clock
         recorded = record.get("civitai_version_id")
         if not recorded:
             # Settle on first check: an unresolved record (e.g. an import
             # whose metadata fetch failed) adopts the latest version as
             # its baseline — the "settles on the first update check"
             # promise imports make is now actually true.
-            record["civitai_version_id"] = latest_id
-            record["remote_version_updated_at"] = latest.get("updatedAt")
-            record["publish_date"] = (model.get("createdAt")
-                                      or latest.get("publishedAt"))
-            # Same shape the import route builds (server.import_discovered).
-            record["files"] = [
-                {"name": f.get("name"),
-                 "api_name": f.get("name"),
-                 "size_bytes": sizekb_to_bytes(f),
-                 "sha256": (f.get("hashes") or {}).get("SHA256") or None}
-                for f in self._version_files(latest)
-            ]
+            # R6-S1: shared stamp trio + files-record builder (was
+            # triplicated / duplicated vs start_download + the import
+            # route).
+            record.update(self.version_meta_stamps(model, latest))
+            record["files"] = version_files_as_records(latest)
             record["update_available"] = False
             return
         if latest_id != recorded:
@@ -573,6 +616,16 @@ class CivitaiSource(ModelSource):
                 log.warning("Security M-2: download host %r not in "
                             "allowlist; falling back to %s", host, default_url)
                 candidate = default_url
+            # R6-Sec-L1: the host allowlist above does not cover the PORT —
+            # https://civitai.com:8443/... passes the hostname check and the
+            # CIVITAI_API_KEY gets appended to that URL below. Explicit
+            # port != 443 -> same first-party fallback as host rejection
+            # (None = default port, 443 = explicit default: both allowed).
+            port = urlparse(candidate).port
+            if port not in (None, 443):
+                log.warning("R6-Sec-L1: download port %d not allowed; "
+                            "falling back to %s", port, default_url)
+                candidate = default_url
             url = candidate
             if config.CIVITAI_API_KEY:
                 url += (("&" if "?" in url else "?") +
@@ -600,11 +653,11 @@ class CivitaiSource(ModelSource):
         # rewritten (size_bytes inflation + make_hot junk otherwise).
         _prune_stale_files(dest_dir, {f["name"] for f in recorded_files})
         record["files"] = recorded_files
-        record["civitai_version_id"] = version_id
-        record["remote_version_updated_at"] = version.get("updatedAt")
-        record["publish_date"] = model.get("createdAt") or version.get("publishedAt")
+        # R6-S1: shared stamp trio (was triplicated vs check_for_updates
+        # + server.import_discovered).
+        record.update(self.version_meta_stamps(model, version))
         record["status"] = "done"
-        record["downloaded_at"] = state.now_iso()
+        record["downloaded_at"] = now_iso()   # R6-Arch-1: util clock
         record["message"] = ""
         log.info("%s: download done (version %s)", model_id, version_id)
 

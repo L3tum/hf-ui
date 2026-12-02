@@ -5,6 +5,7 @@ Arch Major 2: moved out of server.py so the app-assembly module keeps
 only routes/middleware/lifespan. These bodies run in the JobRunner's
 worker threads (the ThreadPoolExecutor), never on the request path.
 """
+import copy
 import logging
 import time
 import traceback
@@ -123,13 +124,50 @@ def _job_download(record_id: str, updating: bool = False):
     # leave the record "pending"/busy forever.
     status = "updating" if updating else "downloading"
     st.update(record_id, status=status, message=f"{status}...", error=None)
-    before = dict(record)
+    # R6-Arch-3: deepcopy — a shallow `dict(record)` leaves nested
+    # structures (record["files"]) aliased between before/after, so a
+    # source that mutates them in place makes the delta comparison see
+    # identical objects and silently drop the change from state.json.
+    before = copy.deepcopy(record)
     try:
         src = get_source(record["source"])
         # Ponytail D1: the base-class start_update shim is gone — an
         # update IS a re-download of the latest version.
         src.start_download(record)
         _apply_job_changes(record_id, before, record)
+        # R6-B1: updating a HOT model re-downloads into the COLD root
+        # only — without this the hot copy (what downstream consumers
+        # actually load) silently keeps serving the old snapshot while
+        # status=done + update_available=False affirms "HOT and up to
+        # date". `before` is the pre-job snapshot, so before["hot"] is
+        # the pre-update hot state.
+        if before.get("hot"):
+            if record.get("source") == "huggingface" and record.get("local_dir"):
+                # impossible combo — the make-hot route rejects
+                # local_dir models, so they can never be hot.
+                log.info("%s: hot record with local_dir; skipping hot "
+                         "resync", label)
+            else:
+                try:
+                    src.make_hot(record)
+                except Exception as e:
+                    # R6-B1: the cold update already succeeded — settle
+                    # from the scrubbed exception text only (make_hot may
+                    # have partially mutated `record`), and keep
+                    # hot=True: the stale hot copy is still the last
+                    # working copy (recover via re-running update, or
+                    # delete + re-make-hot).
+                    msg = ("update applied to cold copy but hot resync "
+                           "failed: " + _scrub(e))[:ERR_MESSAGE_MAX]
+                    # Security L-1: scrub the traceback (same treatment
+                    # as the outer except below).
+                    log.error("%s: hot resync failed:\n%s", label,
+                              _scrub(traceback.format_exc()))
+                    if st.get(record_id) is not None:
+                        st.update(record_id, status="error",
+                                  message=msg, error=msg)
+                    _persist_sizes(record_id)
+                    return
         # MEDIUM-2: measure + persist sizes BEFORE settling status=done —
         # _persist_sizes() re-reads the record via st.get() and no-ops if
         # it is gone; persisting "done" first would leave a record that
@@ -166,7 +204,8 @@ def _job_make_hot(record_id: str):
     label = record.get("repo_id") or record.get("name") or record_id
     # F10: get_source() inside the try (same rationale as _job_download).
     st.update(record_id, status="making_hot", message="making hot...", error=None)
-    before = dict(record)
+    # R6-Arch-3: same deepcopy rationale as _job_download.
+    before = copy.deepcopy(record)
     try:
         src = get_source(record["source"])
         src.make_hot(record)
@@ -250,7 +289,11 @@ def _job_check_all(force: bool = False):
                 if now - ts < stats.CHECK_INTERVAL_SECONDS:
                     skipped += 1
                     continue
-            except ValueError:
+            # R6-Sec-L2a: a hand-edited state.json can hold a
+            # non-string last_update_check — fromisoformat() then raises
+            # TypeError, and only ValueError was caught, aborting the
+            # whole check-all job (job exceptions are never retrieved).
+            except (ValueError, TypeError):
                 pass
         due.append(dict(rec))
     checked = 0

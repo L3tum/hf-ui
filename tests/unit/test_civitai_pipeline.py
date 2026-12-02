@@ -18,32 +18,7 @@ import requests
 from hf_ui import config
 from hf_ui import state as state_mod
 from hf_ui.sources.civitai import CandidatesError, CivitaiSource, _stream_to
-
-
-class _FakeStreamResponse:
-    """Mimics a requests streaming response (ctx manager + iter_content)."""
-
-    def __init__(self, chunks, history=(), status_code=200,
-                 url="https://cdn.example.com/resp"):
-        self._chunks = list(chunks)
-        self.history = list(history)
-        self.status_code = status_code
-        # Security M-1: _stream_to inspects r.url (final destination) —
-        # default to an https URL so pre-M-1 tests stay green.
-        self.url = url
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *exc):
-        return False
-
-    def raise_for_status(self):
-        if self.status_code >= 400:
-            raise requests.HTTPError(f"HTTP {self.status_code}")
-
-    def iter_content(self, chunk_size=1):
-        yield from self._chunks
+from tests.fakes import _EvilStream, _FakeStreamResponse, _OSErrorStream  # R6-S2
 
 
 def _model_payload(files, version_id=7):
@@ -271,11 +246,6 @@ def test_stream_to_oserror_keeps_part_for_resume_and_wraps_runtimeerror(
 
     dest = str(tmp_path / "big.bin")
 
-    class _OSErrorStream(_FakeStreamResponse):
-        def iter_content(self, chunk_size=1):
-            yield b"partial-data"
-            raise OSError("No space left on device")
-
     monkeypatch.setattr(civ.session, "get", lambda *a, **k: _OSErrorStream([]))
 
     with pytest.raises(RuntimeError, match="No space left on device"):
@@ -295,10 +265,6 @@ def test_stream_to_non_http_failure_is_redacted(monkeypatch, tmp_path):
 
     monkeypatch.setattr(config, "CIVITAI_API_KEY", "sekrit-token-123")
 
-    class _EvilStream(_FakeStreamResponse):
-        def iter_content(self, chunk_size=1):
-            raise OSError("write failed url=https://cdn?token=sekrit-token-123")
-
     monkeypatch.setattr(civ.session, "get", lambda *a, **k: _EvilStream([]))
     with pytest.raises(RuntimeError) as exc:
         _stream_to("https://cdn.example.com/evil.bin", str(tmp_path / "e.bin"))
@@ -306,9 +272,11 @@ def test_stream_to_non_http_failure_is_redacted(monkeypatch, tmp_path):
     assert "[REDACTED]" in str(exc.value)
 
 
-def test_stream_to_sha_mismatch_raises_after_replace(monkeypatch, tmp_path):
-    """L-NEW-4 (defense-in-depth): recorded SHA256 is verified against
-    the bytes that actually landed, after the atomic rename."""
+def test_stream_to_sha_mismatch_raises_before_replace(monkeypatch, tmp_path):
+    """R6-B3 (supersedes L-NEW-4's post-rename semantics): the recorded
+    SHA256 is verified BEFORE the atomic rename — a mismatch deletes
+    the untrustworthy .part (+ sidecar) and raises WITHOUT ever writing
+    `dest`."""
     import hf_ui.sources.civitai as civ
 
     payload = b"corrupted-bytes"
@@ -318,12 +286,42 @@ def test_stream_to_sha_mismatch_raises_after_replace(monkeypatch, tmp_path):
 
     with pytest.raises(RuntimeError, match="sha256 mismatch"):
         _stream_to("https://cdn.example.com/f.bin", dest,
-                   expected_sha256="0" * 64)
+                   expected_sha256="0" * 64, identity=ID)
 
-    # the replaced file stays on disk (the record goes status=error and
-    # the user deletes it); the contract is the loud failure, not cleanup
-    assert os.path.isfile(dest)
+    assert not os.path.exists(dest), \
+        "R6-B3: a mismatch must never (over)write the destination"
+    assert not os.path.exists(dest + ".part"), \
+        "R6-B3: the untrustworthy tmp must be deleted"
+    assert not os.path.exists(dest + ".part.meta"), \
+        "R6-B3: the sidecar must be deleted with the tmp"
+
+
+def test_stream_to_sha_mismatch_keeps_preexisting_good_dest(monkeypatch,
+                                                            tmp_path):
+    """R6-B3 pin: a pre-existing good `dest` (content X) must SURVIVE a
+    mismatched download (served content Y, expected_sha256 = sha256(X))
+    — the pre-R6-B3 order os.replace'd first, so `dest` would have been
+    left holding the corrupt bytes (dest = Y)."""
+    import hf_ui.sources.civitai as civ
+
+    good = b"known-good-bytes"
+    served = b"corrupted-served-bytes"
+    dest = str(tmp_path / "f.bin")
+    with open(dest, "wb") as f:
+        f.write(good)
+    monkeypatch.setattr(civ.session, "get",
+                        lambda *a, **k: _FakeStreamResponse([served]))
+
+    with pytest.raises(RuntimeError, match="sha256 mismatch"):
+        _stream_to(URL, dest,
+                   expected_sha256=hashlib.sha256(good).hexdigest(),
+                   identity=ID)
+
+    with open(dest, "rb") as f:
+        assert f.read() == good, "the known-good copy must survive"
     assert not os.path.exists(dest + ".part")
+    assert not os.path.exists(dest + ".part.meta"), \
+        "tmp + sidecar are deleted on mismatch (untrustworthy bytes)"
 
 
 def test_stream_to_sha_match_passes(monkeypatch, tmp_path):
@@ -731,6 +729,50 @@ def test_download_url_allowlist_falls_back_to_first_party(monkeypatch,
     assert os.path.isfile(dest)
     with open(dest, "rb") as f:
         assert f.read() == payload
+
+
+def test_download_url_allowlist_rejects_nonstandard_port(monkeypatch,
+                                                         tmp_path):
+    """R6-Sec-L1: a downloadUrl with the allowed HOST but an explicit
+    non-443 port (https://civitai.com:8443/file.safetensors) used to pass
+    the hostname check — with CIVITAI_API_KEY set, the key then gets
+    appended to that URL. It must fall back to the first-party
+    /api/download/models/{version_id} URL instead."""
+    import hf_ui.sources.civitai as civ
+
+    monkeypatch.setattr(config, "CIVITAI_API_KEY", "sekrit-token-123")
+    payload = b"P\x03" * 100
+    sha = hashlib.sha256(payload).hexdigest()
+    files = [{"name": "w.bin", "primary": True,
+              "downloadUrl": "https://civitai.com:8443/file.safetensors",
+              "sizeKB": len(payload) / 1024,
+              "hashes": {"SHA256": sha}}]
+
+    src = CivitaiSource("https://civitai.com")
+    monkeypatch.setattr(src, "_fetch_model", lambda mid: _model_payload(files))
+
+    seen: list = []
+
+    def fake_get(url, **kw):
+        seen.append(url)
+        return _FakeStreamResponse([payload])
+    monkeypatch.setattr(civ.session, "get", fake_get)
+
+    record = state_mod.new_record(id="civitai-42-port", source="civitai.com",
+                                  name="Port Test", civitai_model_id=42,
+                                  civitai_dir="42-port")
+    state_mod.store().upsert(record)
+
+    src.start_download(record)
+
+    assert seen, "the fallback URL must have been fetched"
+    # The session must have received the first-party URL + token, NOT
+    # the :8443 candidate.
+    assert seen[0].startswith("https://civitai.com/api/download/models/7"), \
+        f"expected first-party fallback URL, got {seen[0]}"
+    assert ":8443" not in seen[0]
+    assert seen[0].endswith("token=sekrit-token-123")
+    assert record["status"] == "done"
 
 
 def test_civitai_start_download_prunes_stale_version_files(monkeypatch):

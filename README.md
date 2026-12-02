@@ -96,6 +96,7 @@ All paths are env-overridable (defaults match the container setup):
 | `MODEL_ROOT` | `/models` | cold models root |
 | `HOT_MODEL_ROOT` | `/hot_models` | hot models root |
 | `HF_HOME_COLD` | `$MODEL_ROOT/huggingface/.cache` | cold HF cache |
+| `HF_HOME` | `—` | legacy cold-cache root, honored when `HF_HOME_COLD` is unset |
 | `HF_HOME_HOT` | `$HOT_MODEL_ROOT/huggingface/.cache` | hot HF cache |
 | `HF_TOKEN` | `""` | HF Hub token (gated repos) |
 | `CIVITAI_API_KEY` | `""` | Civitai API key (optional; only needed for gated downloads) |
@@ -126,6 +127,13 @@ Civitai files live in `$MODEL_ROOT/civitai/<modelId>-<slug>/` (cold) and
   fix shared-blob symlinks whose target resolves outside the repo dir (copy
   the matching file from the cold hub root) → verify/complete with
   `snapshot_download(repo_id, cache_dir=$HF_HOME_HOT/hub)` in-process.
+- **Updating a HOT model**: the update re-downloads into the cold root,
+  then re-syncs the hot copy (make-hot runs again) so the hot copy serves
+  the new version instead of silently keeping the old one. If the hot
+  re-sync fails, the record settles to `status=error` with `hot=True` —
+  the old-version hot copy is kept intact (it is still the last working
+  copy) — and you recover by re-running update (or delete +
+  re-make-hot).
 - **Civitai update check**: `GET {base}/api/v1/models/{modelId}` → pick the
   LATEST version (newest `createdAt`) and compare its version id with the
   recorded one — a new release fires the badge; when the version id is

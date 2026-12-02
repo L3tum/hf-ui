@@ -26,7 +26,10 @@ HOT_MODEL_ROOT="$TEST_ROOT/hot_models"
 PORT="${SMOKE_PORT:-8123}"
 BASE_URL="http://127.0.0.1:$PORT"
 APP_DIR="$(cd "$(dirname "$0")/.." && pwd)"
-HF_HOME_COLD="$MODEL_ROOT/huggingface/.cache"
+# Exported so the server process pins this cold-cache root: HF_HOME_COLD
+# wins over any inherited HF_HOME env var, which would otherwise steer
+# the test's downloads away from $TEST_ROOT.
+export HF_HOME_COLD="$MODEL_ROOT/huggingface/.cache"
 
 PASS=0; FAIL=0
 pass() { echo "PASS: $1"; PASS=$((PASS+1)); }

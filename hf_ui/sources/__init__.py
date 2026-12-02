@@ -2,13 +2,15 @@
 from .base import CIVITAI_BASES, ModelSource
 from .civitai import CivitaiSource
 from .huggingface import HuggingFaceSource
-from .torrent import TorrentSource
 
+# R6-D2: intentionally no "torrent" entry — the add route 400s for
+# source="torrent" (planned) before any registry lookup, so the entry was
+# unreachable. The planned TorrentSource (sources/torrent.py) stays
+# documented but is not registered.
 SOURCES = {
     "huggingface": HuggingFaceSource(),
     "civitai.com": CivitaiSource(CIVITAI_BASES["civitai.com"]),
     "civitai.red": CivitaiSource(CIVITAI_BASES["civitai.red"]),
-    "torrent": TorrentSource(),
 }
 
 

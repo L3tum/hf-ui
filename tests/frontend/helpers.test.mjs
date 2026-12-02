@@ -15,15 +15,17 @@
 //
 // HOW IT WORKS
 // ------------
-// index.html marks the three pure helpers with two comment lines
+// index.html marks the pure helpers with two comment lines
 // (the hf-ui:begin-pure-helpers / hf-ui:end-pure-helpers markers,
-// inserted around `function esc(s)` ... `function fmtDate(s)`). The
-// marked block contains no DOM access (fmtDate calls esc, which lives
-// in the same block), so we extract it verbatim and evaluate it in
-// isolation with Node's built-in test runner — zero dependencies,
-// zero DOM. If someone deletes the markers from index.html, both
-// splits below yield undefined and the assertion fails: that is the
-// intended regression tripwire for the extraction mechanism itself.
+// inserted around `function esc(s)` ... `function discItemHtml(d)`).
+// The marked block contains no DOM access (fmtDate calls esc, which
+// lives in the same block; the R6-T2 render-string builders call
+// esc/humanSize/fmtDate, all in-block), so we extract it verbatim and
+// evaluate it in isolation with Node's built-in test runner — zero
+// dependencies, zero DOM. If someone deletes the markers from
+// index.html, both splits below yield undefined and the assertion
+// fails: that is the intended regression tripwire for the extraction
+// mechanism itself.
 //
 // Run: node --test tests/frontend/
 //
@@ -47,10 +49,17 @@ assert.ok(
   "pure-helper block missing: were the hf-ui:begin/end-pure-helpers markers removed from index.html?",
 );
 
-// Evaluate the block in isolation and pull out the three functions.
-// Function declarations are hoisted, so `return { ... }` sees all three.
-const { esc, humanSize, fmtDate } = new Function(
-  block + "\nreturn { esc, humanSize, fmtDate };",
+// Evaluate the block in isolation and pull out the helpers.
+// Function declarations are hoisted, so `return { ... }` sees all of
+// them. R6-T2 (review finding Tests Major-2): the render-string
+// builders (srcBadge/nameLink/rowHtml/discItemHtml) joined the marked
+// block so hostile records can be run through their ~40 interpolation
+// sites — previously only esc()/humanSize()/fmtDate() were pinned.
+const {
+  esc, humanSize, fmtDate,
+  srcBadge, nameLink, rowHtml, discItemHtml,
+} = new Function(
+  block + "\nreturn { esc, humanSize, fmtDate, srcBadge, nameLink, rowHtml, discItemHtml };",
 )();
 
 // ---------------------------------------------------------------- esc()
@@ -129,4 +138,95 @@ test("fmtDate: unparseable input -> esc(s) passthrough (isNaN branch)", () => {
   // The isNaN branch returns esc(s); "not-a-date" contains no
   // escapable characters, so the result is the input itself.
   assert.equal(fmtDate("not-a-date"), "not-a-date");
+});
+
+// ------------------------------------------------------- R6-T2: hostile
+// R6-T2 (review finding Tests Major-2): esc() was pinned, but the ~40
+// interpolation SITES (rowHtml/discItemHtml/...) were never executed —
+// a future change rendering `${m.name}` raw would have passed the whole
+// suite. These pins run hostile records through the real builders and
+// assert every payload character comes out entity-escaped: the output
+// is what innerHTML would receive, so "no raw payload tags" here is
+// the stored-XSS application-surface guarantee.
+
+const hostileRecord = {
+  id: "evil--id",
+  source: "huggingface",
+  repo_id: "<img src=x onerror=alert(1)>",
+  name: `"><svg onload=alert(2)>`,
+  message: "<script>alert(3)</script>",
+  error: `' onmouseover="alert(4)"`,
+  status: "<b>done</b>",
+  size_bytes: 2048,
+  hot: true,
+  hot_size_bytes: 4096,
+  update_available: true,
+  downloaded_at: null,
+  publish_date: "<script>alert(5)</script>",
+  busy: false,
+};
+
+test("rowHtml: hostile record fields render entity-escaped (no raw payload tags)", () => {
+  const out = rowHtml(hostileRecord);
+  // Every HTML-significant character from every hostile field must be
+  // an entity: no raw <img>/<script>/<b>/<svg> tag may survive.
+  assert.ok(!out.includes("<img"), "raw <img payload leaked into rowHtml");
+  assert.ok(!out.includes("<script>"), "raw <script> payload leaked into rowHtml");
+  assert.ok(!out.includes("<b>"), "raw <b> payload leaked into rowHtml");
+  assert.ok(!out.includes("<svg"), "raw <svg payload leaked into rowHtml");
+  // Positive checks: the escaped forms ARE present (esc applied exactly
+  // once at each site).
+  assert.ok(out.includes("&lt;img src=x onerror=alert(1)&gt;"));
+  assert.ok(out.includes("&quot;&gt;&lt;svg onload=alert(2)&gt;"));
+  assert.ok(out.includes("&lt;script&gt;alert(3)&lt;/script&gt;"));
+  assert.ok(out.includes("&#39; onmouseover=&quot;alert(4)&quot;"));
+  // status flows into a CSS class (st-...) AND visible text — both escaped.
+  assert.ok(out.includes("st-&lt;b&gt;done&lt;/b&gt;"));
+  // publish_date is unparseable -> fmtDate isNaN branch -> esc(s) passthrough.
+  assert.ok(out.includes("&lt;script&gt;alert(5)&lt;/script&gt;"));
+  // The row still renders its own static structure (we escaped data,
+  // not the template).
+  assert.ok(out.startsWith("<tr>"));
+});
+
+test("rowHtml: civitai hostile record escapes the name + badge text", () => {
+  const out = rowHtml({
+    id: "civitai-7--x",
+    source: "civitai.com",
+    civitai_model_id: 7,
+    name: `" onclick="alert(6)"`,
+    message: null,
+    error: null,
+    status: "done",
+    size_bytes: 1024,
+    hot: false,
+    update_available: null,
+    downloaded_at: "2024-01-01T00:00:00Z",
+    publish_date: "2024-01-01T00:00:00Z",
+    busy: false,
+  });
+  // name = `" onclick="alert(6)"` — the double quotes must come out as
+  // entities, so the raw attribute-injection payload never appears.
+  assert.ok(!out.includes(`onclick="alert(6)"`),
+    "raw attribute-injection payload leaked into rowHtml");
+  assert.ok(out.includes("&quot; onclick=&quot;alert(6)&quot;"));
+});
+
+test("discItemHtml: hostile discovered item stays inside its attribute quotes", () => {
+  const out = discItemHtml({
+    source: "huggingface",
+    repo_id: `' onclick="alert(1)"`,
+    cache_dir: "<b>cache</b>",
+    size_bytes: 10,
+    hot: false,
+  });
+  // repo_id flows into esc(nm) (visible text) AND into the JSON body of
+  // the data-body='...' attribute (single-quoted). The raw payload with
+  // unescaped quotes must never appear; the entity form must.
+  assert.ok(!out.includes(`onclick="alert(1)"`),
+    "raw attribute-injection payload leaked into discItemHtml");
+  assert.ok(out.includes("&#39; onclick=&quot;alert(1)&quot;"));
+  // cache_dir is escaped in the "cache: ..." subtitle.
+  assert.ok(!out.includes("<b>cache</b>"));
+  assert.ok(out.includes("cache: &lt;b&gt;cache&lt;/b&gt;"));
 });

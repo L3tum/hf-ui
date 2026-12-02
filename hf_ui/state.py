@@ -7,15 +7,14 @@ import os
 import tempfile
 import threading
 import time
-from datetime import datetime, timezone
 
 from .records import ModelRecord
 
+# R6-Arch-1: now_iso() moved to util.py (leaf clock utility, not a
+# persistence concern).
+from .util import now_iso
+
 log = logging.getLogger("hf_ui.state")
-
-
-def now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
 class StateStore:

@@ -42,6 +42,12 @@ class JobRunner:
             try:
                 fut.set_result(fn(*args, **kwargs))
             except BaseException as e:  # deliver to the Future
+                # R6-Sec-L2b: nobody retrieves these Futures, so an escaped
+                # exception was otherwise swallowed silently. Workflow-layer
+                # jobs already log their own scrubbed tracebacks, so this
+                # line catches anything that escapes those wrappers.
+                log.exception("job %s raised an unhandled exception",
+                              getattr(fn, "__name__", "<fn>"))
                 fut.set_exception(e)
             finally:
                 self._queue.task_done()
@@ -78,24 +84,28 @@ class JobRunner:
         startup). In production this is a no-op at first boot; in tests
         each TestClient lifespan cycle shuts the global runner down, so
         the next cycle needs fresh workers or queued jobs would sit in
-        the queue forever."""
+        the queue forever.
+
+        R6-B4: surviving non-sentinel items are DROPPED, not re-queued.
+        They are jobs interrupted by the previous shutdown, and startup
+        reconciliation has ALREADY marked their records status=error
+        before reset() runs (the lifespan calls
+        run_startup_reconciliation() first) — re-running them would
+        re-touch records just settled. Their Futures never complete;
+        that is acceptable because futures are internal (never exposed
+        or awaited)."""
         # Purge stale shutdown sentinels. If a job was still in flight
         # when shutdown(wait=False) queued its Nones, the worker that
         # finished the job consumes at most one of them; the leftovers
         # sit in the queue indefinitely. A respawned worker dies on the
         # first stale sentinel it pops, so any real job item queued
-        # behind them would never run. Drop the Nones and re-queue any
-        # real items that survived (preserving their order).
-        pending = []
+        # behind them would never run. Drop the Nones along with any
+        # real items that survived (R6-B4: they must not re-run).
         while True:
             try:
-                item = self._queue.get_nowait()
+                self._queue.get_nowait()
             except queue.Empty:
                 break
-            if item is not None:
-                pending.append(item)
-        for item in pending:
-            self._queue.put(item)
         with self._lock:
             self._closed = False
             for i, t in enumerate(self._threads):
