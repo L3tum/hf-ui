@@ -17,7 +17,7 @@ from hf_ui.sources.huggingface import HuggingFaceSource, hf_head_commit, hf_repo
 # --------------------------------------------------------------------- resolve
 def test_resolve_accepts_owner_name():
     src = HuggingFaceSource()
-    out = src.resolve("stability/sd-v1-5", local_dir=None, include=None)
+    out = src.resolve("stability/sd-v1-5")
     assert out["repo_id"] == "stability/sd-v1-5"
     assert out["name"] == "stability/sd-v1-5"
 
@@ -39,20 +39,14 @@ def test_resolve_passthrough():
     assert out == {"repo_id": "org/repo", "name": "org/repo"}
 
 
-def test_resolve_local_dir_is_ignored_by_source():
-    """HF resolve returns hub coordinates only; `local_dir` is handled at
-    the server layer (the source passes it straight to snapshot_download)."""
-    src = HuggingFaceSource()
-    out = src.resolve("x/y", local_dir="/some/dir")
-    assert out == {"repo_id": "x/y", "name": "x/y"}
-
-
 # --------------------------------------------------------------- start_download
 def test_hf_start_download_sets_done_remote_sha(monkeypatch):
     """Happy path: snapshot_download (the cold cache root is pinned per
     call via cache_dir= — no process-wide HF_HOME mutation), sha from
     repo_info, terminal status settled on the record. Without an explicit
     local_dir the source passes None — the cold home does the placement."""
+    from datetime import datetime, timezone
+
     import huggingface_hub
 
     src = HuggingFaceSource()
@@ -65,9 +59,14 @@ def test_hf_start_download_sets_done_remote_sha(monkeypatch):
     monkeypatch.setattr(huggingface_hub, "snapshot_download",
                         fake_snapshot_download)
 
+    # S2 (round 7): huggingface_hub's repo_info() returns real datetimes
+    # — the old string fixture used to ride the now-removed str(v) branch
+    # of util.iso_value().
     info = types.SimpleNamespace(sha="abc123def456",
-                                 created_at="2024-01-01T00:00:00Z",
-                                 last_modified="2024-02-01T00:00:00Z")
+                                 created_at=datetime(2024, 1, 1,
+                                                     tzinfo=timezone.utc),
+                                 last_modified=datetime(2024, 2, 1,
+                                                        tzinfo=timezone.utc))
 
     class _FakeApi:
         def repo_info(self, repo_id, **kw):
@@ -88,13 +87,15 @@ def test_hf_start_download_sets_done_remote_sha(monkeypatch):
     assert calls["allow_patterns"] is None
     assert record["status"] == "done"
     assert record["remote_sha"] == "abc123def456"
-    assert record["publish_date"] == "2024-01-01T00:00:00Z"
+    assert record["publish_date"] == "2024-01-01T00:00:00+00:00"
     assert record["message"] == ""
 
 
 def test_hf_start_download_with_valid_local_dir(monkeypatch):
     """L-3 happy path: a local_dir inside MODEL_ROOT passes the
     download-time re-validation and is handed to snapshot_download."""
+    from datetime import datetime, timezone
+
     import huggingface_hub
 
     local_dir = os.path.join(config.MODEL_ROOT, "subdir")
@@ -110,9 +111,13 @@ def test_hf_start_download_with_valid_local_dir(monkeypatch):
     monkeypatch.setattr(huggingface_hub, "snapshot_download",
                         fake_snapshot_download)
 
+    # S2 (round 7): datetimes, as huggingface_hub returns (see the
+    # happy-path test above for the rationale).
     info = types.SimpleNamespace(sha="abc123def456",
-                                 created_at="2024-01-01T00:00:00Z",
-                                 last_modified="2024-02-01T00:00:00Z")
+                                 created_at=datetime(2024, 1, 1,
+                                                     tzinfo=timezone.utc),
+                                 last_modified=datetime(2024, 2, 1,
+                                                        tzinfo=timezone.utc))
 
     class _FakeApi:
         def repo_info(self, repo_id, **kw):

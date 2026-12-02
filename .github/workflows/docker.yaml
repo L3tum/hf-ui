@@ -143,7 +143,11 @@ jobs:
   publish:
     needs: [test, should-push, docker-image]
     if: success() && github.server_url != 'https://github.com'
-    uses: l3tum/reusable-workflows/.github/workflows/publish-forgejo.yml@main
+    # Security M-NEW-1 (round 7): SHA-pinned (was @main: any push to the
+    # workflow repo would change what CI runs on release builds, and the
+    # job receives secrets.PACKAGE_TOKEN). Re-pin deliberately per
+    # release, like the checkout/setup-python pins above.
+    uses: l3tum/reusable-workflows/.github/workflows/publish-forgejo.yml@8b730606a67c0392e8952fa9122e82cc4f90c724
     with:
       PUSH: ${{ needs.should-push.outputs.should_push }}
     secrets:

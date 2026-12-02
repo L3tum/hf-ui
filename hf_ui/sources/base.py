@@ -63,12 +63,15 @@ class ModelSource:
     not a persistence concern.)
     """
 
-    def resolve(self, name, local_dir=None, include=None) -> dict:
+    def resolve(self, name) -> dict:
         """Resolve a user-supplied name to record metadata.
 
         Returns a dict of record fields to merge into the record.
         Raises ValueError when unresolvable, or CandidatesError (Civitai)
         when the name is ambiguous.
+
+        S1 (round 7): the dead local_dir/include params are gone — the
+        add route puts them on the RECORD itself, not on resolve().
         """
         raise NotImplementedError
 

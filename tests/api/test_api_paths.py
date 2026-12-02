@@ -25,10 +25,14 @@ def test_health_open_mode(client):
 
 def test_index_sends_clickjacking_headers(client):
     """L-NEW-7: the static UI is open-mode reachable -> must carry
-    X-Frame-Options: DENY + a CSP whitelisting only self."""
+    X-Frame-Options: DENY + a CSP whitelisting only self.
+    Security L-NEW-2 (round 7): plus X-Content-Type-Options: nosniff
+    (the browser must not MIME-sniff the HTML payload into another
+    content type)."""
     r = client.get("/")
     assert r.status_code == 200
     assert r.headers.get("x-frame-options") == "DENY"
+    assert r.headers.get("x-content-type-options") == "nosniff"
     csp = r.headers.get("content-security-policy", "")
     assert "default-src 'self'" in csp
 
@@ -534,6 +538,34 @@ def test_check_one_busy_is_409(client):
     r = client.post("/api/models/org--busy-chk/check-updates")
     assert r.status_code == 409, r.text
     assert "busy" in r.json()["error"]
+
+
+def test_list_payload_entries_carry_busy_field(client):
+    """Tests M1 (round 7): `busy` is the UI contract the server explicitly
+    owns (_enrich sets out["busy"] from BUSY_STATUSES; the frontend
+    disables the check/delete buttons off m.busy) and had NO test
+    asserting it — a rename/drop would leave every button enabled during
+    busy ops while the suite stayed green. Pin: a 'downloading' record
+    carries busy=True, a 'done' record busy=False, and the key is
+    present on EVERY model entry in the list payload."""
+    st = state_mod.store()
+    st.upsert(state_mod.new_record(
+        id="org--busy-pin", source="huggingface", name="org/busy-pin",
+        repo_id="org/busy-pin", status="downloading", size_bytes=0))
+    st.upsert(state_mod.new_record(
+        id="org--idle-pin", source="huggingface", name="org/idle-pin",
+        repo_id="org/idle-pin", status="done", size_bytes=0))
+
+    r = client.get("/api/models")
+    assert r.status_code == 200, r.text
+    models = r.json()["models"]
+    assert len(models) == 2, f"both seeded records must be listed: {models}"
+    for m in models:
+        assert "busy" in m, \
+            f"Tests M1: the `busy` key must be present on EVERY entry: {m}"
+    by_id = {m["id"]: m for m in models}
+    assert by_id["org--busy-pin"]["busy"] is True
+    assert by_id["org--idle-pin"]["busy"] is False
 
 
 def test_unhot_failure_is_400_and_keeps_hot_flag(client, monkeypatch):

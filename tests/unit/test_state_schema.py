@@ -9,6 +9,8 @@ import json
 import logging
 import os
 
+import pytest
+
 from hf_ui.state import StateStore, new_record
 
 
@@ -159,3 +161,195 @@ def test_load_all_valid_unchanged(tmp_path):
     assert set(s.models()) == {"m1", "m2"}
     with open(p) as f:
         assert f.read() == text, "a clean file must not be rewritten"
+
+
+# ------------------------------------------------ Bugs MEDIUM-1 (round 7):
+# malformed `status` values (the startup crash-loop variant of MEDIUM-1)
+
+def test_load_heals_unhashable_list_status(tmp_path, caplog):
+    """Bugs MEDIUM-1 (round 7): a record whose `status` is a JSON array
+    (hand-edited state.json — the README invites hand-editing) used to
+    survive load and then make `rec.get("status") in BUSY_STATUSES`
+    raise TypeError during startup reconciliation -> uvicorn never
+    binds -> `restart: unless-stopped` turns it into an infinite Docker
+    crash-loop. It is now healed to status='error' at load time (the
+    heal path — NOT the corrupt-backup path) and the cleaned file is
+    persisted so the fix sticks across restarts."""
+    p = str(tmp_path / "state.json")
+    rec = new_record(id="m1", name="list-status")
+    rec["status"] = ["downloading"]
+    _write(p, json.dumps({"version": 1, "models": {"m1": rec}}))
+
+    with caplog.at_level(logging.WARNING, logger="hf_ui.state"):
+        s = StateStore(p)
+
+    loaded = s.get("m1")
+    assert loaded["status"] == "error"
+    assert loaded["error"], "the healed record must carry an explanation"
+    assert "malformed status" in loaded["error"]
+    assert "downloading" in loaded["error"]
+
+    # the exact membership check that used to raise TypeError now
+    # evaluates cleanly ('error' is not a busy status -> False)
+    from hf_ui.records import BUSY_STATUSES
+    assert (loaded.get("status") in BUSY_STATUSES) is False
+
+    # a heal is NOT a corruption backup: no .corrupt-*.bak was created
+    assert not glob.glob(p + ".corrupt-*.bak")
+
+    # the healed file was persisted (re-read from disk)
+    with open(p) as f:
+        data = json.load(f)
+    assert data["models"]["m1"]["status"] == "error"
+    assert data["models"]["m1"]["error"]
+
+    # the bad record was warn-logged (record id + the bad value)
+    msgs = [r.getMessage() for r in caplog.records]
+    assert any("m1" in m and "downloading" in m for m in msgs)
+
+
+def test_load_heals_dict_status(tmp_path, caplog):
+    """Bugs MEDIUM-1 (round 7): `status` as a JSON object — same
+    treatment as the list variant above."""
+    p = str(tmp_path / "state.json")
+    rec = new_record(id="m2", name="dict-status")
+    rec["status"] = {"weird": 1}
+    _write(p, json.dumps({"version": 1, "models": {"m2": rec}}))
+
+    with caplog.at_level(logging.WARNING, logger="hf_ui.state"):
+        s = StateStore(p)
+
+    loaded = s.get("m2")
+    assert loaded["status"] == "error"
+    assert loaded["error"] and "weird" in loaded["error"]
+
+    with open(p) as f:
+        data = json.load(f)
+    assert data["models"]["m2"]["status"] == "error"
+    assert data["models"]["m2"]["error"]
+    assert not glob.glob(p + ".corrupt-*.bak")
+
+    msgs = [r.getMessage() for r in caplog.records]
+    assert any("m2" in m and "weird" in m for m in msgs)
+
+
+def test_load_heals_unknown_string_status(tmp_path, caplog):
+    """Bugs MEDIUM-1 (round 7): a STRING that the app never writes
+    ('queued') is malformed too — healed to 'error' the same way."""
+    p = str(tmp_path / "state.json")
+    rec = new_record(id="m3", name="queued-status")
+    rec["status"] = "queued"
+    _write(p, json.dumps({"version": 1, "models": {"m3": rec}}))
+
+    with caplog.at_level(logging.WARNING, logger="hf_ui.state"):
+        s = StateStore(p)
+
+    loaded = s.get("m3")
+    assert loaded["status"] == "error"
+    assert loaded["error"] and "queued" in loaded["error"]
+
+    with open(p) as f:
+        data = json.load(f)
+    assert data["models"]["m3"]["status"] == "error"
+    assert not glob.glob(p + ".corrupt-*.bak")
+
+    msgs = [r.getMessage() for r in caplog.records]
+    assert any("m3" in m and "queued" in m for m in msgs)
+
+
+def test_load_heals_missing_status_key(tmp_path, caplog):
+    """Bugs MEDIUM-1 (round 7): a record with NO status key at all
+    (`rec.get("status")` -> None, not in KNOWN_STATUSES) is healed too."""
+    p = str(tmp_path / "state.json")
+    rec = new_record(id="m4", name="no-status")
+    del rec["status"]
+    _write(p, json.dumps({"version": 1, "models": {"m4": rec}}))
+
+    with caplog.at_level(logging.WARNING, logger="hf_ui.state"):
+        s = StateStore(p)
+
+    loaded = s.get("m4")
+    assert loaded["status"] == "error"
+    assert loaded["error"] and "None" in loaded["error"]
+
+    with open(p) as f:
+        data = json.load(f)
+    assert data["models"]["m4"]["status"] == "error"
+
+    msgs = [r.getMessage() for r in caplog.records]
+    assert any("m4" in m for m in msgs)
+
+
+def test_load_all_seven_valid_statuses_untouched(tmp_path):
+    """Bugs MEDIUM-1 (round 7) inverse pin: every status the app writes
+    (KNOWN_STATUSES — the 7-value vocabulary) loads UNTOUCHED: no heal,
+    no error field set, no needless rewrite of a clean file."""
+    from hf_ui.records import KNOWN_STATUSES
+
+    assert len(KNOWN_STATUSES) == 7, "the vocabulary pin drifted"
+    p = str(tmp_path / "state.json")
+    models = {}
+    for i, status in enumerate(sorted(KNOWN_STATUSES)):
+        rec = new_record(id=f"m{i}", name=f"rec-{i}")
+        rec["status"] = status
+        models[f"m{i}"] = rec
+    text = json.dumps({"version": 1, "models": models}, indent=2)
+    _write(p, text)
+
+    s = StateStore(p)
+    for i, status in enumerate(sorted(KNOWN_STATUSES)):
+        loaded = s.get(f"m{i}")
+        assert loaded["status"] == status, status
+        assert loaded["error"] is None, status
+
+    with open(p) as f:
+        assert f.read() == text, "a file of valid statuses must not be rewritten"
+
+
+# ------------------------------------------------- Tests M3 (round 7):
+# StateStore failure-path pins
+
+def test_corrupt_backup_replace_failure_still_starts_fresh(
+        tmp_path, monkeypatch, caplog):
+    """Tests M3 (round 7): if os.replace() ITSELF fails while moving the
+    corrupt file aside, _load() must still start fresh — the OSError
+    must NOT escape the StateStore constructor (an escaping exception
+    would crash-loop startup exactly like the malformed-status bug it
+    sits next to)."""
+    p = str(tmp_path / "state.json")
+    _write(p, "{definitely not json")
+
+    def boom(_src, _dst):
+        raise OSError("simulated os.replace failure")
+
+    monkeypatch.setattr(os, "replace", boom)
+
+    with caplog.at_level(logging.WARNING, logger="hf_ui.state"):
+        s = StateStore(p)   # must not raise
+
+    assert s.models() == {}
+    # the failed backup was surfaced (exception-level log) and the
+    # unreadable original was left in place (nowhere to move it to)
+    msgs = [r.getMessage() for r in caplog.records]
+    assert any("could not be backed up" in m for m in msgs)
+    assert os.path.exists(p)
+
+
+def test_save_write_failure_unlinks_tmp_and_propagates(tmp_path, monkeypatch):
+    """Tests M3 (round 7): on a _save_locked() write failure (fsync
+    raising here), the `.state-*.tmp` temp file must be unlinked and
+    the exception must propagate to the caller (upsert) — swallowing it
+    would leave a stale temp file AND a silently-lost write."""
+    p = str(tmp_path / "state.json")
+    s = StateStore(p)
+
+    def boom(_fd):
+        raise OSError("simulated os.fsync failure")
+
+    monkeypatch.setattr(os, "fsync", boom)
+
+    with pytest.raises(OSError):
+        s.upsert(new_record(id="m1", name="lost-write"))
+
+    assert glob.glob(os.path.join(str(tmp_path), ".state-*.tmp")) == [], \
+        "the temp file must be unlinked on write failure"

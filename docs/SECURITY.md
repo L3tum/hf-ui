@@ -67,8 +67,13 @@ accepted by design; everything else was hardened.
   with 400 — otherwise a hostile repo's file names would be a write
   primitive there.
 - **Civitai download integrity (L-NEW-4).** When the API reports a
-  SHA256 for a file, the downloaded bytes are hashed after the atomic
-  rename and a mismatch fails the download (defense-in-depth).
+  SHA256 for a file, a running SHA-256 is maintained while streaming to
+  the `.part` file (the resume path hashes the existing prefix first)
+  and is verified BEFORE the atomic `os.replace` (R6-B3): a mismatch
+  deletes the `.part` + `.part.meta` sidecar and fails the download
+  WITHOUT touching `dest`, so a pre-existing known-good copy survives —
+  strictly safer than the pre-R6-B3 verify-after-rename order, which
+  left corrupt bytes at the final path (defense-in-depth).
 - **`HF_TOKEN` leakage (L-NEW-5).** The HF token gets the same `_scrub`
   treatment as `CIVITAI_API_KEY` (it can leak into HF Hub error
   messages/URLs the same way).

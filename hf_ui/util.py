@@ -71,12 +71,13 @@ def dir_size(path: str) -> int:
 
 
 def iso_value(v) -> str | None:
-    """datetime -> ISO string; None passes through; anything else str()."""
+    """S2 (round 7): datetime -> ISO string; None passes through.
+    Callers pass huggingface_hub datetimes only (repo_info's created_at
+    / last_modified) — the old `str(v)` catch-all branch was unreachable
+    dead code."""
     if v is None:
         return None
-    if isinstance(v, datetime):
-        return v.isoformat()
-    return str(v)
+    return v.isoformat()
 
 
 def scrub_secrets(s: str, secrets) -> str:

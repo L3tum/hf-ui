@@ -280,3 +280,84 @@ def test_check_interval_empty_env_uses_default(monkeypatch):
     assert s._check_interval_seconds() == 123
     monkeypatch.delenv("HF_UI_CHECK_INTERVAL", raising=False)
     assert s._check_interval_seconds() == 6 * 3600
+
+
+# ---------------------------------------------------- Perf P-1 (round 7):
+# poll-path failure: negative cache + one-time warning
+
+def test_poll_record_size_failure_negative_cached_and_warned_once(
+        monkeypatch, caplog):
+    """Perf P-1 (round 7): a record whose record_size() raises (unknown
+    `source` value in a hand-edited state file) used to re-raise and
+    log a FULL traceback (log.exception) on EVERY 5 s poll, forever —
+    poll_record_size TTL-cached only non-None results. Now: the failure
+    is negative-cached for the same POLL_SIZE_TTL_SECONDS window
+    (second poll returns None WITHOUT recomputing) and warn-logged
+    exactly ONCE per record id (no traceback)."""
+    import logging
+
+    from hf_ui import state as state_mod
+
+    st = state_mod.store()
+    rec = state_mod.new_record(id="org--bogus-src", source="bogus",
+                               name="org/bogus")
+    st.upsert(rec)
+
+    stats._size_fail_warned.clear()   # module-global; deterministic start
+    calls = {"n": 0}
+    real_record_size = stats.record_size
+
+    def counting(r):
+        calls["n"] += 1
+        return real_record_size(r)
+
+    monkeypatch.setattr(stats, "record_size", counting)
+
+    with caplog.at_level(logging.WARNING, logger="hf_ui.stats"):
+        v1 = stats.poll_record_size(rec)
+        v2 = stats.poll_record_size(rec)
+
+    assert v1 is None, "an unmeasurable size stays None (Arch m11)"
+    assert v2 is None
+    assert calls["n"] == 1, \
+        (f"Perf P-1: the second poll inside the TTL window must hit the "
+         f"negative cache, record_size invoked {calls['n']}x")
+    fails = [r for r in caplog.records
+             if "record_size failed" in r.getMessage()]
+    assert len(fails) == 1, \
+        (f"Perf P-1: exactly ONE 'record_size failed' warning across both "
+         f"polls, got {len(fails)}")
+    # demoted from exception (full traceback) to a one-line warning
+    assert all(r.levelno == logging.WARNING for r in fails)
+
+
+def test_record_size_warns_again_after_recovery(monkeypatch, caplog):
+    """Perf P-1 (round 7) inverse pin: a SUCCESS discards the record id
+    from the one-time-warning set (_size_fail_warned.discard), so a
+    record that recovers and fails again later can warn once more —
+    no permanent silence after the first failure."""
+    import logging
+
+    class _FlakySource:
+        def __init__(self):
+            self.calls = 0
+
+        def record_size(self, rec):
+            self.calls += 1
+            if self.calls in (1, 3):
+                raise RuntimeError("transient IO failure")
+            return 7
+
+    monkeypatch.setattr("hf_ui.sources.SOURCES", {"fake": _FlakySource()})
+    stats._size_fail_warned.clear()
+    rec = {"id": "m-flaky", "source": "fake"}
+
+    with caplog.at_level(logging.WARNING, logger="hf_ui.stats"):
+        assert stats.record_size(rec) is None   # failure #1 -> warning
+        assert stats.record_size(rec) == 7      # success -> id discarded
+        assert stats.record_size(rec) is None   # failure #2 -> warns again
+
+    warns = [r for r in caplog.records
+             if "record_size failed" in r.getMessage()]
+    assert len(warns) == 2, \
+        "a recovered record must be able to warn again on a new failure"

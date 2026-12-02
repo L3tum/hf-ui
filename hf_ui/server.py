@@ -22,6 +22,27 @@ from .workflows import _job_check_all, _job_delete, _job_download, _job_make_hot
 
 logging.basicConfig(level=logging.INFO,
                     format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+
+
+class _LogInjectionFilter(logging.Filter):
+    """Security L-NEW-1 (CWE-117): user/remote-controlled strings (model
+    names, imported repo_id, Civitai API `name`) can carry CR/LF — a forged
+    'ERROR:' line in the docker logs is trivial otherwise. Escape newlines
+    in the rendered message (only when present, so the common path is free)."""
+
+    def filter(self, record):
+        msg = record.getMessage()
+        if "\n" in msg or "\r" in msg:
+            record.msg = msg.replace("\r", "\\r").replace("\n", "\\n")
+            record.args = None
+        return True
+
+
+# Security L-NEW-1 (CWE-117): handler-level (not root-logger-level):
+# a logger filter would not see records from the hf_ui.* child loggers.
+for _handler in logging.getLogger().handlers:
+    _handler.addFilter(_LogInjectionFilter())
+
 log = logging.getLogger("hf_ui.server")
 
 # Truncation cap for HTTP 400 response error strings (named so the
@@ -89,6 +110,23 @@ def _http_exception_handler(request, exc):
     already use {"error"}."""
     return JSONResponse(status_code=exc.status_code,
                         content={"error": exc.detail}, headers=exc.headers)
+
+
+@app.exception_handler(Exception)
+def _unhandled_exception_handler(request, exc):
+    """Round-7 Arch m-1: an unhandled (non-HTTPException) error used to fall
+    through to Starlette's plain-text 'Internal Server Error' response, which
+    broke the single {"error": ...} envelope. The real traceback goes to the
+    server log; the client gets the envelope with a generic message (no
+    internals leaked)."""
+    # Starlette invokes this handler on a threadpool thread, OUTSIDE the
+    # except-block context — log.exception()'s implicit sys.exc_info()
+    # would be empty there (verified empirically on starlette 1.10);
+    # pass `exc` explicitly so the real traceback lands in the server log.
+    log.error("unhandled exception on %s %s", request.method,
+              request.url.path, exc_info=exc)
+    return JSONResponse(status_code=500, content={"error": "internal server error"})
+
 
 STATIC_DIR = os.path.join(os.path.dirname(__file__), "static")
 
@@ -322,8 +360,11 @@ def index():
     # R6-Sec-L3: object-src 'none' blocks <object>/<embed> plugin
     # injection; base-uri + form-action 'self' pin <base> rewrites and
     # form submission targets.
+    # Security L-NEW-2 (round 7): nosniff stops the browser from
+    # MIME-sniffing the response body into another content type.
     return FileResponse(os.path.join(STATIC_DIR, "index.html"),
                         headers={"X-Frame-Options": "DENY",
+                                 "X-Content-Type-Options": "nosniff",
                                  "Content-Security-Policy":
                                      "default-src 'self'; "
                                      "script-src 'unsafe-inline'; "
@@ -392,7 +433,7 @@ def add_model(req: AddModelRequest):
             status_code=429,
             content={"error": "too many concurrent adds in flight; retry shortly"})
     try:
-        meta = src.resolve(name, local_dir=local_dir, include=include)
+        meta = src.resolve(name)
     except CandidatesError as e:
         return JSONResponse(status_code=409, content={"candidates": e.candidates})
     except RemoteLookupError as e:

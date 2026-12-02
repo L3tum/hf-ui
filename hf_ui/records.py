@@ -38,6 +38,13 @@ class ModelRecord(TypedDict, total=False):
 # ("pending" counts as busy for the 409 guard even though no job runs yet.)
 BUSY_STATUSES = {"pending", "downloading", "updating", "making_hot", "deleting"}
 
+# Bugs MEDIUM-1 (round 7): full status vocabulary — the ONLY values the
+# app ever writes: BUSY_STATUSES + the terminal "done"/"error". Records
+# carrying anything else in state.json (missing key, list/dict/int/
+# None, unknown string — hand-edited file) are healed to "error" at
+# load time by StateStore._load.
+KNOWN_STATUSES = BUSY_STATUSES | {"done", "error"}
+
 # Statuses in which files are actively being written — check-all skips
 # these (N4: derived from BUSY_STATUSES so the two lists cannot drift).
 MUTATING_STATUSES = BUSY_STATUSES - {"pending"}

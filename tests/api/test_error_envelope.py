@@ -6,7 +6,11 @@ HTTPException handler now re-renders every HTTPException as
 validation 422s keep FastAPI's built-in shape (framework-level, out of
 scope).
 """
+from fastapi.testclient import TestClient
+
 from hf_ui import state as state_mod
+from hf_ui import stats
+from hf_ui.server import app
 from hf_ui.sources.huggingface import HuggingFaceSource
 
 
@@ -37,3 +41,40 @@ def test_unhot_failure_uses_error_envelope(client, monkeypatch):
     assert "detail" not in body, \
         f"the legacy FastAPI {{'detail'}} envelope must be gone: {body}"
     assert "unhot failed" in body["error"], r.text
+
+
+def test_unhandled_exception_uses_error_envelope(monkeypatch):
+    """Round-7 Arch m-1: an unhandled (non-HTTPException) error used to
+    fall through to Starlette's ServerErrorMiddleware default — a
+    PLAIN-TEXT 'Internal Server Error' body that broke the single
+    {"error": ...} envelope (this pin fails on that old plain-text
+    response). Force a real route (check-updates -> stats.check_record)
+    to raise: the client gets 500 + {"error": "internal server error"}
+    (no internals leaked); the real traceback stays in the server log.
+
+    Note: starlette (1.10) routes an app-level Exception handler to the
+    ServerErrorMiddleware, which ALWAYS re-raises the exception after
+    sending the response ('allows test clients to optionally raise the
+    error within the test case') — so this test uses a local TestClient
+    with raise_server_exceptions=False to observe the response the
+    client actually receives (the shared `client` fixture would
+    re-raise the RuntimeError in-test)."""
+
+    def boom(record):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(stats, "check_record", boom)
+
+    state_mod.store().upsert(
+        state_mod.new_record(id="org--500", source="huggingface",
+                             name="org/500", repo_id="org/500",
+                             status="done"))
+
+    with TestClient(app, raise_server_exceptions=False) as c:
+        r = c.post("/api/models/org--500/check-updates")
+    assert r.status_code == 500, \
+        (f"Round-7 Arch m-1: expected the handled 500, got "
+         f"{r.status_code}: {r.text!r}")
+    body = r.json()
+    assert body == {"error": "internal server error"}, \
+        f"the envelope must be exactly {{'error': ...}}: {body}"

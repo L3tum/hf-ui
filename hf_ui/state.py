@@ -8,7 +8,7 @@ import tempfile
 import threading
 import time
 
-from .records import ModelRecord
+from .records import KNOWN_STATUSES, ModelRecord
 
 # R6-Arch-1: now_iso() moved to util.py (leaf clock utility, not a
 # persistence concern).
@@ -48,6 +48,45 @@ class StateStore:
                                 "state: models[%r] is not an object, "
                                 "dropping it from %s", mid, self.path)
                             del data["models"][mid]
+                        # RLock: re-enters on the load() call path (lock
+                        # already held), acquires on the __init__ path.
+                        with self._lock:
+                            self._save_locked()   # atomic healed write
+                    # Bugs MEDIUM-1 (round 7): a dict record whose
+                    # `status` is not a member of KNOWN_STATUSES (missing
+                    # key, a list/dict/int/None — unhashable values make
+                    # `rec.get("status") in BUSY_STATUSES` raise TypeError
+                    # at startup (reconcile.py / server.py busy guards),
+                    # so uvicorn never binds and `restart: unless-`
+                    # stopped turns it into an infinite Docker
+                    # crash-loop — or an unknown string) slips through
+                    # the non-dict heal above. Heal such records in
+                    # place to status="error" + a one-line explanation
+                    # and persist the cleaned file (this is the HEAL
+                    # path, NOT the corrupt-backup path) so the fix
+                    # sticks across restarts instead of re-bricking
+                    # every boot. Same malformed-state root cause
+                    # behind Perf P-1 (a bad `source`/`status` makes
+                    # size measurement re-fail on every poll).
+                    bad_status = [
+                        (mid, rec.get("status"))
+                        for mid, rec in data["models"].items()
+                        if not isinstance(rec.get("status"), str)
+                        or rec.get("status") not in KNOWN_STATUSES]
+                    if bad_status:
+                        for mid, bad in bad_status:
+                            log.warning(
+                                "state: models[%r] has malformed status "
+                                "%r in %s; set to 'error'",
+                                mid, bad, self.path)
+                            rec = data["models"][mid]
+                            rec["status"] = "error"
+                            # Always set it (the record was corrupt) —
+                            # a stale pre-existing `error` string would
+                            # otherwise describe a DIFFERENT failure.
+                            rec["error"] = (
+                                f"malformed status {bad!r} in state "
+                                f"file; set to 'error' at load time")
                         # RLock: re-enters on the load() call path (lock
                         # already held), acquires on the __init__ path.
                         with self._lock:

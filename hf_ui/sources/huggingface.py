@@ -129,7 +129,7 @@ class HuggingFaceSource(ModelSource):
 
     # -- resolution ------------------------------------------------------
 
-    def resolve(self, name, local_dir=None, include=None) -> dict:
+    def resolve(self, name) -> dict:
         """HF repo ids are case-insensitive, so ids are canonicalized
         (lowercased) at resolve time — otherwise 'Org/Repo' vs
         'org/repo' would derive two record ids + two distinct cache

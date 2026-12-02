@@ -1163,3 +1163,71 @@ def test_high2_missing_model_id_no_network(monkeypatch):
            "civitai_model_id": None, "files": []}
     out = stats.check_record(rec)
     assert out["update_available"] is None
+
+
+# ----------------- MEDIUM-2 (round 7): check_for_updates' NEVER-raises tail
+# Pre-round-7 ONLY the fetch phase was under `except Exception`; the
+# settle-on-first-check branch and the final _version_changed() call ran
+# OUTSIDE it, so a malformed payload or a corrupted record (hand-edited
+# state.json `files`) surfaced as a RAW Starlette 500 on
+# POST /api/models/{id}/check-updates instead of update_available=None.
+
+def _matching_latest_payload():
+    """Model payload whose latest (and only) version id matches the
+    recorded baseline, so the check reaches the file-diff comparison."""
+    return {"id": 42, "createdAt": "2024-01-01T00:00:00Z",
+            "modelVersions": [{"id": 8, "index": 2,
+                               "createdAt": "2024-05-12T00:00:00Z",
+                               "updatedAt": "2024-05-12T00:00:00Z",
+                               "files": []}]}
+
+
+def test_medium2_record_files_dict_settles_none(monkeypatch):
+    """MEDIUM-2 (round 7): `files` as a DICT (hand-edited state.json)
+    with a matching latest version id -> the file-diff comparison raises
+    inside the check path and must settle on update_available=None
+    (NEVER raise), with last_update_check stamped (the API outcome
+    succeeded)."""
+    src = CivitaiSource("https://civitai.com")
+    monkeypatch.setattr(src, "_fetch_model",
+                        lambda mid: _matching_latest_payload())
+    rec = {"id": "civitai-42-med2", "source": "civitai.com",
+           "civitai_model_id": 42, "civitai_version_id": 8,
+           "files": {"not": "a list"}}
+    src.check_for_updates(rec)   # must not raise
+    assert rec["update_available"] is None
+    assert rec.get("last_update_check"), \
+        "MEDIUM-2: successful API outcome -> the throttle stamp is present"
+
+
+def test_medium2_record_files_list_of_strings_settles_none(monkeypatch):
+    """MEDIUM-2 (round 7): `files` as a list of NON-dicts (["a-string"])
+    -> same settle semantics as the dict case."""
+    src = CivitaiSource("https://civitai.com")
+    monkeypatch.setattr(src, "_fetch_model",
+                        lambda mid: _matching_latest_payload())
+    rec = {"id": "civitai-42-med2b", "source": "civitai.com",
+           "civitai_model_id": 42, "civitai_version_id": 8,
+           "files": ["a-string"]}
+    src.check_for_updates(rec)   # must not raise
+    assert rec["update_available"] is None
+    assert rec.get("last_update_check"), \
+        "MEDIUM-2: successful API outcome -> the throttle stamp is present"
+
+
+# --------------------------- resolve() URL-input branch (Tests M4, round 7)
+def test_resolve_url_form_input_extracts_model_id(monkeypatch):
+    """Tests M4 (round 7): the documented URL-input branch (_URL_RE on
+    https://civitai.com/models/123) was never exercised before —
+    _fetch_model receives 123 and the meta dict carries
+    civitai_model_id + name + the slugified civitai_dir."""
+    src = CivitaiSource("https://civitai.com")
+    fetched: list = []
+    monkeypatch.setattr(
+        src, "_fetch_model",
+        lambda mid: fetched.append(mid) or {"id": 123, "name": "Some Model"})
+    out = src.resolve("https://civitai.com/models/123")
+    assert fetched == [123], "the URL's model id must reach _fetch_model"
+    assert out["civitai_model_id"] == 123
+    assert out["name"] == "Some Model"
+    assert out["civitai_dir"] == "123-some-model"

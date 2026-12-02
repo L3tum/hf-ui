@@ -46,8 +46,17 @@ LAN.
   `$HOT_MODEL_ROOT`) and the state record.
 - **Torrent**: registered as a source but **planned, not implemented**
   (the UI lists "Torrent (planned)" disabled; `POST /api/models` with
-  `source: "torrent"` returns 400). See `hf_ui/sources/torrent.py` for the
-  planned approach (aria2c daemon RPC / libtorrent).
+  `source: "torrent"` returns 400). Planned approach:
+  - run an aria2c daemon (or libtorrent) inside the container, driven
+    via its JSON-RPC HTTP interface;
+  - UI input: a .torrent file URL (or the base64 of the .torrent body);
+  - piece-hash verification is done by aria2/libtorrent itself, and the
+    files are recorded in the same state-record shape the other sources
+    use, so make-hot / delete fit the existing protocol;
+  - `check_for_updates` must be overridden — torrent records have no
+    remote to poll;
+  - files land in `$MODEL_ROOT/torrents/<slug>/`; make-hot copies them
+    to `$HOT_MODEL_ROOT/torrents/<slug>/`.
 
 ## Building the image
 
@@ -221,7 +230,8 @@ by hand; records carry `source`, `repo_id` / `civitai_model_id`,
   `--build-arg HFUI_UID=<your uid>` if yours differs.
 - `record_size()` reports **cold/managed bytes only**; the hot copy size is
   `hot_size_bytes` (the UI shows `+ N hot`).
-- Torrent support is a planned slot-in (see `hf_ui/sources/torrent.py`).
+- Torrent support is a planned slot-in (see the **Torrent** feature
+  bullet above).
 - `fastapi`/`starlette` are pinned (`requirements.txt`) to versions that
   fix the HTTP request-smuggling / auth-bypass advisory (CVE-2026-48710,
   needing `starlette >=1.0.1`). `starlette` is pinned explicitly so a

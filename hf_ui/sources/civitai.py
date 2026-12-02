@@ -368,7 +368,7 @@ class CivitaiSource(ModelSource):
 
     # -- resolution ----------------------------------------------------------
 
-    def resolve(self, name, local_dir=None, include=None) -> dict:
+    def resolve(self, name) -> dict:
         name = (name or "").strip()
         m = _URL_RE.match(name)
         if m or name.isdigit():
@@ -440,10 +440,6 @@ class CivitaiSource(ModelSource):
         """Public wrapper for _latest_version (route layer uses this — Arch M4)."""
         return self._latest_version(model)
 
-    def version_files(self, version: dict) -> list[dict]:
-        """Public wrapper for _version_files (route layer uses this — Arch M4)."""
-        return self._version_files(version)
-
     def version_files_as_records(self, version: dict) -> list[dict]:
         """Public wrapper for the module-level version_files_as_records
         (route layer uses this — Arch M4 / R6-S1)."""
@@ -484,7 +480,12 @@ class CivitaiSource(ModelSource):
                                         version updatedAt; any change -> True
 
         Mutates `record` in place and NEVER raises; stamps
-        last_update_check on every successful API outcome.
+        last_update_check on every successful API outcome. MEDIUM-2
+        (round 7): the entire post-guard body — fetch through the final
+        version diff — now runs under the single `except Exception`, so
+        a malformed remote payload or a corrupted local record (e.g.
+        `files` as a dict) settles on update_available=None instead of
+        leaking a raw 500 out of the check-updates route.
         """
         model_id = record.get("civitai_model_id")
         if not model_id:
@@ -494,38 +495,47 @@ class CivitaiSource(ModelSource):
             model = self._fetch_model(model_id)
             latest = self._latest_version(model)
             latest_id = latest["id"]
+            # Every successful API outcome stamps the throttle window (a
+            # failed check must not silence it). MEDIUM-2 (round 7): the
+            # stamp moved INSIDE the try after the fetch phase — a
+            # failed API call still raises before the stamp, but a
+            # local-compare failure after a successful fetch now settles
+            # on None WITH the stamp (previously it escaped as a raw
+            # 500 outside the try).
+            record["last_update_check"] = now_iso()   # R6-Arch-1: util clock
+            recorded = record.get("civitai_version_id")
+            if not recorded:
+                # Settle on first check: an unresolved record (e.g. an
+                # import whose metadata fetch failed) adopts the latest
+                # version as its baseline — the "settles on the first
+                # update check" promise imports make is now actually
+                # true.
+                # R6-S1: shared stamp trio + files-record builder (was
+                # triplicated / duplicated vs start_download + the import
+                # route).
+                record.update(self.version_meta_stamps(model, latest))
+                record["files"] = version_files_as_records(latest)
+                record["update_available"] = False
+                return
+            if latest_id != recorded:
+                # NEW RELEASE: a new version id is the normal "new
+                # release" case — the recorded bytes are still valid,
+                # so leave files alone and just flag the badge.
+                record["update_available"] = True
+                return
+            record["update_available"] = self._version_changed(record, latest)
         except Exception as e:  # The check path never raises (contract:
             # check_one runs on the request path and _job_check_all
             # isolates per record) — HEAD's _check_civitai caught broad
             # Exception; a malformed payload (e.g. a version dict
             # missing "id") must read as "unknown", not a 500.
+            # MEDIUM-2 (round 7): the settle/diff tail now runs under
+            # this same handler, so a corrupted local record (e.g.
+            # `files` as a dict) also settles on None, never 500.
             log.warning("civitai model %s: update check failed: %s",
                         model_id, e)
             record["update_available"] = None
             return
-        # Every successful API outcome stamps the throttle window (a
-        # failed check must not silence it).
-        record["last_update_check"] = now_iso()   # R6-Arch-1: util clock
-        recorded = record.get("civitai_version_id")
-        if not recorded:
-            # Settle on first check: an unresolved record (e.g. an import
-            # whose metadata fetch failed) adopts the latest version as
-            # its baseline — the "settles on the first update check"
-            # promise imports make is now actually true.
-            # R6-S1: shared stamp trio + files-record builder (was
-            # triplicated / duplicated vs start_download + the import
-            # route).
-            record.update(self.version_meta_stamps(model, latest))
-            record["files"] = version_files_as_records(latest)
-            record["update_available"] = False
-            return
-        if latest_id != recorded:
-            # NEW RELEASE: a new version id is the normal "new release"
-            # case — the recorded bytes are still valid, so leave files
-            # alone and just flag the badge.
-            record["update_available"] = True
-            return
-        record["update_available"] = self._version_changed(record, latest)
 
     def _version_changed(self, record: dict, version: dict) -> bool:
         """True when the remote `version` payload differs from what the

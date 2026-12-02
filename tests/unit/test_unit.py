@@ -117,7 +117,8 @@ def test_iso_value_handles_datetime_and_none():
     dt = datetime(2024, 1, 2, 3, 4, 5, tzinfo=timezone.utc)
     assert "2024-01-02" in iso_value(dt)
     assert iso_value(None) is None
-    assert iso_value("plain") == "plain"
+    # S2 (round 7): the `iso_value("plain") == "plain"` pin went away with
+    # the unreachable str(v) branch — callers pass datetimes only.
 
 
 def test_civitai_record_size_is_cold_only():
