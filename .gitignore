@@ -8,3 +8,6 @@ __pycache__/
 .venv/
 venv/
 .coverage
+# R11-LintM1: scratch dir for scripts/lint-js.mjs's extracted script
+.lint-tmp/
+node_modules/

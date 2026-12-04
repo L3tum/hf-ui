@@ -12,6 +12,9 @@ class ModelRecord(TypedDict, total=False):
     repo_id: str | None
     civitai_model_id: int | None
     civitai_version_id: int | None
+    # On-disk Civitai model dir name (under the cold/hot civitai roots),
+    # set by resolve()/import for Civitai records; None for HF records.
+    civitai_dir: str | None
     local_dir: str | None
     include: list[str] | None
     files: list[dict]

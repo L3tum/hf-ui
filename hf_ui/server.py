@@ -11,7 +11,7 @@ from urllib.parse import urlsplit
 
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse, JSONResponse
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 from . import config, jobs, stats
 from . import state as state_mod
@@ -235,6 +235,24 @@ async def _csrf_origin_middleware(request, call_next):
         if origin:
             try:
                 o = urlsplit(origin)
+                # R11-SecL1: fail closed on origins the host:port
+                # comparison below can never validate explicitly:
+                # a SCHEMELESS origin ("//testserver" — urlsplit leaves
+                # scheme == "") and an EXPLICIT port 0 ("http://host:0";
+                # urlsplit's port is 0, not None, and `0 or default`
+                # below would normalize it to 80/443) both slipped past
+                # the port-mismatch logic and compared as host-only
+                # matches. urlsplit('http://host').port is None, so the
+                # `is not None and == 0` test fires only for an
+                # explicitly written port 0.
+                if o.scheme not in ("http", "https") or \
+                        (o.port is not None and o.port == 0):
+                    log.warning("csrf origin mismatch (malformed origin): %r",
+                                origin)
+                    return JSONResponse(
+                        status_code=403,
+                        content={"error": "cross-origin mutating request rejected"},
+                    )
                 # Both sides may omit a default port (Starlette URL.port is
                 # None for implicit ports) — normalize before comparing.
                 o_port = o.port or (443 if o.scheme == "https" else 80)
@@ -429,8 +447,11 @@ def health():
 
 class AddModelRequest(BaseModel):
     source: str
-    name: str | None = None
-    local_dir: str | None = None
+    # R11-SecL4: explicit length caps document intent + fail earlier
+    # with a pydantic 422 (the 1 MB body cap already bounds these in
+    # practice; the caps make the per-field contract visible).
+    name: str | None = Field(default=None, max_length=256)
+    local_dir: str | None = Field(default=None, max_length=1024)
     # Comma-separated file patterns (the only form the UI / API users send;
     # the list form was unused and undocumented — removed, Ponytail S2).
     include: str | None = None
@@ -438,9 +459,10 @@ class AddModelRequest(BaseModel):
 
 @app.post("/api/models", status_code=202)
 def add_model(req: AddModelRequest):
-    if req.source == "torrent":
-        return JSONResponse(status_code=400,
-                            content={"error": "torrent support is planned, not yet implemented"})
+    # R11-PonytailD4-API: the torrent special-case ('planned, not yet
+    # implemented') is gone — source="torrent" is not a registered
+    # source id, so it falls into the generic unknown-source 400 below
+    # like any other unregistered id (single rejection path).
     if req.source not in SOURCES:
         return JSONResponse(status_code=400, content={"error": f"unknown source: {req.source}"})
     src = SOURCES[req.source]
@@ -453,6 +475,16 @@ def add_model(req: AddModelRequest):
     # applies no sandboxing to local_dir, and the remote repo controls file
     # names + content, so only paths inside the managed roots are allowed.
     local_dir = (req.local_dir or "").strip() or None
+    # R11-BugsL3: a local_dir sent with a non-Hugging-Face source was
+    # silently ignored (CivitaiSource.start_download never reads
+    # local_dir) — the record would track a model whose files land in
+    # $CIVITAI_DIR_COLD, not where the client pointed. Refuse with 400
+    # instead of ignoring (before any remote lookup, so this path is
+    # fully offline).
+    if local_dir is not None and req.source != "huggingface":
+        return JSONResponse(
+            status_code=400,
+            content={"error": "local_dir is only supported for Hugging Face models"})
     if local_dir and not is_safe_model_path(local_dir):
         return JSONResponse(
             status_code=400,
@@ -521,9 +553,16 @@ def add_model(req: AddModelRequest):
     # records for same source + civitai_model_id — one full deepcopy
     # pass over st.models(), fine at LAN scale (the same cost
     # list_models pays on every poll).
+    # R11-BugsI1: "same source" is now "ANY Civitai host" (CIVITAI_BASES,
+    # the registry in sources/base.py) instead of the exact request
+    # source — the same civitai_model_id added via civitai.red while
+    # already tracked under civitai.com (and vice versa) is the SAME
+    # remote model and must be a 409, not a second download under a
+    # second record id. (HF records are never in CIVITAI_BASES, so the
+    # scan's behavior for them is unchanged.)
     if meta.get("civitai_model_id") is not None:
         for rec in st.models().values():
-            if (rec.get("source") == req.source
+            if (rec.get("source") in CIVITAI_BASES
                     and rec.get("civitai_model_id") == meta["civitai_model_id"]):
                 return JSONResponse(
                     status_code=409,

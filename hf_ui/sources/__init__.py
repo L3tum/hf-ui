@@ -3,11 +3,8 @@ from .base import CIVITAI_BASES, ModelSource
 from .civitai import CivitaiSource
 from .huggingface import HuggingFaceSource
 
-# R6-D2: intentionally no "torrent" entry — the add route 400s for
-# source="torrent" (planned) before any registry lookup, so the entry was
-# unreachable. The planned approach now lives in the README's Torrent
-# feature bullet (the former sources/torrent.py was deleted in round 7 —
-# Ponytail D2), keeping the slot documented but unregistered.
+# R11-PonytailD4: source ids are registered here only when implemented;
+# an unregistered id gets the add route's generic "unknown source" 400.
 SOURCES = {
     "huggingface": HuggingFaceSource(),
     "civitai.com": CivitaiSource(CIVITAI_BASES["civitai.com"]),

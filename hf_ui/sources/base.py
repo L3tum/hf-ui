@@ -29,7 +29,7 @@ def is_safe_model_path(path: str) -> bool:
 
 
 class ModelSource:
-    """A model source (huggingface / civitai.<domain> / torrent).
+    """A model source (huggingface / civitai.<domain>).
 
     Job-function contract (called from server.py job wrappers):
       - start_download(record): mutate `record` in place; set status="done"
@@ -42,7 +42,7 @@ class ModelSource:
     called by stats.check_record from the server side; it mutates
     `record` in place (update_available / last_update_check / ...) and
     NEVER raises — remote failures settle update_available=None. The
-    base default is a no-op for sources without remote state (torrent);
+    base default is a no-op for sources without remote state;
     subclasses with remote state override.
     Persistence contract (Arch M3): the caller does NOT upsert the whole
     mutated record (that would clobber field updates written concurrently
@@ -80,9 +80,9 @@ class ModelSource:
 
     def check_for_updates(self, record: ModelRecord):
         # Arch Major 1/3: no remote update semantics by default — sources
-        # without remote state (torrent) inherit this no-op; the HF and
-        # Civitai sources override. Mutates `record` in place, never
-        # raises (see the class docstring contract).
+        # without remote state inherit this no-op; the HF and Civitai
+        # sources override. Mutates `record` in place, never raises
+        # (see the class docstring contract).
         pass
 
     def make_hot(self, record: ModelRecord):

@@ -33,13 +33,25 @@ class StateStore:
                     data = json.load(f)
                 if isinstance(data, dict) and isinstance(data.get("models"), dict):
                     self._data = data
-                    # Bugs MEDIUM-1: non-object entries in `models` (None /
-                    # strings / numbers / nested lists) used to survive
-                    # load and then make models() raise TypeError at
-                    # startup (dict(None) etc.). Drop them here — this is
-                    # the heal path, NOT the corrupt-backup path — and
-                    # persist the cleaned file so the fix sticks across
-                    # restarts instead of repeating every boot.
+                    # R11-PonytailS1: ONE heal pass + ONE write. The
+                    # three healings below (drop non-dict entries, heal
+                    # malformed status -> error, adopt the store key as
+                    # the id for records missing 'id') used to each
+                    # call the fsync'd atomic write right after their
+                    # own pass — one corrupt file triggered up to
+                    # THREE redundant writes. They now compute all
+                    # their fixes first and persist ONCE if anything
+                    # changed (the "persist the healed file" semantics:
+                    # the fix sticks across restarts instead of
+                    # repeating every boot). Warning messages and
+                    # per-heal behavior are unchanged.
+                    #
+                    # Bugs MEDIUM-1: non-object entries in `models`
+                    # (None / strings / numbers / nested lists) used to
+                    # survive load and then make models() raise
+                    # TypeError at startup (dict(None) etc.). Drop them
+                    # here — this is the heal path, NOT the
+                    # corrupt-backup path.
                     bad = [mid for mid, rec in data["models"].items()
                            if not isinstance(rec, dict)]
                     if bad:
@@ -48,10 +60,6 @@ class StateStore:
                                 "state: models[%r] is not an object, "
                                 "dropping it from %s", mid, self.path)
                             del data["models"][mid]
-                        # RLock: re-enters on the load() call path (lock
-                        # already held), acquires on the __init__ path.
-                        with self._lock:
-                            self._save_locked()   # atomic healed write
                     # Bugs MEDIUM-1 (round 7): a dict record whose
                     # `status` is not a member of KNOWN_STATUSES (missing
                     # key, a list/dict/int/None — unhashable values make
@@ -87,10 +95,6 @@ class StateStore:
                             rec["error"] = (
                                 f"malformed status {bad!r} in state "
                                 f"file; set to 'error' at load time")
-                        # RLock: re-enters on the load() call path (lock
-                        # already held), acquires on the __init__ path.
-                        with self._lock:
-                            self._save_locked()   # atomic healed write
                     # Security L-1 / Bugs LOW-1: a record MISSING its
                     # `id` field (absent or empty) used to reach
                     # stats.check_record's `st.update(record["id"],
@@ -112,6 +116,10 @@ class StateStore:
                                 "field in %s; adopting the store key",
                                 mid, self.path)
                             data["models"][mid]["id"] = mid
+                    # R11-PonytailS1: the single healed write for the
+                    # whole pass — fires only when at least one
+                    # healing occurred above.
+                    if bad or bad_status or no_id:
                         # RLock: re-enters on the load() call path (lock
                         # already held), acquires on the __init__ path.
                         with self._lock:
@@ -236,7 +244,17 @@ _store = None
 
 
 def store() -> StateStore:
-    """Lazy singleton built from config.STATE_FILE."""
+    """Lazy singleton built from config.STATE_FILE.
+
+    R11-ArchM1 (round-11 decision, recorded): this singleton is the
+    app's DELIBERATE single-instance seam — workflows, server, stats,
+    sources/huggingface and sources/civitai all call state.store()
+    directly, and that is intentional, not technical debt to remove.
+    There is deliberately NO file lock around the state file: the
+    single-process assumption is documented in docs/SECURITY.md
+    (Arch m13), so StateStore's in-process RLock is the whole
+    concurrency story.
+    """
     global _store
     if _store is None:
         from . import config
@@ -254,6 +272,11 @@ def new_record(**fields) -> ModelRecord:
         "repo_id": None,
         "civitai_model_id": None,
         "civitai_version_id": None,
+        # R11-PonytailS2: civitai_dir is read all over (workflows.py,
+        # sources/civitai.py) but used to be absent from BOTH the
+        # ModelRecord TypedDict and this default dict — the record
+        # schema was drifting from reality. None for HF records.
+        "civitai_dir": None,
         "local_dir": None,
         "include": None,
         "files": [],

@@ -61,10 +61,11 @@ const {
   pickPollIntervalMs, filterModels, buildDeleteItems,
   POLL_ACTIVE_MS, POLL_IDLE_MS,
   AUTH_MAX_PROMPTS, authNextAction, buildBasicAuthHeader,
+  pollAccepts,
 } = new Function(
   block + "\nreturn { esc, humanSize, fmtDate, srcBadge, nameLink, rowHtml, discItemHtml, "
         + "pickPollIntervalMs, filterModels, buildDeleteItems, POLL_ACTIVE_MS, POLL_IDLE_MS, "
-        + "AUTH_MAX_PROMPTS, authNextAction, buildBasicAuthHeader };",
+        + "AUTH_MAX_PROMPTS, authNextAction, buildBasicAuthHeader, pollAccepts };",
 )();
 
 // ---------------------------------------------------------------- esc()
@@ -374,4 +375,50 @@ test("R8-SecF3: buildBasicAuthHeader('', '') === 'Basic ' + btoa(':') (degenerat
 
 test("R8-SecF3: buildBasicAuthHeader('bad', 'pw€') === null (€ is U+20AC, outside Latin-1 -> btoa throws)", () => {
   assert.equal(buildBasicAuthHeader("bad", "pw€"), null);
+});
+
+// --------------------------------------------------------------- R11-M1
+// R11-M1 (round-11 Bugs M-1): refresh() used to commit whatever body
+// the /api/models poll returned to lastData without checking the HTTP
+// status. In Basic-auth mode a 401 poll delivers body
+// {"error":"authentication required"} (truthy!), which then broke
+// render() (lastData.models.filter -> TypeError, swallowed by
+// refresh()'s catch{}), freezing the UI on stale data with no
+// self-heal path while the 401 persisted. pollAccepts() is the
+// extracted pure decision: accept ONLY an HTTP 200 whose body
+// carries a `models` array.
+
+test("R11-M1: pollAccepts — 200 + {models, discovered} -> accepted", () => {
+  assert.equal(
+    pollAccepts({ status: 200, body: { models: [{ id: "m1" }], discovered: [] } }),
+    true,
+  );
+});
+
+test("R11-M1: pollAccepts — 401 + error envelope (the M-1 bug) -> rejected", () => {
+  assert.equal(
+    pollAccepts({ status: 401, body: { error: "authentication required" } }),
+    false,
+  );
+});
+
+test("R11-M1: pollAccepts — status 0 + body null (fetch rejected) -> rejected", () => {
+  assert.equal(pollAccepts({ status: 0, body: null }), false);
+});
+
+test("R11-M1: pollAccepts — 200 + body null (non-JSON response) -> rejected", () => {
+  assert.equal(pollAccepts({ status: 200, body: null }), false);
+});
+
+test("R11-M1: pollAccepts — 200 + error-envelope body (no models array) -> rejected", () => {
+  assert.equal(
+    pollAccepts({ status: 200, body: { error: "something went wrong" } }),
+    false,
+  );
+  // models present but NOT an array is also a rejection (render() would
+  // throw on .filter).
+  assert.equal(
+    pollAccepts({ status: 200, body: { models: "not-an-array" } }),
+    false,
+  );
 });

@@ -677,18 +677,37 @@ class CivitaiSource(ModelSource):
         # *.part / *.part.meta leftovers from a failed download used to
         # count the dir as non-empty, then the ignore-filter copied nothing
         # and the job settled status=done + hot=True on an EMPTY hot dir.
+        # R11-BugsL2: recorded = the record's completed file names
+        # (files[].name is the on-disk name start_download writes); an
+        # entry is usable when it is a recorded completed file (a remote
+        # file legitimately named *.part survives verbatim — R10-H2
+        # semantics) OR it is not a temp-file suffix at all.
+        recorded = {f.get("name") for f in (record.get("files") or [])}
         usable = [e for e in os.listdir(cold)
-                  if not e.endswith(".part") and not e.endswith(".part.meta")]
+                  if e in recorded
+                  or (not e.endswith(".part") and not e.endswith(".part.meta"))]
         if not usable:
             raise RuntimeError(
                 f"cold civitai dir has no completed files "
                 f"(only *.part leftovers from a failed download): {cold}")
         os.makedirs(os.path.dirname(hot), exist_ok=True)
+
+        def _ignore_unrecorded_part_junk(_dir, names):
+            # R11-BugsL2: copytree ignore callable (ignore(dir, names)
+            # -> list) — skip only .part / .part.meta-suffixed names NOT
+            # in `recorded` (ignore_patterns("*.part") used to exclude
+            # a recorded file legitimately named e.g.
+            # weights.bin.part from the hot copy unconditionally).
+            return [n for n in names
+                    if n not in recorded
+                    and (n.endswith(".part") or n.endswith(".part.meta"))]
+
         # F8: failed downloads leave *.part / *.part.meta junk in the
         # cold dir and nothing ever cleans the hot side — keep it out of
-        # the hot copy.
+        # the hot copy (R11-BugsL2: except when it is a recorded
+        # completed file legitimately named that way).
         shutil.copytree(cold, hot, dirs_exist_ok=True,
-                        ignore=shutil.ignore_patterns("*.part", "*.part.meta"))
+                        ignore=_ignore_unrecorded_part_junk)
         # R8-F1: copytree overwrites but never DELETES hot-only files —
         # after a version rename (v1.bin -> v2.bin) the stale-version file
         # would keep serving out of the hot dir while the record says

@@ -3,8 +3,13 @@
 # Same shape as doc-worker's .github/workflows/docker.yaml, adapted for
 # hf-ui:
 #   - `test` gates every push/PR (offline suite: pytest + ruff, no network
-#     and no system libraries needed — the app's deps are pure Python).
-#   - `should-push` reports true only for `release: published` events.
+#     and no system libraries needed — the app's deps are pure Python) and
+#     reports `should_push` (true only for `release: published` events) —
+#     R11-PonytailD1: that used to be a standalone 15-line `should-push`
+#     job existing solely to feed publish's PUSH input; a job-level
+#     output on the job publish must wait for anyway carries the same
+#     information with no extra job (and no `needs.*` in any `if:` —
+#     only `with:` references it, so Forgejo issue #14684 is moot).
 #   - `publish` uses the shared l3tum/reusable-workflows publish-forgejo.yml:
 #     on push/PR it builds the image WITHOUT pushing (build gate); on a
 #     published release it tags from the release tag name, pushes it plus
@@ -39,7 +44,22 @@ jobs:
   test:
     name: Test
     runs-on: ubuntu-latest
+    outputs:
+      # R11-PonytailD1: the PUSH flag for publish (formerly the
+      # should-push job's sole output) — true only for
+      # `release: published` events.
+      should_push: ${{ steps.push_check.outputs.should_push }}
     steps:
+      - id: push_check
+        run: |
+          if [ "${{github.event_name}}" = "release" ] && [ "${{github.event.action}}" = "published" ]; then
+            echo "should_push=true"
+            echo "should_push=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "should_push=false"
+            echo "should_push=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
 
       - name: Set up Python
@@ -83,6 +103,16 @@ jobs:
       - name: Frontend helper pins (node --test)
         run: node --test "tests/frontend/*.test.mjs"
 
+      # R11-LintM1 (Lint M1): eslint gate over the inline <script> in
+      # index.html (eslint.config.mjs + scripts/lint-js.mjs; the script
+      # is extracted to .lint-tmp/, which is gitignored).
+      # ubuntu-latest ships Node preinstalled (same as the node --test
+      # step above), so no setup-node action is needed.
+      - name: Lint frontend JS (eslint)
+        run: |
+          npm install --no-audit --no-fund
+          npm run lint:js
+
   docker-image:
     name: Build and smoke-run the Docker image
     runs-on: ubuntu-latest
@@ -120,28 +150,16 @@ jobs:
         if: always()
         run: docker rm -f hfui-ci || true
 
-  should-push:
-    runs-on: ubuntu-latest
-    outputs:
-      should_push: ${{ steps.push_check.outputs.should_push }}
-    steps:
-      - id: push_check
-        run: |
-          if [ "${{github.event_name}}" = "release" ] && [ "${{github.event.action}}" = "published" ]; then
-            echo "should_push=true"
-            echo "should_push=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "should_push=false"
-            echo "should_push=false" >> "$GITHUB_OUTPUT"
-          fi
-
   # Image name defaults to the lower-cased repo name: l3tum/hf-ui.
   # Tag on release = the release's tag name (e.g. v1.2.0); PUSH_LATEST
   # defaults to true. On non-release runs PUSH=false → build-only gate.
   # docker-image gates this too: S-2 ensures the image builds + boots
   # on every push/PR regardless of server.
   publish:
-    needs: [test, should-push, docker-image]
+    # R11-PonytailD1: should-push folded into test's outputs — the job
+    # list is [test, docker-image] + publish (the PUSH input now reads
+    # needs.test.outputs).
+    needs: [test, docker-image]
     if: success() && github.server_url != 'https://github.com'
     # Security M-NEW-1 (round 7): SHA-pinned (was @main: any push to the
     # workflow repo would change what CI runs on release builds, and the
@@ -149,6 +167,6 @@ jobs:
     # release, like the checkout/setup-python pins above.
     uses: l3tum/reusable-workflows/.github/workflows/publish-forgejo.yml@8b730606a67c0392e8952fa9122e82cc4f90c724
     with:
-      PUSH: ${{ needs.should-push.outputs.should_push }}
+      PUSH: ${{ needs.test.outputs.should_push }}
     secrets:
       PACKAGE_TOKEN: ${{ secrets.PACKAGE_TOKEN }}

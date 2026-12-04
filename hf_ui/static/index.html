@@ -182,7 +182,6 @@
         <option value="huggingface">Hugging Face</option>
         <option value="civitai.com">Civitai (civitai.com)</option>
         <option value="civitai.red">Civitai Red (civitai.red)</option>
-        <option value="torrent" disabled>Torrent (planned)</option>
       </select>
       <input id="add-name" placeholder="Paste a model name, org/repo, or Civitai URL">
       <input id="add-dir" placeholder="destination dir (HF local_dir, optional)">
@@ -404,6 +403,19 @@ function buildBasicAuthHeader(user, pass) {
     return null;
   }
 }
+// R11-M1 (Bugs M-1): whether a /api/models poll response may be
+// committed to lastData. Accepts ONLY an HTTP 200 whose body carries
+// a `models` array. Before this, refresh() committed whatever body
+// the poll returned: in Basic-auth mode a 401 poll delivers
+// {"error":"authentication required"} (truthy!), which landed in
+// lastData and made render() throw on lastData.models.filter(...) —
+// swallowed by refresh()'s catch{}, freezing the UI on stale data
+// with no self-heal path while the 401 persisted. Pure (reads only
+// its argument), so the node --test suite pins it.
+function pollAccepts(resp) {
+  return !!resp && resp.status === 200 && resp.body != null
+    && Array.isArray(resp.body.models);
+}
 /* hf-ui:end-pure-helpers */
 function toast(msg, isErr) {
   const t = $("toast");
@@ -509,8 +521,16 @@ async function refresh() {
   if (refreshing) return;
   refreshing = true;
   try {
-    const data = (await api("/api/models")).body;
-    if (!data) return;
+    // R11-M1 (Bugs M-1): accept the poll payload only when
+    // pollAccepts() says so (HTTP 200 + a `models` array on the body).
+    // On rejection (401 auth-required envelope, fetch failure ->
+    // status 0, non-JSON body) we return WITHOUT touching lastData or
+    // lastRenderKey, so a later healthy poll still differs from
+    // lastRenderKey and re-renders — the UI self-heals instead of
+    // freezing on stale data.
+    const resp = await api("/api/models");
+    if (!pollAccepts(resp)) return;
+    const data = resp.body;
     // Skip the re-render entirely when nothing changed (perf: the table used
     // to be fully re-written every 5 s even for an idle library).
     const key = JSON.stringify(data);
@@ -525,9 +545,9 @@ async function refresh() {
     // decision is pickPollIntervalMs() in the marked block.
     pollMs = pickPollIntervalMs(changed);
   } catch {
-    // R8-Archm4: fetch rejections are handled by api() now (error toast
-    // + status 0 -> the !data bail above); this only guards other
-    // errors. Keep old data either way.
+    // R8-Archm4: fetch rejections are handled by api() now (error
+    // toast + status 0 -> the pollAccepts() bail above); this only
+    // guards other errors. Keep old data either way.
   }
   finally {
     refreshing = false;
@@ -554,7 +574,13 @@ function render() {
 async function addModel() {
   const source = $("add-source").value;
   const name = $("add-name").value.trim();
-  const local_dir = $("add-dir").value.trim() || null;
+  // R11-BugsL3-UI (Bugs L-3): Civitai's start_download() never reads
+  // local_dir, so send null for any non-HF source even if #add-dir
+  // still held a value — double gate: the input is hidden for those
+  // sources, and the API now 400s a Civitai local_dir as well.
+  const local_dir = source === "huggingface"
+    ? ($("add-dir").value.trim() || null)
+    : null;
   const include = $("add-include").value.trim() || null;
   if (!name) { toast("Enter a model name / org-repo / URL", true); return; }
   $("add-btn").disabled = true;
@@ -662,7 +688,9 @@ document.addEventListener("click", async (e) => {
     case "delete":   askDelete(id); break;
     case "import-disc": {
       let payload;
-      try { payload = JSON.parse(el.dataset.body); } catch (err) { payload = null; }
+      // R11-LintM1: optional catch binding (the binding was never
+      // referenced; lint's no-unused-vars). Behavior unchanged.
+      try { payload = JSON.parse(el.dataset.body); } catch { payload = null; }
       if (payload) await importDisc(payload);
       break;
     }
@@ -700,6 +728,15 @@ async function importDisc(body) {
 }
 
 // --------------------------------------------------------------- wiring
+// R11-BugsL3-UI (Bugs L-3): hide #add-dir when the selected source is
+// a Civitai site (value starts with "civitai") — Civitai's
+// start_download() never reads local_dir, so offering the input there
+// advertised a placement request the server silently ignored.
+function syncAddDirVisibility() {
+  $("add-dir").hidden = $("add-source").value.startsWith("civitai");
+}
+$("add-source").addEventListener("change", syncAddDirVisibility);
+syncAddDirVisibility();
 $("add-btn").onclick = addModel;
 $("add-name").addEventListener("keydown", (e) => { if (e.key === "Enter") addModel(); });
 $("cand-confirm").onclick = confirmCand;

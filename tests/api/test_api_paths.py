@@ -64,9 +64,14 @@ def test_add_model_unknown_source_400(client):
     assert "unknown source" in r.json()["error"]
 
 
-def test_add_model_planned_source_400(client):
+def test_add_model_torrent_is_generic_unknown_source_400(client):
+    """R11-PonytailD4-API: the torrent special-case ('planned, not yet
+    implemented') is gone from add_model() — source="torrent" is not a
+    registered source id, so it gets the GENERIC unknown-source 400
+    like any other unregistered id (single rejection path)."""
     r = client.post("/api/models", json={"source": "torrent", "name": "x"})
     assert r.status_code == 400
+    assert r.json()["error"] == "unknown source: torrent"
 
 
 def test_add_model_reserved_subpath_400(client):

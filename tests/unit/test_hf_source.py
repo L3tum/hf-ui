@@ -332,11 +332,14 @@ def test_hf_start_delete_removes_existing_local_dir_and_cold_cache():
 
 
 # -------------------------------------------------------------------- record_size
-def test_hf_repo_size_missing_snapshot_dir_is_zero():
-    """Perf M-1 precondition: an un-downloaded repo must measure 0 (and be
-    persistable), not re-walk on every poll via a None size."""
+def test_hf_repo_size_falsy_head_is_unmeasurable():
+    """R11-BugsL4 (supersedes 'missing snapshot dir is zero'): a FALSY
+    head_commit is 'unmeasurable' -> None (the documented contract of
+    stats.record_size(): 'returns None -- not 0 -- when the size cannot
+    be measured'), not a fake measured 0 that would be persisted and
+    stop every future re-walk."""
     # R6-D1: call the canonical location directly, not the stats.* alias.
-    assert hf_repo_size(config.HF_HOME_COLD, "org/never-downloaded", None) == 0
+    assert hf_repo_size(config.HF_HOME_COLD, "org/never-downloaded", None) is None
 
 
 # --------------------------------------------------------------------- R6-B2

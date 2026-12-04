@@ -39,6 +39,12 @@ accepted by design; everything else was hardened.
   managed root AND away from hf-ui's reserved infrastructure dirs
   (L-NEW-2 / R8-ArchM2), so such a name can no longer reach the state
   dir.
+- **No automatic retry of failed or interrupted jobs (Arch L-7).** The
+  app never re-runs a job on its own: a failed or interrupted download
+  settles to `status='error'` — startup reconciliation settles
+  interrupted jobs to `error` rather than re-running them (Stuck jobs /
+  CRIT-2, under Hardened) — and the operator retries manually (DELETE /
+  update / re-add).
 
 ## Hardened (previously vulnerable / broken)
 
@@ -178,8 +184,12 @@ accepted by design; everything else was hardened.
   prompt/retry flow — prompt budget, cancelled-prompt give-up,
   retry-once) and the `refresh()` poll loop are not exercised by
   automated tests: `tests/frontend/helpers.test.mjs` pins the pure
-  decision helpers, but the integration around them (~320 of ~466
-  frontend JS lines) is unverified. Accepted at LAN scale.
+  decision helpers, but the integration around them is unverified.
+  R11 (round-11, Bugs M-1): the poll-payload acceptance decision
+  (`pollAccepts()` — accept ONLY an HTTP 200 whose body carries a
+  `models` array; the path where a 401 error envelope used to
+  dead-end the UI on stale data) is now extracted into that block and
+  pinned. Accepted at LAN scale.
 - **Civitai update checks (Bugs HIGH-1 / HIGH-2).** The check fetches
   the model and picks the LATEST version (newest `createdAt`); a new
   RELEASE is now detectable (previously only in-place mutation of the

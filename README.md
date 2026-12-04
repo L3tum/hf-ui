@@ -44,20 +44,6 @@ LAN.
   be imported and managed without re-downloading.
 - **Delete**: removes cold + hot copies (guarded to `$MODEL_ROOT` /
   `$HOT_MODEL_ROOT`) and the state record.
-- **Torrent**: planned, not implemented (not a registered source —
-  `POST /api/models` with `source: "torrent"` returns 400; the UI lists
-  "Torrent (planned)" disabled). Planned approach:
-  - run an aria2c daemon (or libtorrent) inside the container, driven
-    via its JSON-RPC HTTP interface;
-  - UI input: a .torrent file URL (or the base64 of the .torrent body);
-  - piece-hash verification is done by aria2/libtorrent itself, and the
-    files are recorded in the same state-record shape the other sources
-    use, so make-hot / delete fit the existing protocol;
-  - `check_for_updates` must be overridden — torrent records have no
-    remote to poll;
-  - files land in `$MODEL_ROOT/torrents/<slug>/`; make-hot copies them
-    to `$HOT_MODEL_ROOT/torrents/<slug>/`.
-
 ## Building the image
 
 ```bash
@@ -243,8 +229,6 @@ by hand; records carry `source`, `repo_id` / `civitai_model_id`,
   `--build-arg HFUI_UID=<your uid>` if yours differs.
 - `record_size()` reports **cold/managed bytes only**; the hot copy size is
   `hot_size_bytes` (the UI shows `+ N hot`).
-- Torrent support is a planned slot-in (see the **Torrent** feature
-  bullet above).
 - `fastapi`/`starlette` are pinned (`requirements.txt`) to versions that
   fix the HTTP request-smuggling / auth-bypass advisory (CVE-2026-48710,
   needing `starlette >=1.0.1`). `starlette` is pinned explicitly so a
@@ -273,6 +257,10 @@ by hand; records carry `source`, `repo_id` / `civitai_model_id`,
   machinery was removed (review High #8): its only remaining call site
   was a per-file progress string, so at LAN state-file sizes immediate
   writes are the simpler, lower-risk behavior.
+- **State `version` field (Arch L-4):** the `version` field in
+  `state.json` (currently `1`) is surfaced but not yet used for
+  migrations — informational only; a future schema change would bump
+  it.
 
 ## Tests
 

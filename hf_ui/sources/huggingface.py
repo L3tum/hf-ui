@@ -123,15 +123,21 @@ def hf_head_commit(repo_id: str) -> str | None:
     return hf_head_commit_dir(repo_dir)
 
 
-def hf_repo_size(home: str, repo_id: str, head_commit: str | None) -> int:
+def hf_repo_size(home: str, repo_id: str, head_commit: str | None) -> int | None:
     """Size of the repo's current snapshot dir (the 'measured' size
     the UI shows).
+
+    R11-BugsL4: a FALSY head_commit is 'unmeasurable', so this returns
+    None (not 0) — the documented contract of stats.record_size()
+    ('returns None -- not 0 -- when the size cannot be measured'); a
+    stored/persisted 0 would be read as a *measured* zero and stop
+    every future re-walk.
 
     Shared-blob symlinks count once: dedup by (st_dev, st_ino) --
     same semantics as util.dir_size(), which this now delegates to
     (review Simplify S1)."""
     if not head_commit:
-        return 0
+        return None
     # L-1: refuse non-sha head values (see util.SHA_RE).
     if not SHA_RE.match(head_commit):
         log.warning("hf_repo_size: %r is not a git sha; refusing to "
@@ -398,7 +404,15 @@ class HuggingFaceSource(ModelSource):
     # -- delete -----------------------------------------------------------
 
     def start_delete(self, record: ModelRecord):
-        repo_id = record["repo_id"]
+        # R11-BugsL1: a hand-edited state.json can carry repo_id=None (or
+        # omit it) — `record["repo_id"]` then fed None into
+        # repo_dir_name() -> AttributeError, the delete job settled
+        # status="error", and since the DELETE route accepts error-state
+        # records every retry crashed identically: the record could never
+        # be deleted via the API (empirically confirmed stuck-delete
+        # loop). Treat a null/missing repo_id as 'nothing to remove from
+        # the HF caches'; local_dir handling below is unchanged.
+        repo_id = record.get("repo_id")
         local_dir = record.get("local_dir")
         if local_dir:
             if not is_safe_model_path(local_dir):
@@ -417,10 +431,13 @@ class HuggingFaceSource(ModelSource):
                 shutil.rmtree(local_dir)
         # R10-H1: remove EVERY case variant on both sides — the
         # lowercased-only rmtree left orphaned bytes next to the
-        # removed record.
-        for home in (config.HF_HOME_COLD, config.HF_HOME_HOT):
-            for d in hf_repo_dirs_on_disk(home, repo_id):
-                shutil.rmtree(d)
+        # removed record. R11-BugsL1: only run this when repo_id is
+        # truthy (repo_dir_name(None) raises; nothing to remove when
+        # the record carries no repo id).
+        if repo_id:
+            for home in (config.HF_HOME_COLD, config.HF_HOME_HOT):
+                for d in hf_repo_dirs_on_disk(home, repo_id):
+                    shutil.rmtree(d)
         record["hot"] = False
 
     # -- size -------------------------------------------------------------

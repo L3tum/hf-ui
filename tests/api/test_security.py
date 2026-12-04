@@ -301,3 +301,90 @@ def test_cross_origin_delete_rejected(client):
     r = client.delete(f"/api/models/{rid}",
                       headers={"Origin": "https://evil.example"})
     assert r.status_code == 403
+
+
+# ----------------------------------- R11-SecL1: malformed-origin fail-closed
+def test_schemeless_origin_rejected_on_mutation_route(client):
+    """R11-SecL1: Origin: '//testserver' (schemeless) urlsplit's to
+    scheme='' — the pre-fix code normalized its implicit port to 80
+    and compared host-only, so it matched the TestClient host ('host
+    'testserver') and the request would have REACHED the route. The
+    hardened guard rejects it: 403 with the same envelope, before the
+    route runs (no record needed — the guard fires first)."""
+    r = client.post("/api/models/anything/hot",
+                    headers={"Origin": "//testserver"})
+    assert r.status_code == 403, r.text
+    assert r.json() == {"error": "cross-origin mutating request rejected"}
+
+
+def test_explicit_port_zero_origin_rejected_on_mutation_route(client):
+    """R11-SecL1: Origin: 'http://testserver:0' — urlsplit().port is 0
+    (NOT None), and `o.port or 80` used to normalize it to the implicit
+    default, letting the origin pass the port-mismatch check as a
+    host-only match. Port 0 is never a service port -> fail closed to
+    the same 403."""
+    r = client.post("/api/models/anything/hot",
+                    headers={"Origin": "http://testserver:0"})
+    assert r.status_code == 403, r.text
+    assert r.json() == {"error": "cross-origin mutating request rejected"}
+
+
+def test_r11_same_origin_control_still_passes_hardened_guard(client):
+    """R11-SecL1 control: a NORMAL same-origin Origin (scheme + implicit
+    port, host 'testserver') must NOT be over-rejected by the hardened
+    guard — the request reaches the route and gets its route-level
+    404 'model not found' (the record does not exist)."""
+    r = client.post("/api/models/anything/hot",
+                    headers={"Origin": "http://testserver"})
+    assert r.status_code != 403, r.text
+    assert r.status_code == 404, r.text
+    assert r.json()["error"] == "model not found"
+
+
+# --------------------- R11-TestsM1-sec: auth '401 never 500' except-branch
+def test_auth_middleware_exception_path_yields_401_never_500(monkeypatch):
+    """R11-TestsM1-sec: pin the _auth_middleware `except Exception ->
+    ok=False` branch (the '401 never 500' guarantee) DIRECTLY. With
+    Basic-auth configured, the try-block computes the expected digest
+    (base64 of 'user:password'); a lone surrogate in HF_UI_USERNAME
+    makes `.encode()` raise UnicodeEncodeError inside the try -> ok
+    stays False -> 401, and call_next is never invoked. No header-
+    driven test can reach this branch (httpx refuses to send
+    non-ASCII Authorization values), so the middleware is called
+    directly with a hand-built ASGI scope."""
+    import asyncio
+    import json
+
+    from starlette.requests import Request
+    from starlette.responses import JSONResponse, PlainTextResponse
+
+    import hf_ui.server as server_mod
+
+    monkeypatch.setattr(config, "HF_UI_USERNAME", "bad\ud800name")
+    monkeypatch.setattr(config, "HF_UI_PASSWORD", "s3cret")
+
+    called = []
+
+    async def call_next(request):
+        called.append(request)
+        return PlainTextResponse("the app must never be reached")
+
+    scope = {
+        "type": "http",
+        "method": "GET",
+        "scheme": "http",
+        "server": ("testserver", 80),
+        "path": "/api/models",   # NOT /api/health — must go through auth
+        "query_string": b"",
+        "headers": [(b"host", b"testserver")],
+    }
+    request = Request(scope)
+    resp = asyncio.run(server_mod._auth_middleware(request, call_next))
+
+    assert isinstance(resp, JSONResponse)
+    assert resp.status_code == 401, \
+        f"the except-branch must yield 401, got {resp.status_code}"
+    assert json.loads(resp.body) == {"error": "authentication required"}
+    assert resp.headers.get("www-authenticate") == 'Basic realm="hf-ui"'
+    assert called == [], \
+        "call_next must NOT be invoked when digest computation throws"
