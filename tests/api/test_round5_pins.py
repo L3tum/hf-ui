@@ -4,7 +4,7 @@ Companion to tests/unit/test_round5_pins.py: these pins exercise the
 FIXED behavior through HTTP (the TestClient). One test per finding:
 Security M-1 (chunked 411), Security L-2 (middleware order),
 Security M-3 (check-one semaphore cap), Perf M3 (make-hot idempotency),
-Perf H1 (single deep-copy), Arch Minor 3 (RemoteLookupError -> 400),
+Perf H1 (single store fetch), Arch Minor 3 (RemoteLookupError -> 400),
 and the route gaps m1/m2/m4 from the round-5 task list.
 """
 import base64
@@ -104,7 +104,7 @@ def test_make_hot_already_hot_returns_immediately_without_job(client,
 
 
 # ---------------------------------------------------------------------------
-# Perf H1: list_models deep-copies the store exactly once
+# Perf H1: list_models fetches the store exactly once
 # ---------------------------------------------------------------------------
 
 def test_list_models_calls_models_exactly_once(client, monkeypatch):
@@ -112,13 +112,14 @@ def test_list_models_calls_models_exactly_once(client, monkeypatch):
     list_models used to call it twice per request (once for the
     tracked_ids set, once for the enrichment loop). Pinned with a call
     counter on StateStore.models: one GET /api/models must invoke the
-    full copy path exactly once."""
+    copy path exactly once. (Round 10: the counter forwards the
+    strip_files kwarg added by Perf P1.)"""
     orig = state_mod.StateStore.models
     calls = {"n": 0}
 
-    def counting(self):
+    def counting(self, *a, **kw):
         calls["n"] += 1
-        return orig(self)
+        return orig(self, *a, **kw)
 
     monkeypatch.setattr(state_mod.StateStore, "models", counting)
 
@@ -131,7 +132,7 @@ def test_list_models_calls_models_exactly_once(client, monkeypatch):
     r = client.get("/api/models")
     assert r.status_code == 200
     assert calls["n"] == 1, \
-        (f"Perf H1: list_models must deep-copy the store ONCE per "
+        (f"Perf H1: list_models must fetch the store ONCE per "
          f"request, got {calls['n']}")
 
 
@@ -296,7 +297,7 @@ def test_civitai_red_add_route_records_red_source(client, monkeypatch):
             }],
         }],
     }
-    monkeypatch.setattr(CivitaiSource, "_fetch_model",
+    monkeypatch.setattr(CivitaiSource, "fetch_model",
                         lambda self, mid: model_payload)
 
     def fake_get(url, **kw):

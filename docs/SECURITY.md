@@ -28,6 +28,17 @@ accepted by design; everything else was hardened.
 - **Single-process assumption (Arch m13).** `state.json` is written
   atomically (temp file + `os.replace`) but has no file lock. Run exactly
   one server instance per `STATE_FILE`.
+- **Repo-controlled file names materialized by `snapshot_download`
+  (R8-SecF4).** `snapshot_download(local_dir=…)` writes the file paths
+  served by the HF API as-is; `huggingface_hub` does not re-sanitize
+  each path, so a hostile relative name (`sub/../../x`) would resolve
+  outside `local_dir` if the platform ever allowed it — the last line
+  of defense is HuggingFace rejecting `..` in file paths at upload
+  time (an external trust boundary). Blast radius is confined to
+  `$MODEL_ROOT` because `local_dir` is containment-checked into the
+  managed root AND away from hf-ui's reserved infrastructure dirs
+  (L-NEW-2 / R8-ArchM2), so such a name can no longer reach the state
+  dir.
 
 ## Hardened (previously vulnerable / broken)
 
@@ -38,15 +49,15 @@ accepted by design; everything else was hardened.
   by a crash/restart are reconciled to `error`, and stale `.part` files
   (plus their `.part.meta` resume sidecars) are removed.
 - **`CIVITAI_API_KEY` leakage (HP-1 + Security L-1).** Errors are
-  scrubbed (`_scrub`) before hitting state.json / responses, and the
-  download path breaks the exception chain so the original URL (which
-  embeds `token=...`) never reaches tracebacks or docker logs. Every
-  redirect-hop URL the downloader logs passes the same redaction
+  scrubbed (`scrub_error()`) before hitting state.json / responses, and
+  the download path breaks the exception chain so the original URL
+  (which embeds `token=...`) never reaches tracebacks or docker logs.
+  Every redirect-hop URL the downloader logs passes the same redaction
   (review Security H-1). Job-failure TRACEBACKS are now scrubbed with
-  the same `_scrub()` pass before they are written to the log (Security
-  L-1 — previously only the persisted state.json fields were scrubbed,
-  so the raw traceback could carry a requests URL with `token=...`
-  into docker logs). `HF_TOKEN` receives the same treatment, and the
+  the same `scrub_error()` pass before they are written to the log
+  (Security L-1 — previously only the persisted state.json fields were
+  scrubbed, so the raw traceback could carry a requests URL with
+  `token=...` into docker logs). `HF_TOKEN` receives the same treatment, and the
   secret-replace loop is now single-owned in `hf_ui/util.py`
   (`scrub_secrets`).
 - **Starlette HTTP request smuggling / auth bypass (HP-2).**
@@ -65,7 +76,9 @@ accepted by design; everything else was hardened.
   the state dir, the cold HF cache — and the hot-side equivalents
   `$HOT_MODEL_ROOT/civitai` / `$HF_HOME_HOT`, review High #4) is rejected
   with 400 — otherwise a hostile repo's file names would be a write
-  primitive there.
+  primitive there — and re-checked at job time (`start_download` /
+  `start_delete` reject reserved paths even for a poisoned state.json,
+  R8-ArchM2).
 - **Civitai download integrity (L-NEW-4).** When the API reports a
   SHA256 for a file, a running SHA-256 is maintained while streaming to
   the `.part` file (the resume path hashes the existing prefix first)
@@ -74,9 +87,9 @@ accepted by design; everything else was hardened.
   WITHOUT touching `dest`, so a pre-existing known-good copy survives —
   strictly safer than the pre-R6-B3 verify-after-rename order, which
   left corrupt bytes at the final path (defense-in-depth).
-- **`HF_TOKEN` leakage (L-NEW-5).** The HF token gets the same `_scrub`
-  treatment as `CIVITAI_API_KEY` (it can leak into HF Hub error
-  messages/URLs the same way).
+- **`HF_TOKEN` leakage (L-NEW-5).** The HF token gets the same
+  `scrub_error()` treatment as `CIVITAI_API_KEY` (it can leak into HF
+  Hub error messages/URLs the same way).
 - **Request body size limit (L-NEW-6 + Security M-1).** FastAPI has no
   built-in body limit; in open mode a client could pin an anyio worker
   by uploading a multi-GB body. Bodies over 1 MB are rejected with 413
@@ -109,7 +122,7 @@ accepted by design; everything else was hardened.
   pool); past the cap the route refuses with 429 instead of blocking.
   The same non-blocking cap now also bounds the REMOTE portions of the
   add and import routes (R6-P4): the Civitai `resolve()` call on
-  `POST /api/models` (up to 30 s `_search`/`_fetch_model`) and the
+  `POST /api/models` (up to 30 s `_search`/`fetch_model`) and the
   Civitai metadata fetch on `POST /api/discovered/import` are bounded
   by `_MAX_CONCURRENT_REMOTE_LOOKUPS = 4` (`_REMOTE_SEM`), refusing
   with 429 past the cap — otherwise an open-mode hostile LAN client
@@ -126,6 +139,28 @@ accepted by design; everything else was hardened.
   internally, and host-side port mapping is the exposure control (see
   README).
 
+- **Cross-origin mutation (CSRF) in open mode (R8-SecF1).** Body-less
+  POSTs to the mutating routes (`/hot`, `/unhot`, `/update`,
+  `check-one`, `check-all`) are CORS-"simple": a malicious web page
+  can fire them from the victim's own browser WITHOUT any preflight
+  (empirically demonstrated in the round-8 security re-review) — in
+  open mode that is a cross-origin hot-copy-delete / disk-fill vector.
+  A middleware now refuses any `POST`/`DELETE` under `/api/` whose
+  `Origin` header does not match the request's own host:port
+  (same-origin bundled-UI requests match by construction; curl and
+  other API clients send no `Origin` at all and are unaffected). JSON
+  body POSTs (add/import) and `DELETE` additionally require a
+  preflight the server never answers (no `Access-Control-Allow-*`
+  headers), so the guard is the decisive layer only for the body-less
+  routes — but it covers them all. Auth mode was already immune
+  (cross-origin JS cannot attach `Authorization: Basic`). Behind a
+  TLS-terminating or port-translating reverse proxy the guard compares
+  the `Origin` header's host:port against the request's `Host` header —
+  the proxy rewrites one side, so every UI mutation fails with 403
+  (round-10 review: Bugs #3 / Security I-1). The guard fails closed
+  (refuses, does not allow), so there is no hole; the documented direct
+  / host-port-mapped deployments are unaffected.
+
 ## Notes
 
 - Civitai's own API key is only ever sent to `civitai.com` /
@@ -133,6 +168,18 @@ accepted by design; everything else was hardened.
   downloads, appears in the `token=` query of the file URL — which is
   exactly why the redaction above matters.
 - The UI is served from `hf_ui/static/`; no third-party JS, no CDN.
+- **Auth-mode UI credential flow (R8-SecF3).** The client-side Basic
+  header built after the first API 401 is held in page memory only
+  (no persistent JS storage — no `localStorage`/`sessionStorage`) and a
+  page reload re-prompts; `prompt()` is same-origin only, so this flow
+  adds no cross-origin surface.
+- **Frontend test coverage (Tests M-1, accepted residual risk).** The
+  UI's client-side `api()` fetch wrapper orchestration (the Basic-auth
+  prompt/retry flow — prompt budget, cancelled-prompt give-up,
+  retry-once) and the `refresh()` poll loop are not exercised by
+  automated tests: `tests/frontend/helpers.test.mjs` pins the pure
+  decision helpers, but the integration around them (~320 of ~466
+  frontend JS lines) is unverified. Accepted at LAN scale.
 - **Civitai update checks (Bugs HIGH-1 / HIGH-2).** The check fetches
   the model and picks the LATEST version (newest `createdAt`); a new
   RELEASE is now detectable (previously only in-place mutation of the

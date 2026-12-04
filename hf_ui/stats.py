@@ -1,4 +1,5 @@
 """Size computation + update-check dispatch."""
+import copy
 import logging
 import os
 import threading
@@ -8,7 +9,7 @@ from . import config, state
 from .records import ModelRecord
 from .sources.base import CIVITAI_BASES
 from .sources.huggingface import hf_head_commit, hf_repo_size  # R6-D1
-from .util import dir_size
+from .util import dir_size, env_int
 
 log = logging.getLogger("hf_ui.stats")
 
@@ -26,16 +27,16 @@ def _check_interval_seconds() -> int:
     Ponytail N2: the os.environ read is deliberate and call-time (not a
     config.py constant) so tests can monkeypatch the env — every other
     setting is import-time config.
+    Ponytail S1: the read-parse core is util.env_int (shared with
+    __main__._port_default).
     """
-    raw = (os.environ.get("HF_UI_CHECK_INTERVAL") or "").strip()
-    if not raw:
-        return _DEFAULT_CHECK_INTERVAL_SECONDS
-    try:
-        return int(raw)
-    except ValueError:
+    value, raw = env_int("HF_UI_CHECK_INTERVAL",
+                         _DEFAULT_CHECK_INTERVAL_SECONDS)
+    if raw is not None:
         log.warning("HF_UI_CHECK_INTERVAL=%r is not an integer; "
                     "using the default (6 h)", raw)
         return _DEFAULT_CHECK_INTERVAL_SECONDS
+    return value
 
 
 CHECK_INTERVAL_SECONDS = _check_interval_seconds()
@@ -172,23 +173,37 @@ def discover_dir_size(path: str) -> int:
     return v
 
 
+# R8-L2: short TTL for the negative-cache entry in discover_head_commit()
+# below. Pre-R8-L2 a None from hf_head_commit was NEVER cached, so a
+# repo with unresolvable refs paid O(snapshot-count) syscalls on EVERY
+# 5-15 s poll; pinning None for the full DISCOVER_TTL_SECONDS would
+# delay seeing a head that appears between polls (a download finishing)
+# too long, so failures get their own short TTL.
+HEAD_MISS_TTL_SECONDS = 60
+_HEAD_MISS = object()
+
+
 def discover_head_commit(repo_id: str) -> str | None:
     """TTL-cached hf_head_commit for the poll hot path (R6-P1).
 
-    _discover() used to re-read every untracked HF repo's local refs
-    head on every 5-15 s poll — the only uncached per-poll disk access
-    that scales with library size (bites on NFS/SMB-mounted
-    $MODEL_ROOT). Cache ONLY non-None values: a missing refs head is
-    cheap to re-read and can legitimately appear between polls (a
-    download finishing), so caching None would pin a dead head for the
-    whole TTL."""
+    Non-None values are cached for DISCOVER_TTL_SECONDS. R8-L2: a
+    missing refs head (hf_head_commit -> None) is now cached too, but
+    only for the short HEAD_MISS_TTL_SECONDS window — pre-fix None was
+    never cached, so a repo with unresolvable refs paid O(snapshot-
+    count) syscalls on EVERY 5-15 s poll; caching None for the full
+    300 s would delay seeing a head that appears between polls (a
+    download finishing).
+    """
     key = ("hf-head", repo_id)
-    cached = _ttl_lookup(key, DISCOVER_TTL_SECONDS)
-    if cached is not None:
-        return cached
+    with _discover_cache_lock:
+        ent = _discover_cache.get(key)
+    if ent is not None:
+        ttl = (HEAD_MISS_TTL_SECONDS if ent[1] is _HEAD_MISS
+               else DISCOVER_TTL_SECONDS)
+        if time.time() - ent[0] < ttl:
+            return None if ent[1] is _HEAD_MISS else ent[1]
     v = hf_head_commit(repo_id)
-    if v is not None:
-        _ttl_store(key, v)
+    _ttl_store(key, _HEAD_MISS if v is None else v)
     return v
 
 
@@ -210,26 +225,32 @@ def hot_size(record: dict) -> int:
 def check_record(record: ModelRecord) -> ModelRecord:
     """Run the update check for one record, persist the result, return it.
 
-    Arch Major 1/3: no string dispatch — the check runs on the source
-    object from the registry (ModelSource.check_for_updates). Unknown
-    or absent source ids return the record unchanged. Network failures
-    set update_available=None and never raise.
+    R8-F3: persist ONLY the fields the check actually changed. The
+    previous field list persisted files/civitai_version_id from the
+    REQUEST-TIME snapshot even when the check never touched them — a
+    check in flight during an update then settled LAST and restored the
+    pre-update files/civitai_version_id over the update job's settle
+    (record/disk mismatch + a false "new version" badge). Settle-on-
+    first-check still rides along correctly: when the check WRITES
+    civitai_version_id/files/publish_date, those are changed fields and
+    are persisted.
     """
     from .sources import SOURCES
 
     src = SOURCES.get(record.get("source"))
     if src is None:
         return record
+    # R8-F3: persist only what the check changed (pre/post diff). The
+    # pre-snapshot is a DEEP copy (Arch M1): a shallow dict(record)
+    # would alias record["files"] between before/after, so a source
+    # that mutates the files list in place (the natural shape of the
+    # planned torrent source) would diff as "unchanged" and its change
+    # would be silently never persisted — the same aliasing trap
+    # _job_download pays this deepcopy cost for (R6-Arch-3).
+    pre = copy.deepcopy(record)
     src.check_for_updates(record)
-    # Persist exactly the check-related fields present on the record —
-    # settle-on-first-check writes civitai_version_id/files/publish_date,
-    # so those must ride along too.
+    changed = {k: record[k] for k in record if record.get(k) != pre.get(k)}
+    if not changed:
+        return record
     st = state.store()
-    fields = {
-        k: record[k]
-        for k in ("update_available", "last_update_check",
-                  "remote_last_modified", "remote_version_updated_at",
-                  "civitai_version_id", "files", "publish_date")
-        if k in record
-    }
-    return st.update(record["id"], **fields) or record
+    return st.update(record["id"], **changed) or record

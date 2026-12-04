@@ -72,6 +72,11 @@ def test_hf_start_download_sets_done_remote_sha(monkeypatch):
         def repo_info(self, repo_id, **kw):
             return info
 
+    # R10-P2: start_download now goes through the process-global _HF_API
+    # singleton — reset it so this test's patched HfApi is the one used
+    # (a prior test's fake may still be cached).
+    import hf_ui.sources.huggingface as hf_src
+    monkeypatch.setattr(hf_src, "_HF_API", None)
     monkeypatch.setattr(huggingface_hub, "HfApi", lambda *a, **k: _FakeApi())
 
     st = state_mod.store()
@@ -123,6 +128,9 @@ def test_hf_start_download_with_valid_local_dir(monkeypatch):
         def repo_info(self, repo_id, **kw):
             return info
 
+    import hf_ui.sources.huggingface as hf_src
+    # R10-P2: reset the shared client so the patched HfApi is the one used.
+    monkeypatch.setattr(hf_src, "_HF_API", None)
     monkeypatch.setattr(huggingface_hub, "HfApi", lambda *a, **k: _FakeApi())
 
     record = state_mod.new_record(id="org--loc", source="huggingface",

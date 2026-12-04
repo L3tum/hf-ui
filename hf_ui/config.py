@@ -40,3 +40,36 @@ CIVITAI_DIR_HOT = os.path.join(HOT_MODEL_ROOT, "civitai")
 # Arch Minor 4: the cache location is pinned per call via cache_dir=
 # (HuggingFaceSource.start_download -> cold root, make_hot -> hot root);
 # there is deliberately no process-wide HF_HOME env mutation here.
+
+
+def reserved_model_paths() -> list[str]:
+    """hf-ui's own infrastructure sub-paths under the managed roots.
+
+    L-NEW-2: a model's `local_dir` must never resolve into these — a
+    malicious repo's file names could otherwise scatter files into the
+    state dir / civitai root (latent write primitive). The hot-side
+    equivalents are reserved too, because snapshot_download would
+    scatter repo-controlled names into $HOT_MODEL_ROOT/civitai and
+    $HF_HOME_HOT, and make_hot's copytree(dirs_exist_ok=True) would
+    merge them (review High #4).
+
+    R8-ArchM2: moved from server.py (public) so the JOB layer can
+    re-check the same paths (start_download / start_delete) — the
+    route-time check alone is bypassed by a hand-edited state.json."""
+    return [CIVITAI_DIR_COLD,             # $MODEL_ROOT/civitai
+            os.path.dirname(STATE_FILE),  # $MODEL_ROOT/.hf-ui
+            HF_HOME_COLD,                 # cold HF cache
+            CIVITAI_DIR_HOT,             # $HOT_MODEL_ROOT/civitai
+            HF_HOME_HOT]                 # hot HF cache
+
+
+def is_reserved_model_path(path: str) -> bool:
+    """L-NEW-2 / R8-ArchM2: True when `path` (resolved) equals one of
+    reserved_model_paths() or is nested inside it (prefix-with-os.sep,
+    so e.g. $MODEL_ROOT/civitaix is NOT a match)."""
+    rp = os.path.realpath(path)
+    for root in reserved_model_paths():
+        rbase = os.path.realpath(root)
+        if rp == rbase or rp.startswith(rbase + os.sep):
+            return True
+    return False

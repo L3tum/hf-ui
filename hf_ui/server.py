@@ -5,7 +5,9 @@ import logging
 import os
 import re
 import threading
+import traceback
 from contextlib import asynccontextmanager
+from urllib.parse import urlsplit
 
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse, JSONResponse
@@ -15,10 +17,12 @@ from . import config, jobs, stats
 from . import state as state_mod
 from .reconcile import run_startup_reconciliation
 from .records import BUSY_STATUSES, MUTATING_STATUSES, ModelRecord
-from .sources import SOURCES, get_source
+from .sources import CIVITAI_BASES, SOURCES, get_source
 from .sources.base import CandidatesError, RemoteLookupError, is_safe_model_path, slugify
-from .sources.huggingface import hf_head_commit, hf_repo_cache_dir
-from .workflows import _job_check_all, _job_delete, _job_download, _job_make_hot, _scrub
+from .sources.civitai import version_files_as_records  # R8-S2: module-level builder
+from .sources.huggingface import hf_head_commit_dir, hf_repo_cache_dir, hf_repo_dir_on_disk
+from .util import scrub_error
+from .workflows import _job_check_all, _job_delete, _job_download, _job_make_hot
 
 logging.basicConfig(level=logging.INFO,
                     format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -59,7 +63,7 @@ _CHECK_SEM = threading.Semaphore(_MAX_CONCURRENT_CHECKS)
 
 # R6-P4 (Security M-3): the M-3 rationale now also covers the REMOTE
 # portions of the add + import routes — Civitai's add-route resolve()
-# (_search/_fetch_model) and import-route metadata fetch are the same
+# (_search/fetch_model) and import-route metadata fetch are the same
 # class of up-to-30 s synchronous remote call. An open-mode hostile
 # LAN client opening >40 concurrent Civitai adds/imports would
 # otherwise starve polling and every other route by pinning all ~40
@@ -118,13 +122,21 @@ def _unhandled_exception_handler(request, exc):
     through to Starlette's plain-text 'Internal Server Error' response, which
     broke the single {"error": ...} envelope. The real traceback goes to the
     server log; the client gets the envelope with a generic message (no
-    internals leaked)."""
+    internals leaked).
+
+    Security M-2: the traceback text is scrubbed before it lands in the
+    server log — exception text can embed container paths / the Civitai
+    API key / HF token, and every other error path already runs
+    util.scrub_error."""
     # Starlette invokes this handler on a threadpool thread, OUTSIDE the
     # except-block context — log.exception()'s implicit sys.exc_info()
     # would be empty there (verified empirically on starlette 1.10);
     # pass `exc` explicitly so the real traceback lands in the server log.
-    log.error("unhandled exception on %s %s", request.method,
-              request.url.path, exc_info=exc)
+    # The single-arg format_exception(exc) reads exc.__traceback__
+    # directly (the sys.exc_info() form would be empty in this context).
+    log.error("unhandled exception on %s %s:\n%s", request.method,
+              request.url.path,
+              scrub_error("".join(traceback.format_exception(exc))))
     return JSONResponse(status_code=500, content={"error": "internal server error"})
 
 
@@ -196,6 +208,54 @@ async def _auth_middleware(request, call_next):
                 content={"error": "authentication required"},
                 headers={"WWW-Authenticate": 'Basic realm="hf-ui"'},
             )
+    return await call_next(request)
+
+
+@app.middleware("http")
+async def _csrf_origin_middleware(request, call_next):
+    """R8-SecF1 (CSRF): a malicious web page can fire CORS-'simple'
+    body-less POSTs at the mutating routes (/hot, /unhot, /update,
+    check-one, check-all) with NO preflight — in open mode that is a
+    cross-origin hot-copy-delete / disk-fill vector against the default
+    (credential-less) configuration (empirically demonstrated in the
+    round-8 security re-review). JSON-body POSTs (add/import) and
+    DELETEs already require a preflight the server never answers, so
+    the exploitable surface is exactly the body-less routes.
+
+    Same-origin requests (the bundled UI) carry an Origin whose
+    host:port matches the Host header; non-browser API clients (curl)
+    send no Origin at all. Only a browser issuing a CROSS-origin
+    request sends a mismatched Origin — reject exactly that case.
+    Registered after _auth_middleware -> outermost (runs first): a
+    cross-origin mutating request is refused before auth/body logic.
+    """
+    if request.method in ("POST", "DELETE") \
+            and request.url.path.startswith("/api/"):
+        origin = request.headers.get("origin")
+        if origin:
+            try:
+                o = urlsplit(origin)
+                # Both sides may omit a default port (Starlette URL.port is
+                # None for implicit ports) — normalize before comparing.
+                o_port = o.port or (443 if o.scheme == "https" else 80)
+            except ValueError:
+                # R10-S1: urlsplit().port raises ValueError for an
+                # out-of-range ("http://x:99999") or non-numeric
+                # ("http://x:abc") port — fail closed to the same 403
+                # instead of escaping to the last-resort 500 handler.
+                return JSONResponse(
+                    status_code=403,
+                    content={"error": "cross-origin mutating request rejected"},
+                )
+            r_port = request.url.port or (
+                443 if request.url.scheme == "https" else 80)
+            if (not o.hostname
+                    or o.hostname.lower() != (request.url.hostname or "").lower()
+                    or o_port != r_port):
+                return JSONResponse(
+                    status_code=403,
+                    content={"error": "cross-origin mutating request rejected"},
+                )
     return await call_next(request)
 
 
@@ -277,10 +337,17 @@ def _discover(tracked_repo_ids: set, tracked_civitai_dirs: set,
             # The naive inverse ("--" -> "/") is lossy for repo names that
             # contain "--" themselves; reversing such a dir fabricates a repo
             # id that imports "successfully" as a permanently dead record.
-            if entry[len("models--"):] in tracked_ids:
+            # R10-H1: a case-variant on-disk dir (original-case download on
+            # a case-sensitive FS, the flow R8-F4's import now enables)
+            # would otherwise stay listed as discovered next to its tracked
+            # twin forever — re-import -> 409, and a "deleted" model
+            # resurrects on the next poll (ghost loop). tracked ids and
+            # repo_ids are lowercase by construction -> lowercase the
+            # on-disk side.
+            if entry[len("models--"):].lower() in tracked_ids:
                 continue
             repo_id = entry[len("models--"):].replace("--", "/", 1)
-            if repo_id in tracked_repo_ids:
+            if repo_id.lower() in tracked_repo_ids:
                 continue
             # R6-P1: TTL-cached — re-reading every untracked repo's refs
             # head on every 5-15 s poll was the one uncached per-poll
@@ -327,30 +394,11 @@ def _discover(tracked_repo_ids: set, tracked_civitai_dirs: set,
 # Routes
 # ---------------------------------------------------------------------------
 
-def _reserved_model_paths() -> list[str]:
-    """hf-ui's own infrastructure sub-paths under the managed roots.
-
-    L-NEW-2: a model's `local_dir` must never resolve into these — a
-    malicious repo's file names could otherwise scatter files into the
-    state dir / civitai root (latent write primitive). The hot-side
-    equivalents are reserved too, because snapshot_download would
-    scatter repo-controlled names into $HOT_MODEL_ROOT/civitai and
-    $HF_HOME_HOT, and make_hot's copytree(dirs_exist_ok=True) would
-    merge them (review High #4)."""
-    return [config.CIVITAI_DIR_COLD,            # $MODEL_ROOT/civitai
-            os.path.dirname(config.STATE_FILE), # $MODEL_ROOT/.hf-ui
-            config.HF_HOME_COLD,                # cold HF cache
-            config.CIVITAI_DIR_HOT,             # $HOT_MODEL_ROOT/civitai
-            config.HF_HOME_HOT]                 # hot HF cache
-
-
-def _is_reserved_model_path(path: str) -> bool:
-    rp = os.path.realpath(path)
-    for root in _reserved_model_paths():
-        rbase = os.path.realpath(root)
-        if rp == rbase or rp.startswith(rbase + os.sep):
-            return True
-    return False
+# L-NEW-2 / R8-ArchM2: the reserved-infrastructure-path check lives in
+# config.py (leaf module that owns the path constants) so the JOB layer
+# (sources/huggingface.py start_download / start_delete) can re-check it
+# too — an app-assembly-module helper was unimportable from there
+# without a cycle.
 
 
 @app.get("/")
@@ -411,7 +459,7 @@ def add_model(req: AddModelRequest):
             content={"error": "local_dir must resolve to a path under "
                               "$MODEL_ROOT or $HOT_MODEL_ROOT"},
         )
-    if local_dir and _is_reserved_model_path(local_dir):
+    if local_dir and config.is_reserved_model_path(local_dir):
         # L-NEW-2: reserved infrastructure sub-paths are not model dirs.
         return JSONResponse(
             status_code=400,
@@ -424,10 +472,13 @@ def add_model(req: AddModelRequest):
         return JSONResponse(status_code=400, content={"error": "name is required"})
 
     # R6-P4 (Security M-3): resolve() is the route's only remote call
-    # for Civitai (up-to-30 s synchronous _search/_fetch_model).
+    # for Civitai (up-to-30 s synchronous _search/fetch_model).
     # Non-blocking acquire — refuse with 429 instead of pinning another
     # anyio worker. The HF path does no remote call -> no sem.
-    remote_lookup = req.source in ("civitai.com", "civitai.red")
+    # R8-ArchM1: derive from the CIVITAI_BASES registry (the single
+    # source of truth in sources/base.py) — a third Civitai host added
+    # there must not silently lose the R6-P4 bounding here.
+    remote_lookup = req.source in CIVITAI_BASES
     if remote_lookup and not _REMOTE_SEM.acquire(blocking=False):
         return JSONResponse(
             status_code=429,
@@ -442,11 +493,13 @@ def add_model(req: AddModelRequest):
         log.warning("resolve failed (remote): %s", e)
         return JSONResponse(
             status_code=400,
-            content={"error": _scrub(f"remote lookup failed: {e}")[:ERR_RESPONSE_MAX]})
+            content={"error": scrub_error(f"remote lookup failed: {e}")[:ERR_RESPONSE_MAX]})
     except (ValueError, RuntimeError, KeyError) as e:
         # F6: KeyError = malformed upstream response (e.g. Civitai JSON
         # missing `id`) -> clean 400, not a 500.
-        return JSONResponse(status_code=400, content={"error": _scrub(str(e))[:ERR_RESPONSE_MAX]})
+        return JSONResponse(
+            status_code=400,
+            content={"error": scrub_error(str(e))[:ERR_RESPONSE_MAX]})
     finally:
         # R6-P4: release only what was acquired (the HF path skips).
         if remote_lookup:
@@ -524,14 +577,11 @@ def list_models():
     # Perf H1: st.models() does a full copy.deepcopy of every record on
     # each call — fetch ONCE and reuse for both the tracked_ids set and
     # the loop below (the dict is only read, so this is a pure win).
-    records = st.models()
+    # Perf P1: files[] is now stripped by the store view; GET /api/models/{id} is full.
+    records = st.models(strip_files=True)
     tracked_ids = {rec["id"] for rec in records.values() if rec.get("id")}
     for rec in records.values():
         model = _enrich(rec)
-        # Perf #4: files[] is write-side metadata the UI never reads from the
-        # list -- strip it from the poll payload (GET /api/models/{id} still
-        # returns the full record).
-        model.pop("files", None)
         models.append(model)
         if rec.get("repo_id"):
             tracked_repo_ids.add(rec["repo_id"])
@@ -555,6 +605,21 @@ def make_hot(mid: str):
     # click; answer success with no job queued.
     if rec.get("hot"):
         return {"hot": True}
+    # Bugs MEDIUM-1: a status="error" record's download (or last
+    # operation) failed. Settling make-hot over it would write
+    # status="done" + hot=True and erase the failure signal — for
+    # Civitai (make-hot is a pure local copytree with no repair pass)
+    # a failed/partial download would then be served "complete" from
+    # the hot location. Refuse; the user retries the download first.
+    # The record's own text is re-scrubbed + truncated (unhot-route
+    # idiom) because a hand-edited state.json can carry anything.
+    if rec.get("status") == "error":
+        detail = scrub_error(
+            rec.get("error") or rec.get("message") or "unknown failure")
+        return JSONResponse(status_code=409, content={
+            "error": f"model is in an error state "
+                     f"({detail[:ERR_RESPONSE_MAX]}); retry the download "
+                     "before making it hot"})
     # Arch m4: a local_dir model's files live where the user pointed us,
     # never in the cold HF cache — make-hot would "succeed" (nothing to
     # copy) while the record stays hot=False and _persist_sizes walks a
@@ -582,12 +647,12 @@ def unhot(mid: str):
         src = get_source(rec["source"])
     except ValueError as e:
         return JSONResponse(status_code=400,
-                            content={"error": _scrub(str(e))[:ERR_RESPONSE_MAX]})
+                            content={"error": scrub_error(str(e))[:ERR_RESPONSE_MAX]})
     try:
         src.unhot(rec)
     except Exception as e:
         log.exception("%s: unhot failed", mid)
-        raise HTTPException(400, f"unhot failed: {_scrub(e)}") from e
+        raise HTTPException(400, f"unhot failed: {scrub_error(e)}") from e
     # Field-level update (review High #3): the old code upserted the whole
     # pre-operation record snapshot, clobbering any field written
     # concurrently during the unhot (e.g. check_one's update_available
@@ -661,6 +726,18 @@ class ImportRequest(BaseModel):
     model_dir: str | None = None
 
 
+def _settle_imported(st, rec: ModelRecord, log_label: str) -> dict:
+    """Tail of import_discovered's HF + Civitai branches (nit: the
+    size-set + upsert + log + return block was duplicated verbatim).
+    `log_label` renders as "imported discovered <log_label>" — the
+    per-branch wording ("HF model: org/repo" / "Civitai model dir: 42-x")
+    stays byte-identical to the old branch-local log calls."""
+    rec["size_bytes"] = stats.record_size(rec)
+    st.upsert(rec)
+    log.info("imported discovered %s", log_label)
+    return st.get(rec["id"])
+
+
 @app.post("/api/discovered/import")
 def import_discovered(req: ImportRequest):
     """Track an existing on-disk model without downloading.
@@ -689,22 +766,29 @@ def import_discovered(req: ImportRequest):
         # status="done" records for repos that are not on disk.
         cache_dir = hf_repo_cache_dir(config.HF_HOME_COLD, req.repo_id)
         if not os.path.isdir(cache_dir):
-            return JSONResponse(
-                status_code=400,
-                content={"error": f"repo {req.repo_id} not found in the local HF cache"})
+            # R8-F4: on a case-sensitive FS the on-disk dir keeps the ORIGINAL
+            # case (a download outside hf-ui) — match it the way _discover()
+            # lists it, then track the canonical (lowercased) id.
+            cache_dir = hf_repo_dir_on_disk(config.HF_HOME_COLD, req.repo_id)
+            if cache_dir is None:
+                return JSONResponse(
+                    status_code=400,
+                    content={"error": f"repo {req.repo_id} not found in the local HF cache"})
         mid = record_id_for("huggingface", repo_id=req.repo_id)
         if st.get(mid):
             return JSONResponse(status_code=409, content={"error": f"model already tracked: {mid}"})
         rec = state_mod.new_record(
             id=mid, source="huggingface", name=req.repo_id, repo_id=req.repo_id,
             status="done", message="imported (pre-existing model)",
-            remote_sha=hf_head_commit(req.repo_id),
+            # R8-F4: read the refs head from the ACTUAL on-disk dir (the
+            # lowercased path may not exist on a case-sensitive FS).
+            remote_sha=hf_head_commit_dir(cache_dir),
         )
-        rec["size_bytes"] = stats.record_size(rec)
-        st.upsert(rec)
-        log.info("imported discovered HF model: %s", req.repo_id)
-        return st.get(mid)
-    if req.source in ("civitai.com", "civitai.red"):
+        return _settle_imported(st, rec, f"HF model: {req.repo_id}")
+    # R8-ArchM1: registry-derived (same rationale as add_model) — the
+    # fetch branch below is bounded by _REMOTE_SEM (R6-P4) only for
+    # sources the registry knows as Civitai hosts.
+    if req.source in CIVITAI_BASES:
         model_dir = (req.model_dir or "").strip()
         # C1: model_dir is client-supplied and later feeds into rmtree paths,
         # so it must be a single existing directory name directly under the
@@ -753,23 +837,20 @@ def import_discovered(req: ImportRequest):
                     content={"error": "too many concurrent imports in flight; retry shortly"})
             try:
                 src = get_source(req.source)
-                # Arch M4: public wrappers — the route layer no longer
-                # reaches into CivitaiSource privates.
+                # R8-S2: fetch_model()/latest_version() are the single
+                # public set (the old delegation shells were deleted).
                 model = src.fetch_model(model_id)
                 version = src.latest_version(model)
                 # R6-S1: shared stamp trio + files-record builder (was
                 # triplicated / verbatim-duplicated vs civitai.py).
                 rec.update(src.version_meta_stamps(model, version))
-                rec["files"] = src.version_files_as_records(version)
+                rec["files"] = version_files_as_records(version)
             except Exception as e:
                 log.warning("%s: remote metadata fetch failed at import "
                             "(%s); record settles on the first update check",
-                            model_dir, _scrub(e))
+                            model_dir, scrub_error(e))
             finally:
                 # R6-P4: release only what was acquired.
                 _REMOTE_SEM.release()
-        rec["size_bytes"] = stats.record_size(rec)
-        st.upsert(rec)
-        log.info("imported discovered Civitai model dir: %s", model_dir)
-        return st.get(mid)
+        return _settle_imported(st, rec, f"Civitai model dir: {model_dir}")
     return JSONResponse(status_code=400, content={"error": f"cannot import source: {req.source}"})

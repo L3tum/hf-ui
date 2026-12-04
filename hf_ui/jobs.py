@@ -52,7 +52,7 @@ class JobRunner:
             finally:
                 self._queue.task_done()
 
-    def submit(self, key: str, fn: Callable, *args, **kwargs) -> bool:
+    def submit(self, key: str, fn: Callable[..., None], *args, **kwargs) -> bool:
         """Run fn in the pool. Returns False (skipped) if a job with the
         same key is still running, or if the runner was shut down
         (the server is exiting; lifespan startup / reset() brings it

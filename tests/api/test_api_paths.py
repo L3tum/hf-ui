@@ -11,6 +11,8 @@ import json
 import os
 import time
 
+import huggingface_hub
+
 from hf_ui import config, server
 from hf_ui import state as state_mod
 from hf_ui.sources.huggingface import HuggingFaceSource
@@ -79,18 +81,32 @@ def test_add_model_reserved_subpath_400(client):
     assert r.status_code == 400, "reserved sub-path must be rejected"
 
 
-def test_add_model_safe_local_dir_accepted_202(client):
+def test_add_model_safe_local_dir_accepted_202(client, monkeypatch):
     """R6-T3: the local_dir SUCCESS path through POST /api/models — every
     API-level local_dir test so far was a REJECTION case (unsafe path,
     reserved sub-path), so _is_reserved_model_path's final `return False`
     and the route's local_dir success branch had no API-level pin. A
     safe, non-reserved dir under $MODEL_ROOT must be accepted (202) and
-    the persisted record must carry local_dir verbatim. The queued
-    download job is deliberately NOT faked here: offline it settles
-    status='error' (unknown repo) — route-level acceptance + the record
-    field are the pin (the local_dir download path is unit-covered
-    elsewhere, so no terminal-state wait).
+    the persisted record must carry local_dir verbatim; the queued
+    download job must actually START (route-level acceptance + the
+    record fields + job-start are the pin; the local_dir download
+    path is unit-covered elsewhere).
+
+    Tests M-1: the download job's network boundary is faked — the
+    original version of this test let the job attempt a REAL
+    snapshot_download at huggingface.co on networked machines (incl.
+    CI) and only waited until the job STARTED (status != 'pending'),
+    so a live background job outlived the test and raced the next
+    test's rmtree of the model roots. The fake RAISES instead, so the
+    job settles status='error' deterministically, fully offline, and
+    the wait below runs to TERMINAL state (no leaked jobs).
     """
+    def fake_snapshot_download(*args, **kwargs):
+        raise RuntimeError("offline pin: the test network is closed")
+
+    monkeypatch.setattr(huggingface_hub, "snapshot_download",
+                        fake_snapshot_download)
+
     local_dir = os.path.join(config.MODEL_ROOT, "models", "my-model")
     os.makedirs(local_dir, exist_ok=True)
 
@@ -112,16 +128,26 @@ def test_add_model_safe_local_dir_accepted_202(client):
     # The 202 means runner.submit() accepted the job -> it must actually
     # START (the _job_download wrapper writes status='downloading' before
     # any download work, so leaving 'pending' proves the job ran).
+    # Tests M-1: wait to a TERMINAL state ('done'/'error') — the raising
+    # fake above settles the job to 'error' deterministically, offline,
+    # so no live job outlives this test (the old loop stopped at
+    # 'started' and leaked the still-running job into the next test).
     deadline = time.time() + 10
     started = False
+    terminal = None
     while time.time() < deadline:
         rec = st.get(mid)
-        if rec and rec["status"] != "pending":
-            started = True
-            break
+        if rec:
+            if rec["status"] == "downloading":
+                started = True
+            if rec["status"] in ("done", "error"):
+                terminal = rec["status"]
+                break
         time.sleep(0.05)
-    assert started, \
+    assert started or terminal is not None, \
         "R6-T3: the accepted job must have started (status left 'pending')"
+    assert terminal == "error", \
+        f"the raising fake must settle the job to 'error', got {terminal!r}"
     assert st.get(mid)["local_dir"] == local_dir, \
         "local_dir must survive the job lifecycle (the job never rewrites it)"
 
@@ -171,7 +197,7 @@ def test_health_exempt_from_auth(client, monkeypatch):
     assert client.get("/api/health").status_code == 200
 
 
-def test_add_model_hf_token_scrubbed_in_error(client, monkeypatch):
+def test_add_model_hf_token_redacted_in_error(client, monkeypatch):
     """L-NEW-5 + F6: a malformed upstream response (missing 'id') yields
     a clean 400 — not a 500 — and no secrets in the error body."""
 
@@ -225,7 +251,7 @@ def test_import_civitai_settles_version_metadata(client, monkeypatch):
              "files": []},
         ],
     }
-    monkeypatch.setattr(CivitaiSource, "_fetch_model",
+    monkeypatch.setattr(CivitaiSource, "fetch_model",
                         lambda self, mid: model_payload)
 
     d = os.path.join(config.CIVITAI_DIR_COLD, "4242-test-model")
@@ -252,7 +278,7 @@ def test_import_civitai_metadata_failure_keeps_record(client, monkeypatch):
     def boom(_self, mid):
         raise RuntimeError("simulated network blip")
 
-    monkeypatch.setattr(CivitaiSource, "_fetch_model", boom)
+    monkeypatch.setattr(CivitaiSource, "fetch_model", boom)
 
     d = os.path.join(config.CIVITAI_DIR_COLD, "5555-flaky-model")
     os.makedirs(d, exist_ok=True)
@@ -467,7 +493,7 @@ def test_add_civitai_same_model_id_after_remote_rename_is_409(client, monkeypatc
         record["message"] = ""
 
     monkeypatch.setattr(civ.CivitaiSource, "start_download", fake_start_download)
-    monkeypatch.setattr(civ.CivitaiSource, "_fetch_model",
+    monkeypatch.setattr(civ.CivitaiSource, "fetch_model",
                         lambda self, mid: {"id": 123, "name": "Original Name",
                                            "modelVersions": []})
 
@@ -477,7 +503,7 @@ def test_add_civitai_same_model_id_after_remote_rename_is_409(client, monkeypatc
     assert r.json()["id"] == "civitai-123-original-name"
 
     # The remote model got renamed -> same id, new name/slug.
-    monkeypatch.setattr(civ.CivitaiSource, "_fetch_model",
+    monkeypatch.setattr(civ.CivitaiSource, "fetch_model",
                         lambda self, mid: {"id": 123, "name": "Renamed Model",
                                            "modelVersions": []})
     r2 = client.post("/api/models",

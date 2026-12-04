@@ -7,7 +7,7 @@ pytest==9.1.1 \
     --hash=sha256:37a86b45efb9a47a61a36449063e8e18d0cab3161329fc099eb21783169c4f0c
 ruff==0.16.1 \
     --hash=sha256:39897739f112253ee4fdd2e8aa9a4f9ded99fb2be367d5f31dfa4ded6025584c
-# S-1: coverage gate (see .coveragerc, fail_under=85).
+# S-1: coverage gate (see .coveragerc, fail_under=95).
 # coverage ships CPython-specific wheels: cp312 hash = Docker image / CI,
 # cp313 hash = local dev (Python 3.12/3.13 per requirements.txt header).
 coverage==7.17.5 \

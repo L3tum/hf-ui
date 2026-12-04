@@ -295,14 +295,24 @@ def _prune_stale_files(dest_dir: str, expected_names: set[str]):
     """F5: after a successful (re-)download, delete regular files left
     over from an OLDER version whose file names changed — otherwise they
     inflate record size_bytes and ride into the next make_hot copytree.
-    A `.part`/`.part.meta` entry is judged by its base name (suffixes
-    stripped); anything whose base name IS expected is kept
+    An entry whose FULL name is expected is kept verbatim (R10-H2: a
+    remote file legitimately named e.g. `weights.bin.part` used to have
+    its suffix stripped to `weights.bin`, fail the expected check, and
+    be unlinked immediately after its own download — silent byte loss).
+    A `.part`/`.part.meta` entry is otherwise judged by its base name
+    (suffixes stripped); anything whose base name IS expected is kept
     defensively (should not exist after a successful download)."""
     try:
         entries = list(os.listdir(dest_dir))
     except OSError:
         return
     for entry in entries:
+        # R10-H2: a FULL-name expected entry (e.g. a remote file
+        # legitimately named `weights.bin.part`) survives verbatim —
+        # suffix stripping used to unlink it right after its own
+        # successful download.
+        if entry in expected_names:
+            continue
         base = entry
         for suffix in (".part.meta", ".part"):
             if base.endswith(suffix):
@@ -346,7 +356,9 @@ class CivitaiSource(ModelSource):
             raise ValueError("malformed upstream response: expected a JSON object")
         return data
 
-    def _fetch_model(self, model_id: int) -> dict:
+    def fetch_model(self, model_id: int) -> dict:
+        # R8-S2: was `_fetch_model` — the public name is now the single
+        # set (the 2-line delegation shells below were deleted).
         return self._api_get(f"/api/v1/models/{model_id}")
 
     def _search(self, query: str) -> dict:
@@ -373,7 +385,7 @@ class CivitaiSource(ModelSource):
         m = _URL_RE.match(name)
         if m or name.isdigit():
             model_id = int(m.group(1)) if m else int(name)
-            model = self._fetch_model(model_id)
+            model = self.fetch_model(model_id)
         else:
             model = self._search(name)
         return {
@@ -384,7 +396,8 @@ class CivitaiSource(ModelSource):
 
     # -- download -------------------------------------------------------------
 
-    def _latest_version(self, model: dict) -> dict:
+    def latest_version(self, model: dict) -> dict:
+        """R8-S2: was `_latest_version` — see fetch_model."""
         versions = model.get("modelVersions") or []
         if not versions:
             raise RuntimeError(f"Civitai model {model.get('id')} has no versions")
@@ -427,24 +440,6 @@ class CivitaiSource(ModelSource):
         return path
 
     # -- public wrappers (Arch M4) --------------------------------------------
-    # The route layer (server.import_discovered) reaches into CivitaiSource
-    # privates; these thin wrappers let it stop doing so. The private
-    # methods stay exactly as they are (internal callers + existing tests
-    # monkeypatch the privates; delegation keeps those tests working).
-
-    def fetch_model(self, model_id: int) -> dict:
-        """Public wrapper for _fetch_model (route layer uses this — Arch M4)."""
-        return self._fetch_model(model_id)
-
-    def latest_version(self, model: dict) -> dict:
-        """Public wrapper for _latest_version (route layer uses this — Arch M4)."""
-        return self._latest_version(model)
-
-    def version_files_as_records(self, version: dict) -> list[dict]:
-        """Public wrapper for the module-level version_files_as_records
-        (route layer uses this — Arch M4 / R6-S1)."""
-        return version_files_as_records(version)
-
     def version_meta_stamps(self, model: dict, version: dict) -> dict:
         """R6-S1: the version-meta stamp trio — civitai_version_id +
         remote_version_updated_at + publish_date — shared by
@@ -466,7 +461,7 @@ class CivitaiSource(ModelSource):
         published version is a NEW version id, so it could NEVER be
         detected. This fetches the model with ONE bounded call (the
         payload already carries modelVersions), picks the latest via
-        _latest_version() (Bugs HIGH-1), then:
+        latest_version() (Bugs HIGH-1), then:
 
         - no civitai_model_id        -> update_available=None (no network)
         - fetch fails                -> update_available=None, no stamp
@@ -492,8 +487,8 @@ class CivitaiSource(ModelSource):
             record["update_available"] = None
             return
         try:
-            model = self._fetch_model(model_id)
-            latest = self._latest_version(model)
+            model = self.fetch_model(model_id)
+            latest = self.latest_version(model)
             latest_id = latest["id"]
             # Every successful API outcome stamps the throttle window (a
             # failed check must not silence it). MEDIUM-2 (round 7): the
@@ -578,8 +573,8 @@ class CivitaiSource(ModelSource):
 
     def start_download(self, record: ModelRecord):
         model_id = record["civitai_model_id"]
-        model = self._fetch_model(model_id)
-        version = self._latest_version(model)
+        model = self.fetch_model(model_id)
+        version = self.latest_version(model)
         version_id = version["id"]
         files = self._version_files(version)
         if not files:
@@ -676,14 +671,30 @@ class CivitaiSource(ModelSource):
     def make_hot(self, record: ModelRecord):
         cold = self._assert_safe(self._cold_dir(record))
         hot = self._assert_safe(self._hot_dir(record))
-        if not os.path.isdir(cold) or not os.listdir(cold):
+        if not os.path.isdir(cold):
             raise RuntimeError(f"cold civitai dir missing or empty: {cold}")
+        # R8-F2: judge emptiness on the SAME filtered view the copy uses —
+        # *.part / *.part.meta leftovers from a failed download used to
+        # count the dir as non-empty, then the ignore-filter copied nothing
+        # and the job settled status=done + hot=True on an EMPTY hot dir.
+        usable = [e for e in os.listdir(cold)
+                  if not e.endswith(".part") and not e.endswith(".part.meta")]
+        if not usable:
+            raise RuntimeError(
+                f"cold civitai dir has no completed files "
+                f"(only *.part leftovers from a failed download): {cold}")
         os.makedirs(os.path.dirname(hot), exist_ok=True)
         # F8: failed downloads leave *.part / *.part.meta junk in the
         # cold dir and nothing ever cleans the hot side — keep it out of
         # the hot copy.
         shutil.copytree(cold, hot, dirs_exist_ok=True,
                         ignore=shutil.ignore_patterns("*.part", "*.part.meta"))
+        # R8-F1: copytree overwrites but never DELETES hot-only files —
+        # after a version rename (v1.bin -> v2.bin) the stale-version file
+        # would keep serving out of the hot dir while the record says
+        # up-to-date (README promise + R6-B1 intent). Prune hot against
+        # the cold file set, the same way start_download prunes cold.
+        _prune_stale_files(hot, set(usable))
         record["hot"] = True
         record["status"] = "done"
         record["message"] = ""

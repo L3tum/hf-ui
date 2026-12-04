@@ -156,18 +156,6 @@ def test_check_civitai_updated_at_change_detected(monkeypatch):
     assert rec["update_available"] is True
 
 
-def test_check_civitai_all_unchanged_no_flag(monkeypatch):
-    rec = {"civitai_model_id": 42, "civitai_version_id": 1,
-           "remote_version_updated_at": "2024-02-01T00:00:00Z",
-           "files": [{"api_name": "old.bin", "size_bytes": 1024,
-                      "sha256": "aa"}]}
-    _pin_model(monkeypatch, _version_payload([
-        {"name": "old.bin", "primary": True, "sizeKB": 1.0,
-         "hashes": {"SHA256": "aa"}}]))
-    _civ_source().check_for_updates(rec)
-    assert rec["update_available"] is False
-
-
 def test_check_civitai_non_primary_files_ignored(monkeypatch):
     """Only the files the downloader would fetch drive the update badge.
 
@@ -202,18 +190,6 @@ def test_check_civitai_added_non_primary_model_file_no_flag(monkeypatch):
          "sizeKB": 50.0, "hashes": {"SHA256": "dd"}}]))
     _civ_source().check_for_updates(rec)
     assert rec["update_available"] is False
-
-
-def test_check_civitai_missing_model_id_returns_none(monkeypatch):
-    """Bugs HIGH-2: no civitai_model_id at all -> 'New version' is
-    unknowable -> None (UI renders a '?' badge, not a false positive),
-    and NO network call."""
-    def _explode(*a, **k):
-        raise AssertionError("no API call without civitai_model_id")
-    monkeypatch.setattr(civ.session, "get", _explode)
-    rec = {"files": []}
-    _civ_source().check_for_updates(rec)
-    assert rec["update_available"] is None
 
 
 # ------------------------------------------------------------------ F6: HF

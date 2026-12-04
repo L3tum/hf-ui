@@ -91,6 +91,31 @@ class StateStore:
                         # already held), acquires on the __init__ path.
                         with self._lock:
                             self._save_locked()   # atomic healed write
+                    # Security L-1 / Bugs LOW-1: a record MISSING its
+                    # `id` field (absent or empty) used to reach
+                    # stats.check_record's `st.update(record["id"],
+                    # **changed)` as an unhandled KeyError -> permanent
+                    # 500 on the check-updates path (reachable via a
+                    # hand-edited state.json — the README documents
+                    # state.json as hand-writable). In well-formed
+                    # files the store's dict key IS the canonical
+                    # record id (upsert() keys by record["id"]), so
+                    # heal in place: adopt the key as the record's id.
+                    # Same heal-not-backup path as the status heal
+                    # above; persist so the fix sticks across restarts.
+                    no_id = [mid for mid, rec in data["models"].items()
+                             if not rec.get("id")]
+                    if no_id:
+                        for mid in no_id:
+                            log.warning(
+                                "state: models[%r] is missing its 'id' "
+                                "field in %s; adopting the store key",
+                                mid, self.path)
+                            data["models"][mid]["id"] = mid
+                        # RLock: re-enters on the load() call path (lock
+                        # already held), acquires on the __init__ path.
+                        with self._lock:
+                            self._save_locked()   # atomic healed write
                     # Arch Minor 10: `"version": 1` used to be inert —
                     # at least surface it now, so a future schema change
                     # can migrate old files instead of silently
@@ -144,9 +169,19 @@ class StateStore:
                 os.unlink(tmp)
             raise
 
-    def models(self) -> dict:
-        """{id: record-copy} for all records."""
+    def models(self, strip_files: bool = False) -> dict:
+        """{id: record-copy} for all records; strip_files=True omits the
+        `files` key from each copy (the write-side metadata the poll
+        payload never ships), every other value deep-copied as usual."""
         with self._lock:
+            if strip_files:
+                # Perf P1: files[] is the only expensive/mutable-list field
+                # — skip it instead of deep-copying then discarding it.
+                return {
+                    mid: {k: copy.deepcopy(v) for k, v in r.items()
+                          if k != "files"}
+                    for mid, r in self._data["models"].items()
+                }
             # Arch M7: deep copy — dict(r) left `files` (and the dicts
             # inside it) aliased between store and caller.
             return {mid: copy.deepcopy(r)

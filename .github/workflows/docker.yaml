@@ -55,7 +55,7 @@ jobs:
       # The suite is offline by design (the sources' HTTP sessions are
       # monkeypatched where needed); no network or apt packages required.
       # S-1: the same suite run is instrumented with coverage; the
-      # .coveragerc floor (fail_under=85) makes `coverage report` exit
+      # .coveragerc floor (fail_under=95) makes `coverage report` exit
       # non-zero when coverage drops below the tripwire.
       - name: Run unit tests (coverage gate)
         run: |

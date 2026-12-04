@@ -12,11 +12,11 @@ import traceback
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 
-from . import config, stats
 from . import state as state_mod
+from . import stats
 from .records import MUTATING_STATUSES
 from .sources import get_source
-from .util import scrub_secrets
+from .util import scrub_error
 
 log = logging.getLogger("hf_ui.workflows")
 
@@ -25,24 +25,8 @@ log = logging.getLogger("hf_ui.workflows")
 # in server.py — Arch Major 2).
 ERR_MESSAGE_MAX = 500   # state.json `message`/`error` fields
 
-
-def _scrub(msg) -> str:
-    """Replace absolute container paths with $VAR names, then delegate the
-    secret replacement to util.scrub_secrets (Arch M3 / Ponytail N3: the
-    secret replace loop now lives in util — one owner). Error text sent to
-    callers / state.json must not leak the filesystem layout or the
-    Civitai API key / HF token (HP-1 / L-NEW-5: requests exceptions embed
-    full download URLs including token=...)."""
-    msg = str(msg or "")
-    for var, path in (("$MODEL_ROOT", config.MODEL_ROOT),
-                     ("$HOT_MODEL_ROOT", config.HOT_MODEL_ROOT),
-                     ("$HF_HOME_COLD", config.HF_HOME_COLD),
-                     ("$HF_HOME_HOT", config.HF_HOME_HOT),
-                     ("$CIVITAI_DIR_COLD", config.CIVITAI_DIR_COLD),
-                     ("$CIVITAI_DIR_HOT", config.CIVITAI_DIR_HOT)):
-        if path:
-            msg = msg.replace(path, var)
-    return scrub_secrets(msg, (config.CIVITAI_API_KEY, config.HF_TOKEN))
+# R8-LintM6: error scrubbing moved to util.scrub_error (was workflows' own
+# underscore-private that server.py imported across the package).
 
 
 # ---------------------------------------------------------------------------
@@ -112,6 +96,18 @@ def _persist_job_success(record_id: str, record: dict, extra: dict | None = None
     st.update(record_id, **fields)
 
 
+def _settle_error(record_id: str, message: str):
+    """R8-S1: the shared job error-settle tail (was triplicated across
+    _job_download/_job_make_hot/_job_delete, plus _job_download's
+    hot-resync settle). Writes status="error" + message + error in one
+    update; no-ops when the record was removed mid-job (H5: no
+    resurrecting stale copies). Callers pass the ALREADY-scrubbed +
+    truncated message."""
+    st = state_mod.store()
+    if st.get(record_id) is not None:
+        st.update(record_id, status="error", message=message, error=message)
+
+
 def _job_download(record_id: str, updating: bool = False):
     st = state_mod.store()
     record = st.get(record_id)
@@ -158,14 +154,14 @@ def _job_download(record_id: str, updating: bool = False):
                     # working copy (recover via re-running update, or
                     # delete + re-make-hot).
                     msg = ("update applied to cold copy but hot resync "
-                           "failed: " + _scrub(e))[:ERR_MESSAGE_MAX]
+                           "failed: " + scrub_error(e))[:ERR_MESSAGE_MAX]
                     # Security L-1: scrub the traceback (same treatment
                     # as the outer except below).
                     log.error("%s: hot resync failed:\n%s", label,
-                              _scrub(traceback.format_exc()))
-                    if st.get(record_id) is not None:
-                        st.update(record_id, status="error",
-                                  message=msg, error=msg)
+                              scrub_error(traceback.format_exc()))
+                    # R8-S1: shared error-settle tail (msg is already
+                    # scrubbed + truncated above).
+                    _settle_error(record_id, msg)
                     _persist_sizes(record_id)
                     return
         # MEDIUM-2: measure + persist sizes BEFORE settling status=done —
@@ -183,13 +179,12 @@ def _job_download(record_id: str, updating: bool = False):
     except Exception as e:
         # Security L-1: scrub the traceback before it hits the log —
         # requests exceptions can embed URLs with token=..., while the
-        # state.json values below already go through _scrub().
+        # state.json values below already go through scrub_error().
         log.error("%s: %s failed:\n%s", label, status,
-                  _scrub(traceback.format_exc()))
-        if st.get(record_id) is not None:
-            st.update(record_id, status="error",
-                      message=_scrub(e)[:ERR_MESSAGE_MAX],
-                      error=_scrub(e)[:ERR_MESSAGE_MAX])
+                  scrub_error(traceback.format_exc()))
+        # R8-S1: shared error-settle tail (arg already scrubbed +
+        # truncated).
+        _settle_error(record_id, scrub_error(e)[:ERR_MESSAGE_MAX])
         # Perf M-1 / Arch M1: persist the (partial) size on the failure
         # path too — otherwise size_bytes stays None and every 5 s poll
         # re-walks the model directory forever.
@@ -221,11 +216,10 @@ def _job_make_hot(record_id: str):
     except Exception as e:
         # Security L-1: scrub the traceback (same treatment as _job_download).
         log.error("%s: make-hot failed:\n%s", label,
-                  _scrub(traceback.format_exc()))
-        if st.get(record_id) is not None:
-            st.update(record_id, status="error",
-                      message=f"make hot failed: {_scrub(e)}"[:ERR_MESSAGE_MAX],
-                      error=_scrub(e)[:ERR_MESSAGE_MAX])
+                  scrub_error(traceback.format_exc()))
+        # R8-S1: shared error-settle tail (message already scrubbed +
+        # truncated).
+        _settle_error(record_id, f"make hot failed: {scrub_error(e)}"[:ERR_MESSAGE_MAX])
         _persist_sizes(record_id)   # Perf M-1 / Arch M1
 
 
@@ -246,11 +240,10 @@ def _job_delete(record_id: str):
     except Exception as e:
         # Security L-1: scrub the traceback (same treatment as _job_download).
         log.error("%s: delete failed:\n%s", label,
-                  _scrub(traceback.format_exc()))
-        if st.get(record_id) is not None:
-            st.update(record_id, status="error",
-                      message=f"delete failed: {_scrub(e)}"[:ERR_MESSAGE_MAX],
-                      error=_scrub(e)[:ERR_MESSAGE_MAX])
+                  scrub_error(traceback.format_exc()))
+        # R8-S1: shared error-settle tail (message already scrubbed +
+        # truncated).
+        _settle_error(record_id, f"delete failed: {scrub_error(e)}"[:ERR_MESSAGE_MAX])
         return
     st.remove(record_id)
     log.info("%s: deleted", label)
@@ -267,7 +260,8 @@ def _job_check_all(force: bool = False):
     Arch M2 / Perf F3: records in a busy status are skipped (their files
     are being mutated), checks fan out to a bounded pool instead of
     sequentially pinning one of the two job-pool workers, and the shared
-    HfApi client comes from stats._hf_api().
+    HfApi client comes from sources/huggingface._hf_api() (R8-LintM1:
+    module-private in sources/huggingface.py — stats.py has no _hf_api).
 
     Note (Perf M-2 / Arch Minor 7): this job holds ONE of the two
     job-pool workers while the nested 4-thread pool runs, with

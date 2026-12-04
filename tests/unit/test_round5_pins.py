@@ -182,9 +182,9 @@ def test_malformed_hf_ui_port_env_warns_and_falls_back(monkeypatch,
 # Security L-1: job-failure tracebacks are scrubbed before logging
 # ---------------------------------------------------------------------------
 
-def test_job_failure_traceback_is_scrubbed_before_logging(monkeypatch, caplog):
+def test_job_failure_traceback_redacted_before_logging(monkeypatch, caplog):
     """Security L-1: a job-failure traceback must be scrubbed with the
-    SAME _scrub() pass as the persisted state.json fields BEFORE it
+    SAME scrub_error() pass as the persisted state.json fields BEFORE it
     hits the log — pre-fix only the persisted fields were scrubbed and
     the raw traceback (whose last line carries the exception message,
     e.g. a requests URL with token=<key>) landed in docker logs.
@@ -260,7 +260,7 @@ def test_civitai_download_duplicate_sanitized_names_deduped(monkeypatch):
                                 "files": files}]}
 
     src = CivitaiSource("https://civitai.com")
-    monkeypatch.setattr(src, "_fetch_model", lambda mid: model)
+    monkeypatch.setattr(src, "fetch_model", lambda mid: model)
     payloads = [payload1, payload2]
 
     def fake_get(url, **kw):
@@ -383,16 +383,19 @@ def test_hf_start_download_repo_info_failure_falls_back_to_local_refs(
         def repo_info(self, repo_id):
             raise RuntimeError("network failure")
 
+    import hf_ui.sources.huggingface as hf_src
+    # R10-P2: reset the shared client so the patched HfApi is the one used
+    # (a prior test's fake may still be cached in _HF_API).
+    monkeypatch.setattr(hf_src, "_HF_API", None)
     monkeypatch.setattr(huggingface_hub, "snapshot_download",
                         fake_snapshot_download)
     monkeypatch.setattr(huggingface_hub, "HfApi",
                         lambda *a, **k: _ExplodingApi())
 
-    from hf_ui.sources.huggingface import HuggingFaceSource
     record = state_mod.new_record(
         id="org--fallback", source="huggingface", name="org/fallback",
         repo_id="org/fallback")
-    HuggingFaceSource().start_download(record)
+    hf_src.HuggingFaceSource().start_download(record)
 
     assert record["status"] == "done"
     assert record["publish_date"] is None, \

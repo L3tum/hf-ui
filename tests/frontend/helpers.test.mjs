@@ -27,7 +27,7 @@
 // fails: that is the intended regression tripwire for the extraction
 // mechanism itself.
 //
-// Run: node --test tests/frontend/
+// Run: node --test "tests/frontend/*.test.mjs"
 //
 // NOTE: this file intentionally uses only Node builtins (node:test,
 // node:assert/strict, node:fs) — the repo has zero JS dependencies and
@@ -58,8 +58,13 @@ assert.ok(
 const {
   esc, humanSize, fmtDate,
   srcBadge, nameLink, rowHtml, discItemHtml,
+  pickPollIntervalMs, filterModels, buildDeleteItems,
+  POLL_ACTIVE_MS, POLL_IDLE_MS,
+  AUTH_MAX_PROMPTS, authNextAction, buildBasicAuthHeader,
 } = new Function(
-  block + "\nreturn { esc, humanSize, fmtDate, srcBadge, nameLink, rowHtml, discItemHtml };",
+  block + "\nreturn { esc, humanSize, fmtDate, srcBadge, nameLink, rowHtml, discItemHtml, "
+        + "pickPollIntervalMs, filterModels, buildDeleteItems, POLL_ACTIVE_MS, POLL_IDLE_MS, "
+        + "AUTH_MAX_PROMPTS, authNextAction, buildBasicAuthHeader };",
 )();
 
 // ---------------------------------------------------------------- esc()
@@ -229,4 +234,144 @@ test("discItemHtml: hostile discovered item stays inside its attribute quotes", 
   // cache_dir is escaped in the "cache: ..." subtitle.
   assert.ok(!out.includes("<b>cache</b>"));
   assert.ok(out.includes("cache: &lt;b&gt;cache&lt;/b&gt;"));
+});
+
+// --------------------------------------------------------------- R8-T1
+// R8-T1 (review finding Tests Major-1): ~250 lines of app logic had no
+// tests; the three pure decision points (adaptive-poll choice, the
+// hot/not-hot/all filter predicate, the delete-confirm file list) were
+// moved into the marked block and are pinned here against their exact
+// pre-extraction behavior.
+
+test("R8-T1: POLL_ACTIVE_MS / POLL_IDLE_MS pin the interval literals", () => {
+  assert.equal(POLL_ACTIVE_MS, 5000);
+  assert.equal(POLL_IDLE_MS, 15000);
+});
+
+test("R8-T1: pickPollIntervalMs — changed -> active (5000), unchanged -> idle (15000)", () => {
+  assert.equal(pickPollIntervalMs(true), 5000);
+  assert.equal(pickPollIntervalMs(false), 15000);
+});
+
+// filterModels fixture: hot:true / hot:false / hot key MISSING (twice).
+// The "hot" filter must be `m.hot === true` — a model missing the key
+// must NOT appear; "not-hot" is `!m.hot`, which INCLUDES missing-key.
+const filterFixture = [
+  { name: "hot-model", hot: true },
+  { name: "cold-model", hot: false },
+  { name: "no-key-a" },
+  { name: "no-key-b" },
+];
+
+test("R8-T1: filterModels 'hot' -> only m.hot === true (missing key excluded)", () => {
+  assert.deepEqual(
+    filterModels(filterFixture, "hot").map((m) => m.name),
+    ["hot-model"],
+  );
+});
+
+test("R8-T1: filterModels 'not-hot' -> everything with hot !== true (missing key included)", () => {
+  assert.deepEqual(
+    filterModels(filterFixture, "not-hot").map((m) => m.name),
+    ["cold-model", "no-key-a", "no-key-b"],
+  );
+});
+
+test("R8-T1: filterModels 'all' -> everything", () => {
+  assert.deepEqual(
+    filterModels(filterFixture, "all").map((m) => m.name),
+    ["hot-model", "cold-model", "no-key-a", "no-key-b"],
+  );
+});
+
+// buildDeleteItems pins the EXACT strings the confirm modal renders
+// (verbatim from the pre-extraction inline code in askDelete).
+test("R8-T1: buildDeleteItems — HF model (hot + local_dir) -> 4 lines in order", () => {
+  assert.deepEqual(
+    buildDeleteItems({ source: "huggingface", repo_id: "org/repo", hot: true, local_dir: "/models/org/repo" }),
+    [
+      "cold cache: $HF_HOME_COLD/hub/models--org--repo",
+      "hot cache: $HF_HOME_HOT/hub/models--org--repo",
+      "materialized dir: /models/org/repo",
+      "the tracking record in state.json",
+    ],
+  );
+});
+
+test("R8-T1: buildDeleteItems — HF model without hot/local_dir -> 2 lines", () => {
+  assert.deepEqual(
+    buildDeleteItems({ source: "huggingface", repo_id: "org/repo" }),
+    [
+      "cold cache: $HF_HOME_COLD/hub/models--org--repo",
+      "the tracking record in state.json",
+    ],
+  );
+});
+
+test("R8-T1: buildDeleteItems — Civitai model (hot) -> cold files + hot files + tracking record", () => {
+  assert.deepEqual(
+    buildDeleteItems({ source: "civitai.com", civitai_dir: "42-x", hot: true }),
+    [
+      "cold files: $MODEL_ROOT/civitai/42-x",
+      "hot files: $HOT_MODEL_ROOT/civitai/42-x",
+      "the tracking record in state.json",
+    ],
+  );
+});
+
+test("R8-T1: buildDeleteItems — Civitai model without hot -> 2 lines", () => {
+  assert.deepEqual(
+    buildDeleteItems({ source: "civitai.com", civitai_dir: "42-x" }),
+    [
+      "cold files: $MODEL_ROOT/civitai/42-x",
+      "the tracking record in state.json",
+    ],
+  );
+});
+
+test("R8-T1: buildDeleteItems — unknown source -> only the tracking-record line", () => {
+  assert.deepEqual(buildDeleteItems({}), ["the tracking record in state.json"]);
+});
+
+// --------------------------------------------------------------- R8-SecF3
+// R8-SecF3 (round-8 security re-review, finding F-3): in auth mode the
+// browser's page-load Basic challenge is NOT replayed on fetch() calls,
+// so api() prompts for credentials on the first HTTP 401, builds an
+// in-memory Basic header, attaches it to every subsequent call, and
+// retries the failed call once. The decision (prompt / giveup / none)
+// and the header builder are pure and live in the marked block; these
+// pins lock the prompt budget and the give-up semantics.
+
+test("R8-SecF3: AUTH_MAX_PROMPTS === 3", () => {
+  assert.equal(AUTH_MAX_PROMPTS, 3);
+});
+
+test("R8-SecF3: authNextAction(200, 0, false) === 'none'; authNextAction(0, 0, false) === 'none' (fetch rejection never prompts)", () => {
+  assert.equal(authNextAction(200, 0, false), "none");
+  assert.equal(authNextAction(0, 0, false), "none");
+});
+
+test("R8-SecF3: authNextAction(401, 0, false) === 'prompt'", () => {
+  assert.equal(authNextAction(401, 0, false), "prompt");
+});
+
+test("R8-SecF3: authNextAction(401, 3, false) === 'giveup' (budget exhausted)", () => {
+  assert.equal(authNextAction(401, 3, false), "giveup");
+});
+
+test("R8-SecF3: authNextAction(401, 0, true) === 'giveup' (cancelled earlier); authNextAction(401, 2, true) === 'giveup'", () => {
+  assert.equal(authNextAction(401, 0, true), "giveup");
+  assert.equal(authNextAction(401, 2, true), "giveup");
+});
+
+test("R8-SecF3: buildBasicAuthHeader('tom', 's3cr3t') === 'Basic ' + btoa('tom:s3cr3t')", () => {
+  assert.equal(buildBasicAuthHeader("tom", "s3cr3t"), "Basic " + btoa("tom:s3cr3t"));
+});
+
+test("R8-SecF3: buildBasicAuthHeader('', '') === 'Basic ' + btoa(':') (degenerate but valid header)", () => {
+  assert.equal(buildBasicAuthHeader("", ""), "Basic " + btoa(":"));
+});
+
+test("R8-SecF3: buildBasicAuthHeader('bad', 'pw€') === null (€ is U+20AC, outside Latin-1 -> btoa throws)", () => {
+  assert.equal(buildBasicAuthHeader("bad", "pw€"), null);
 });

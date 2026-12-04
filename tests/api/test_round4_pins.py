@@ -22,7 +22,7 @@ from tests.fakes import _FakeStreamResponse  # R6-S2
 # ------------------------------------------------------- H-4: civitai add
 def test_civitai_add_route_happy_path_end_to_end(client, monkeypatch):
     """Tests H-4: POST /api/models with a Civitai model id — the full
-    production success path at API level: resolve via _fetch_model,
+    production success path at API level: resolve via fetch_model,
     queued background download job (streamed via session.get), and a
     settled status="done" record with version id, recorded files and the
     file actually on disk under $CIVITAI_DIR_COLD."""
@@ -51,7 +51,7 @@ def test_civitai_add_route_happy_path_end_to_end(client, monkeypatch):
     }
     # Class-level patch: SOURCES["civitai.com"] is a shared instance used
     # by BOTH the route thread (resolve) and the job worker (start_download).
-    monkeypatch.setattr(CivitaiSource, "_fetch_model",
+    monkeypatch.setattr(CivitaiSource, "fetch_model",
                         lambda self, mid: model_payload)
 
     def fake_get(url, **kw):

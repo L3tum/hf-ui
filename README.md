@@ -44,9 +44,9 @@ LAN.
   be imported and managed without re-downloading.
 - **Delete**: removes cold + hot copies (guarded to `$MODEL_ROOT` /
   `$HOT_MODEL_ROOT`) and the state record.
-- **Torrent**: registered as a source but **planned, not implemented**
-  (the UI lists "Torrent (planned)" disabled; `POST /api/models` with
-  `source: "torrent"` returns 400). Planned approach:
+- **Torrent**: planned, not implemented (not a registered source —
+  `POST /api/models` with `source: "torrent"` returns 400; the UI lists
+  "Torrent (planned)" disabled). Planned approach:
   - run an aria2c daemon (or libtorrent) inside the container, driven
     via its JSON-RPC HTTP interface;
   - UI input: a .torrent file URL (or the base64 of the .torrent body);
@@ -94,7 +94,12 @@ Set `HF_UI_USERNAME` and `HF_UI_PASSWORD` to enable HTTP Basic auth for the
 entire API **and** the UI (the browser will prompt). This is required if port
 8080 is reachable from beyond your LAN: the API can download, delete, and
 re-arrange your model storage. When both variables are unset the app runs
-unauthenticated and logs a loud warning at startup.
+unauthenticated and logs a loud warning at startup. In auth mode the
+browser prompts when the page loads, and the UI itself prompts for the
+same credentials on the first API call — `fetch()` does not replay the
+page-load Basic challenge — and keeps them in page memory only: they are
+never written to `localStorage`/`sessionStorage`, and a page reload
+re-prompts.
 
 ## Environment variables
 
@@ -143,6 +148,14 @@ Civitai files live in `$MODEL_ROOT/civitai/<modelId>-<slug>/` (cold) and
   the old-version hot copy is kept intact (it is still the last working
   copy) — and you recover by re-running update (or delete +
   re-make-hot).
+- **Make-hot refuses `status="error"` records with 409** (Security L-2):
+  this prevents serving a partial Civitai download, but also refuses the
+  "download finished, make-hot failed" case where re-making-hot would be
+  safe, and the UI shows no Update button when `update_available` is
+  false. Recovery: run *Update* first (it re-runs the download; for HF
+  models that is a cheap cache-hit re-run that resets the record to
+  `status="done"`, after which make-hot works) — or delete + re-add the
+  model.
 - **Civitai update check**: `GET {base}/api/v1/models/{modelId}` → pick the
   LATEST version (newest `createdAt`) and compare its version id with the
   recorded one — a new release fires the badge; when the version id is
@@ -236,22 +249,16 @@ by hand; records carry `source`, `repo_id` / `civitai_model_id`,
   fix the HTTP request-smuggling / auth-bypass advisory (CVE-2026-48710,
   needing `starlette >=1.0.1`). `starlette` is pinned explicitly so a
   future `fastapi` bump cannot silently regress it.
-- **Startup reconciliation:** on boot, any record left in a busy status by
-  a previously-dead process (crash / OOM / `SIGTERM` mid-download) is
-  marked `error` ("interrupted by server restart") so `DELETE`/`unhot`
-  are not stuck returning `409` forever, and stale `*.part` Civitai
-  downloads + leaked `.state-*.tmp` state temp files are removed
-  (CRIT-2).
-- **Stop semantics:** the job pool runs on **daemon** worker threads, so
-  `docker stop` no longer waits out in-flight (multi-hour) downloads or
-  burns the full stop-timeout — the process exits promptly. Any
-  interrupted download is caught by startup reconciliation above (the
-  record comes back as `status: "error"`, deletable/retryable).
-- **Secret scrubbing:** the Civitai API key **and** the HF token are
-  redacted out of download errors before they are logged or persisted to
-  `state.json` (HP-1) — job-failure tracebacks are scrubbed with the same
-  pass before they reach the log (Security L-1), not just the persisted
-  fields.
+- **Startup reconciliation:** records left in a busy status by a dead
+  process are settled to `error` at boot and stale `*.part` Civitai files
+  are swept (full treatment: `docs/SECURITY.md` — Stuck jobs / CRIT-2).
+- **Stop semantics:** the job pool runs on daemon threads, so
+  `docker stop` exits promptly without waiting out multi-hour downloads;
+  interrupted downloads are caught by startup reconciliation
+  (`docs/SECURITY.md`).
+- **Secret scrubbing:** the Civitai API key and the HF token are
+  redacted out of errors before they reach state.json, HTTP responses, or
+  the server log (`docs/SECURITY.md` — HP-1 / Security L-1).
 - **Resumable Civitai downloads:** when a Civitai file download fails
   mid-stream, the partial `.part` file — plus a tiny `.part.meta`
   sidecar identifying the logical file — is **kept**, so the next
@@ -297,9 +304,10 @@ block from `hf_ui/static/index.html` verbatim.
 live network, live Hugging Face / Civitai repos, and writes to the hot
 cache — run it manually before releases.
 
-Coverage is gated: `.coveragerc` sets `fail_under = 85` (measured
-baseline at introduction: 87%). CI fails if the library's coverage
-falls below the floor.
+Coverage is gated: `.coveragerc` enables branch coverage (`branch =
+true`) and sets `fail_under = 95` (measured branch-inclusive baseline
+at introduction: 98%). CI fails if the library's coverage falls below
+the floor.
 
 ## Development / smoke test
 

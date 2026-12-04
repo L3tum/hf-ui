@@ -229,3 +229,75 @@ def test_is_safe_civitai_dir():
     assert not _is_safe_civitai_dir(os.path.join(base, "..", "secret"))
     assert not _is_safe_civitai_dir("/etc")
     assert not _is_safe_civitai_dir(os.path.join(config.MODEL_ROOT, "not-civitai"))
+
+
+# ---------------------------------------------------------------- R8-SecF1: CSRF origin guard
+def _seed_record(client):
+    r = client.post("/api/models",
+                    json={"name": "org/csrf", "source": "huggingface"})
+    assert r.status_code == 202, r.text
+    return r.json()["id"]
+
+
+def test_cross_origin_origin_rejected_on_mutation_route(client):
+    """R8-SecF1: body-less POSTs to /hot are CORS-'simple' — a malicious
+    page fires them cross-origin with NO preflight (empirically
+    demonstrated in the round-8 security re-review). The guard rejects
+    any mutating /api/ request whose Origin does not match the Host
+    header BEFORE the route runs."""
+    rid = _seed_record(client)
+    r = client.post(f"/api/models/{rid}/hot",
+                    headers={"Origin": "https://evil.example"})
+    assert r.status_code == 403
+    assert "cross-origin" in r.json()["error"]
+
+
+def test_null_origin_rejected_on_mutation_route(client):
+    """Origin: 'null' (sandboxed iframes, file:// pages) fails closed."""
+    rid = _seed_record(client)
+    r = client.post(f"/api/models/{rid}/hot", headers={"Origin": "null"})
+    assert r.status_code == 403
+
+
+def test_same_host_wrong_port_rejected(client):
+    rid = _seed_record(client)
+    # TestClient serves on implicit port 80 (host 'testserver') — an
+    # explicit foreign port on the same hostname is still cross-origin.
+    r = client.post(f"/api/models/{rid}/hot",
+                    headers={"Origin": "http://testserver:9999"})
+    assert r.status_code == 403
+
+
+def test_same_origin_origin_passes_guard(client):
+    """The bundled UI is same-origin: its POSTs carry an Origin matching
+    the Host header and must NOT be refused by the guard (a route-level
+    response — 202 queued or 409 busy — proves the request reached the
+    route)."""
+    rid = _seed_record(client)
+    r = client.post(f"/api/models/{rid}/hot",
+                    headers={"Origin": "http://testserver"})
+    assert r.status_code != 403, r.text
+
+
+def test_no_origin_passes_guard(client):
+    """Non-browser API clients (curl) send no Origin at all — they are
+    not browser cross-origin requests and must pass."""
+    rid = _seed_record(client)
+    r = client.post(f"/api/models/{rid}/hot")
+    assert r.status_code != 403, r.text
+
+
+def test_cross_origin_get_not_rejected(client):
+    """GETs are not mutating — the guard only covers POST/DELETE under
+    /api/ (read endpoints stay reachable cross-origin, as before)."""
+    r = client.get("/api/models", headers={"Origin": "https://evil.example"})
+    assert r.status_code == 200
+
+
+def test_cross_origin_delete_rejected(client):
+    """DELETE is not CORS-'simple' (browsers preflight it), but the
+    guard covers it too, defense in depth."""
+    rid = _seed_record(client)
+    r = client.delete(f"/api/models/{rid}",
+                      headers={"Origin": "https://evil.example"})
+    assert r.status_code == 403

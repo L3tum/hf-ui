@@ -127,7 +127,7 @@ def test_import_civitai_suffix_slugified_matches_add_route(client, monkeypatch):
     import hf_ui.sources.civitai as civ
 
     monkeypatch.setattr(
-        civ.CivitaiSource, "_fetch_model",
+        civ.CivitaiSource, "fetch_model",
         lambda self, model_id: {"id": 42, "createdAt": None,
                                 "modelVersions": []})
 

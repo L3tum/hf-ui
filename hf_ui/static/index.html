@@ -152,6 +152,15 @@
     display: none;
   }
   .toast.err { border-color: #6e2a26; color: #ffb4ae; }
+
+  /* R8-SecF3: persistent auth-failure banner (auth mode only) — reuses
+     the .toast.err palette. Shown once when the credential flow gives up. */
+  #authbanner {
+    display: none;
+    max-width: 1280px; margin: 16px auto 0;
+    border: 1px solid #6e2a26; border-radius: 8px; background: #1b2433;
+    color: #ffb4ae; padding: 10px 14px; font-size: 13px;
+  }
 </style>
 </head>
 <body>
@@ -159,6 +168,11 @@
   <h1>hf<span class="dot">-</span>ui</h1>
   <span class="sub">model download manager &mdash; Hugging Face + Civitai</span>
 </header>
+
+<!-- R8-SecF3: persistent banner, shown exactly once when the auth-mode
+     credential flow gives up (cancel or budget exhausted). -->
+<div id="authbanner">hf-ui requires authentication &mdash; API calls are being rejected (401). Reload the page to enter credentials again.</div>
+
 <main>
 
   <div class="panel">
@@ -335,6 +349,61 @@ function discItemHtml(d) {
     <button class="small primary" data-action="import-disc" data-body='${esc(JSON.stringify(body))}'>Import</button>
   </div>`;
 }
+
+// R8-T1: the adaptive-poll constants, moved into the marked block (from
+// the refresh section below) so the node --test suite pins the literals
+// next to the decision that uses them.
+const POLL_ACTIVE_MS = 5000;
+const POLL_IDLE_MS = 15000;
+// R8-T1: the adaptive-poll decision is pure (changed payload -> active
+// interval, unchanged -> idle back-off) — it lives in the marked block
+// so the node --test suite pins it.
+function pickPollIntervalMs(changed) {
+  return changed ? POLL_ACTIVE_MS : POLL_IDLE_MS;
+}
+
+// R8-T1: the hot / not-hot / all filter predicate, pure.
+function filterModels(models, filter) {
+  return models.filter((m) =>
+    filter === "hot" ? m.hot === true : filter === "not-hot" ? !m.hot : true);
+}
+
+// R8-T1: buildDeleteItems(m) — the confirm-modal file list. Pure over
+// the record shape the API returns (same fields render() uses).
+function buildDeleteItems(m) {
+  const items = [];
+  if (m.source === "huggingface") {
+    items.push(`cold cache: $HF_HOME_COLD/hub/models--${esc((m.repo_id || "").replace("/", "--"))}`);
+    if (m.hot) items.push(`hot cache: $HF_HOME_HOT/hub/models--${esc((m.repo_id || "").replace("/", "--"))}`);
+    if (m.local_dir) items.push(`materialized dir: ${esc(m.local_dir)}`);
+  } else if (m.source && m.source.startsWith("civitai")) {
+    items.push(`cold files: $MODEL_ROOT/civitai/${esc(m.civitai_dir || m.id)}`);
+    if (m.hot) items.push(`hot files: $HOT_MODEL_ROOT/civitai/${esc(m.civitai_dir || m.id)}`);
+  }
+  items.push(`the tracking record in state.json`);
+  return items;
+}
+// R8-SecF3: auth-mode credential flow (memory-only, never persisted).
+const AUTH_MAX_PROMPTS = 3;
+// status: the HTTP status of the just-received response (0 = fetch
+// rejected, never reaches here). promptsUsed: prompts shown this page
+// session. givenUp: user cancelled a prompt (or budget exhausted).
+// Returns "prompt" (401 + budget left + not given up), "giveup"
+// (401 but prompting is done for this page session), or "none".
+function authNextAction(status, promptsUsed, givenUp) {
+  if (status !== 401) return "none";
+  if (givenUp || promptsUsed >= AUTH_MAX_PROMPTS) return "giveup";
+  return "prompt";
+}
+// HTTP Basic header from credentials; null when btoa() rejects the
+// characters (btoa throws on non-Latin1, e.g. emoji).
+function buildBasicAuthHeader(user, pass) {
+  try {
+    return "Basic " + btoa(user + ":" + pass);
+  } catch {
+    return null;
+  }
+}
 /* hf-ui:end-pure-helpers */
 function toast(msg, isErr) {
   const t = $("toast");
@@ -345,8 +414,74 @@ function toast(msg, isErr) {
   t._h = setTimeout(() => (t.style.display = "none"), 4000);
 }
 
+// R8-SecF3: auth-mode support — the browser's page-load Basic
+// challenge is NOT replayed on fetch() calls, so the UI builds its
+// own Authorization header on the first 401. MEMORY ONLY: never
+// localStorage/sessionStorage (the app's security posture keeps
+// secrets out of any persistent store). A page reload re-prompts.
+let _authHeader = null;
+let _authPrompts = 0;
+let _authGivenUp = false;
+let _authBannerShown = false;
+
 async function api(path, opts) {
-  const r = await fetch(path, opts);
+  // R8-SecF3: merge the in-memory Basic header into a copy of the
+  // caller's headers. Open mode: _authHeader stays null forever (the
+  // server never returns 401 when auth is unset), so open-mode
+  // requests are identical to the pre-fix behavior.
+  const headers = Object.assign({}, (opts && opts.headers) || {});
+  if (_authHeader) headers["Authorization"] = _authHeader;
+  let r;
+  try {
+    r = await fetch(path, { ...(opts || {}), headers });
+  } catch (err) {
+    // R8-Archm4: a fetch REJECTION (network/server gone) used to escape
+    // as an unhandled Promise rejection on every action-click path while
+    // the poll path stayed silent. Surface it once; callers treat
+    // status 0 as "request never reached the server" and must NOT
+    // report success.
+    toast(`request failed: ${(err && err.message) || "network error"}`, true);
+    return { status: 0, body: null };
+  }
+  // R8-SecF3: first HTTP 401 -> prompt once, retry this call once with
+  // the fresh header; budget exhausted / cancelled -> persistent banner.
+  // Unreachable in open mode (no 401s), so open mode never prompts.
+  const action = authNextAction(r.status, _authPrompts, _authGivenUp);
+  if (action === "prompt") {
+    _authPrompts++;
+    const u = prompt("hf-ui username:");
+    if (u === null) {      // cancelled -> no more prompting this page
+      _authGivenUp = true; // session (re-prompting every 5 s poll would
+    } else {               // be hostile); set BEFORE any retry path.
+      const p = prompt("hf-ui password:");
+      if (p === null) {
+        _authGivenUp = true;
+      } else {
+        const hdr = buildBasicAuthHeader(u, p);
+        if (hdr === null) {   // btoa() rejected the characters
+          toast("credentials contain unsupported characters", true);
+          _authGivenUp = true;
+        } else {
+          _authHeader = hdr;  // memory-only: never written anywhere
+          headers["Authorization"] = hdr;
+          try {
+            r = await fetch(path, { ...(opts || {}), headers });  // retry once
+          } catch (err2) {
+            // Same R8-Archm4 contract for the retry: a rejection must
+            // also come back as status 0, never as a throw.
+            toast(`request failed: ${(err2 && err2.message) || "network error"}`, true);
+            return { status: 0, body: null };
+          }
+        }
+      }
+    }
+  } else if (action === "giveup" && !_authBannerShown) {
+    // R8-SecF3: shown exactly once; while it is visible prompt() can
+    // never re-fire (action can no longer be "prompt": givenUp stays
+    // true or the prompt budget stays exhausted).
+    $("authbanner").style.display = "block";
+    _authBannerShown = true;
+  }
   let body = null;
   try { body = await r.json(); } catch { /* non-json */ }
   return { status: r.status, body };
@@ -360,9 +495,8 @@ let refreshing = false;  // HP-3: in-flight guard (no overlapping polls)
 // L-1: adaptive interval — 5 s while the payload changes (a job in
 // flight mutates status/message each step), backing off to 15 s once
 // consecutive polls return identical data (idle library). Resets to
-// 5 s on the first change.
-const POLL_ACTIVE_MS = 5000;
-const POLL_IDLE_MS = 15000;
+// 5 s on the first change. R8-T1: the constants moved into the marked
+// pure-helpers block so the node --test suite pins them.
 let pollMs = POLL_ACTIVE_MS;
 let pollTimer = null;
 function scheduleRefresh() {
@@ -380,15 +514,21 @@ async function refresh() {
     // Skip the re-render entirely when nothing changed (perf: the table used
     // to be fully re-written every 5 s even for an idle library).
     const key = JSON.stringify(data);
-    if (key !== lastRenderKey) {
+    const changed = key !== lastRenderKey;
+    if (changed) {
       lastRenderKey = key;
       lastData = data;
       render();
-      pollMs = POLL_ACTIVE_MS;   // something changed -> poll fast again
-    } else {
-      pollMs = POLL_IDLE_MS;     // unchanged -> back off
     }
-  } catch { /* server briefly unreachable; keep old data */ }
+    // Adaptive interval: active cadence while the payload is still
+    // changing, idle back-off once it stops (Tests M3). R8-T1: the
+    // decision is pickPollIntervalMs() in the marked block.
+    pollMs = pickPollIntervalMs(changed);
+  } catch {
+    // R8-Archm4: fetch rejections are handled by api() now (error toast
+    // + status 0 -> the !data bail above); this only guards other
+    // errors. Keep old data either way.
+  }
   finally {
     refreshing = false;
     scheduleRefresh();          // L-1: self-rescheduling, adaptive delay
@@ -400,8 +540,7 @@ async function refresh() {
 // hf-ui:begin/end-pure-helpers block above so the node --test suite can
 // execute them against hostile records.
 function render() {
-  const models = lastData.models.filter((m) =>
-    filter === "hot" ? m.hot === true : filter === "not-hot" ? !m.hot : true);
+  const models = filterModels(lastData.models, filter);  // R8-T1
   $("rows").innerHTML = models.length
     ? models.map(rowHtml).join("")
     : '<tr class="empty"><td colspan="8">No models tracked yet. Add one above.</td></tr>';
@@ -421,6 +560,7 @@ async function addModel() {
   $("add-btn").disabled = true;
   try {
     const { status, body } = await post("/api/models", { source, name, local_dir, include });
+    if (status === 0) return;   // R8-Archm4: fetch rejected; api() toasted
     if (status === 409 && body && body.candidates) {
       candPayload = { source, local_dir, include };
       showCand(body.candidates);
@@ -466,6 +606,7 @@ async function confirmCand() {
   if (candPayload.local_dir) body.local_dir = candPayload.local_dir;
   if (candPayload.include) body.include = candPayload.include;
   const { status, body: rb } = await post("/api/models", body);
+  if (status === 0) return;   // R8-Archm4: fetch rejected; api() toasted
   if (status >= 400) toast((rb && (rb.error || rb.detail)) || "add failed", true);
   else toast(`Added: ${rb.id} — download queued`);
   refresh();
@@ -477,6 +618,7 @@ function closeCand() { $("cand-modal").classList.remove("open"); }
 // handler code, so record ids cannot break out of the markup (stored XSS fix).
 async function callOp(url, id) {
   const { status, body } = await api(url, { method: "POST" });
+  if (status === 0) return;   // R8-Archm4: fetch rejected; api() toasted
   if (status === 409) {
     toast((body && (body.error || body.detail)) || "model is busy", true);
     return;
@@ -495,12 +637,14 @@ async function callOp(url, id) {
 async function checkOne(id) {
   toast(`Checking ${id} for updates...`);
   const { status, body } = await post(`/api/models/${encodeURIComponent(id)}/check-updates`);
+  if (status === 0) return;   // R8-Archm4: fetch rejected; api() toasted
   if (status >= 400) toast((body && (body.error || body.detail)) || "check failed", true);
   refresh();
 }
 async function checkAll() {
   const force = $("check-force").checked;
   const { status, body } = await post("/api/models/check-updates", { force });
+  if (status === 0) return;   // R8-Archm4: fetch rejected; api() toasted
   if (status >= 400) toast((body && (body.error || body.detail)) || "check failed", true);
   else if (body && body.queued === false) toast("update check already running", true);
   else toast(`Update check queued${force ? " (forced)" : ""}`);
@@ -529,17 +673,8 @@ document.addEventListener("click", async (e) => {
 function askDelete(id) {
   const m = lastData.models.find((x) => x.id === id);
   if (!m) return;
-  const items = [];
-  if (m.source === "huggingface") {
-    items.push(`cold cache: $HF_HOME_COLD/hub/models--${esc((m.repo_id || "").replace("/", "--"))}`);
-    if (m.hot) items.push(`hot cache: $HF_HOME_HOT/hub/models--${esc((m.repo_id || "").replace("/", "--"))}`);
-    if (m.local_dir) items.push(`materialized dir: ${esc(m.local_dir)}`);
-  } else if (m.source && m.source.startsWith("civitai")) {
-    items.push(`cold files: $MODEL_ROOT/civitai/${esc(m.civitai_dir || m.id)}`);
-    if (m.hot) items.push(`hot files: $HOT_MODEL_ROOT/civitai/${esc(m.civitai_dir || m.id)}`);
-  }
-  items.push(`the tracking record in state.json`);
-  $("del-list").innerHTML = items.map((i) => `<li>${i}</li>`).join("");
+  // R8-T1: the item list is buildDeleteItems(m) in the marked block.
+  $("del-list").innerHTML = buildDeleteItems(m).map((i) => `<li>${i}</li>`).join("");
   delId = id;
   $("del-modal").classList.add("open");
 }
@@ -548,6 +683,7 @@ async function confirmDelete() {
   const id = delId;
   closeDel();
   const { status, body } = await api(`/api/models/${encodeURIComponent(id)}`, { method: "DELETE" });
+  if (status === 0) return;   // R8-Archm4: fetch rejected; api() toasted
   if (status >= 400) {
     toast((body && (body.error || body.detail)) || `delete failed (${status})`, true);
   } else toast(`Delete queued for ${id}`);
@@ -557,6 +693,7 @@ function closeDel() { $("del-modal").classList.remove("open"); delId = null; }
 
 async function importDisc(body) {
   const { status, body: rb } = await post("/api/discovered/import", body);
+  if (status === 0) return;   // R8-Archm4: fetch rejected; api() toasted
   if (status >= 400) toast((rb && (rb.error || rb.detail)) || "import failed", true);
   else toast(`Imported: ${rb && rb.id}`);
   refresh();

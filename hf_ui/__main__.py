@@ -19,6 +19,8 @@ import sys
 
 import uvicorn
 
+from .util import env_int
+
 _LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1")
 
 
@@ -41,16 +43,15 @@ def _port_default() -> int:
     footgun: `HF_UI_PORT:` in an env block) used to crash the CLI
     before argparse even ran (`int('')` -> ValueError); malformed
     values warn to stderr and fall back to the default instead
-    (mirrors stats.py F7 for HF_UI_CHECK_INTERVAL)."""
-    raw = (os.environ.get("HF_UI_PORT") or "").strip()
-    if not raw:
-        return 8080
-    try:
-        return int(raw)
-    except ValueError:
+    (mirrors stats.py F7 for HF_UI_CHECK_INTERVAL).
+    Ponytail S1: the read-parse core is util.env_int (shared with
+    stats._check_interval_seconds)."""
+    value, raw = env_int("HF_UI_PORT", 8080)
+    if raw is not None:
         print(f"R6-Lint-2: HF_UI_PORT={raw!r} is not an integer; "
               "using the default (8080)", file=sys.stderr)
         return 8080
+    return value
 
 
 def main() -> None:

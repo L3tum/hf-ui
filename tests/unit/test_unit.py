@@ -121,7 +121,7 @@ def test_iso_value_handles_datetime_and_none():
     # the unreachable str(v) branch — callers pass datetimes only.
 
 
-def test_civitai_record_size_is_cold_only():
+def test_civitai_record_size_is_cold_only(monkeypatch):
     """H7 contract: record_size() must NOT double-count the hot copy."""
 
     cold = os.path.join(tempfile.mkdtemp(), "civitai")
@@ -132,17 +132,16 @@ def test_civitai_record_size_is_cold_only():
         os.makedirs(d)
         with open(os.path.join(d, "f.bin"), "wb") as f:
             f.write(b"x" * size)
-    old_cold, old_hot = config.CIVITAI_DIR_COLD, config.CIVITAI_DIR_HOT
-    try:
-        config.CIVITAI_DIR_COLD, config.CIVITAI_DIR_HOT = cold, hot
-        src = CivitaiSource("https://civitai.com")
-        rec = state_mod.new_record(id="civitai-55-size-test", source="civitai.com",
-                                   name="size-test", civitai_dir=model_dir, hot=True)
-        assert src.record_size(rec) == 1000, "must count cold bytes only"
-        from hf_ui import stats
-        assert stats.hot_size(rec) == 2000
-    finally:
-        config.CIVITAI_DIR_COLD, config.CIVITAI_DIR_HOT = old_cold, old_hot
+    # Ponytail S2: monkeypatch.setattr, not manual save/restore — a
+    # failed assertion mid-try would otherwise leave config mutated.
+    monkeypatch.setattr(config, "CIVITAI_DIR_COLD", cold)
+    monkeypatch.setattr(config, "CIVITAI_DIR_HOT", hot)
+    src = CivitaiSource("https://civitai.com")
+    rec = state_mod.new_record(id="civitai-55-size-test", source="civitai.com",
+                               name="size-test", civitai_dir=model_dir, hot=True)
+    assert src.record_size(rec) == 1000, "must count cold bytes only"
+    from hf_ui import stats
+    assert stats.hot_size(rec) == 2000
 
 
 # ---------------------------------------------------------------- helpers
@@ -155,7 +154,7 @@ def test_repo_dir_name():
     assert repo_dir_name("org/my-model") == "models--org--my-model"
 
 
-def test_download_commit_sha_from_refs():
+def test_download_commit_sha_from_refs(monkeypatch):
     # _downloaded_commit_sha(repo_id, result): refs/main read from cold cache
 
     fake_home = tempfile.mkdtemp()
@@ -164,15 +163,11 @@ def test_download_commit_sha_from_refs():
     sha = "a" * 40
     with open(os.path.join(repo_dir, "refs", "main"), "w") as f:
         f.write(sha + "\n")
-    old = config.HF_HOME_COLD
-    try:
-        config.HF_HOME_COLD = fake_home
-        assert _downloaded_commit_sha("org/x", "/whatever/path") == sha
-    finally:
-        config.HF_HOME_COLD = old
+    monkeypatch.setattr(config, "HF_HOME_COLD", fake_home)
+    assert _downloaded_commit_sha("org/x", "/whatever/path") == sha
 
 
-def test_fix_shared_blob_links_repairs_outsider_symlinks():
+def test_fix_shared_blob_links_repairs_outsider_symlinks(monkeypatch):
     """make-hot must repair repo symlinks that resolve outside the repo dir
     (the Xet case: ../../blobs/73/<hash> -> <hot_home>/hub/blobs/73/<hash>)."""
 
@@ -189,23 +184,20 @@ def test_fix_shared_blob_links_repairs_outsider_symlinks():
     os.symlink(os.path.join("..", "..", "..", "blobs", "shared.bin"), link)
     assert not os.path.exists(link)  # target missing in the hot hub yet
 
-    old_cold, old_hot = config.HF_HOME_COLD, config.HF_HOME_HOT
-    try:
-        config.HF_HOME_COLD, config.HF_HOME_HOT = cold_home, hot_home
-        src = HuggingFaceSource()
-        src._fix_shared_blob_links(hot_repo)
-        # After repair the symlink must resolve and stay inside the hot hub
-        assert os.path.exists(link)
-        target = os.path.realpath(link)
-        assert target.startswith(os.path.realpath(hot_hub) + os.sep), \
-            f"symlink escapes hot hub: {target}"
-        with open(link, "rb") as fh:
-            assert fh.read() == b"shared"
-    finally:
-        config.HF_HOME_COLD, config.HF_HOME_HOT = old_cold, old_hot
+    monkeypatch.setattr(config, "HF_HOME_COLD", cold_home)
+    monkeypatch.setattr(config, "HF_HOME_HOT", hot_home)
+    src = HuggingFaceSource()
+    src._fix_shared_blob_links(hot_repo)
+    # After repair the symlink must resolve and stay inside the hot hub
+    assert os.path.exists(link)
+    target = os.path.realpath(link)
+    assert target.startswith(os.path.realpath(hot_hub) + os.sep), \
+        f"symlink escapes hot hub: {target}"
+    with open(link, "rb") as fh:
+        assert fh.read() == b"shared"
 
 
-def test_fix_shared_blob_links_refuses_outside_hot_hub(caplog):
+def test_fix_shared_blob_links_refuses_outside_hot_hub(caplog, monkeypatch):
     """L-NEW-3 refusal branch: a symlink resolving OUTSIDE the hot hub
     root is refused — logged warning, no repair performed, no exception
     (the link stays dangling)."""
@@ -222,18 +214,15 @@ def test_fix_shared_blob_links_refuses_outside_hot_hub(caplog):
     link = os.path.join(hot_repo, "snapshots", "abc", "model.safetensors")
     os.symlink(os.path.relpath(outside_target, os.path.dirname(link)), link)
 
-    old_cold, old_hot = config.HF_HOME_COLD, config.HF_HOME_HOT
-    try:
-        config.HF_HOME_COLD, config.HF_HOME_HOT = cold_home, hot_home
-        src = HuggingFaceSource()
-        with caplog.at_level(logging.WARNING, logger="hf_ui.huggingface"):
-            src._fix_shared_blob_links(hot_repo)   # must not raise
-        assert any("refusing blob repair outside" in m for m in caplog.messages), \
-            "L-NEW-3: the refusal must be logged"
-        assert not os.path.exists(link), "refused target must not be created"
-        assert not os.path.isfile(outside_target)
-    finally:
-        config.HF_HOME_COLD, config.HF_HOME_HOT = old_cold, old_hot
+    monkeypatch.setattr(config, "HF_HOME_COLD", cold_home)
+    monkeypatch.setattr(config, "HF_HOME_HOT", hot_home)
+    src = HuggingFaceSource()
+    with caplog.at_level(logging.WARNING, logger="hf_ui.huggingface"):
+        src._fix_shared_blob_links(hot_repo)   # must not raise
+    assert any("refusing blob repair outside" in m for m in caplog.messages), \
+        "L-NEW-3: the refusal must be logged"
+    assert not os.path.exists(link), "refused target must not be created"
+    assert not os.path.isfile(outside_target)
 
 
 def test_unhot_with_unsafe_path_raises():
@@ -392,38 +381,38 @@ def test_sanitize_filename_rejects_degenerate_names():
     assert _sanitize_filename("model-v1.safetensors") == "model-v1.safetensors"
 
 
-# ---------------------------------------------------------------- _scrub (Security L-4 / Tests B1)
+# ---------------------------------------------------------- scrub_error (Security L-4 / Tests B1)
 
-def test_scrub_replaces_paths_and_secrets(monkeypatch):
-    """_scrub() is pure string scrubbing — pin the contract: known paths
-    become $VAR names, the Civitai API key and the HF token never
+def test_error_redaction_replaces_paths_and_secrets(monkeypatch):
+    """scrub_error() is pure string scrubbing — pin the contract: known
+    paths become $VAR names, the Civitai API key and the HF token never
     survive (L-NEW-5)."""
     from hf_ui import config
-    from hf_ui.workflows import _scrub
+    from hf_ui.util import scrub_error
 
     msg = f"failed inside {config.MODEL_ROOT}/x and {config.HOT_MODEL_ROOT}/y"
-    out = _scrub(msg)
+    out = scrub_error(msg)
     assert config.MODEL_ROOT not in out
     assert config.HOT_MODEL_ROOT not in out
     assert "$MODEL_ROOT" in out and "$HOT_MODEL_ROOT" in out
 
     monkeypatch.setattr(config, "CIVITAI_API_KEY", "sekrit-token-123")
-    out = _scrub(
+    out = scrub_error(
         "GET https://civitai.red/api/download/models/42?token=sekrit-token-123")
     assert "sekrit-token-123" not in out
     assert "[REDACTED]" in out
     # Empty key (unset) leaves text untouched:
     monkeypatch.setattr(config, "CIVITAI_API_KEY", "")
-    assert _scrub("token=sekrit-token-123") == "token=sekrit-token-123"
+    assert scrub_error("token=sekrit-token-123") == "token=sekrit-token-123"
 
     # L-NEW-5: HF token gets the same treatment (it can leak into HF Hub
     # error messages/URLs just like the Civitai key):
     monkeypatch.setattr(config, "HF_TOKEN", "hf_sekrit_456")
-    out = _scrub("401 Client Error: Authorization: Bearer hf_sekrit_456")
+    out = scrub_error("401 Client Error: Authorization: Bearer hf_sekrit_456")
     assert "hf_sekrit_456" not in out
     assert "[REDACTED]" in out
     monkeypatch.setattr(config, "HF_TOKEN", "")
-    assert _scrub("Bearer hf_sekrit_456") == "Bearer hf_sekrit_456"
+    assert scrub_error("Bearer hf_sekrit_456") == "Bearer hf_sekrit_456"
 
 
 # ---------------------------------------------------------------- job wrappers (Tests B3)

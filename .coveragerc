@@ -1,18 +1,23 @@
-# S-1: coverage gate. The floor is a regression tripwire, not a target:
-# it is set at (measured baseline 87% at introduction) minus 2 points of
-# slack so routine churn cannot red-line CI, while any meaningful
-# coverage loss (dead code paths, untested branches) does.
+# S-1 / R8-T2: coverage gate. Branch coverage is ON (branch = true in
+# [run]), so the Total % is branch-inclusive (statement + branch). The
+# floor is a regression tripwire, not a target: it is set at the
+# measured branch-inclusive baseline (98% at R8-T2 introduction) minus
+# 3 points of slack so routine churn cannot red-line CI, while any
+# meaningful coverage loss (dead code paths, untested branches) does.
 #
 # Run:   python -m coverage run -m pytest -q tests/
 # Check: python -m coverage report          (exits non-zero below floor)
 
 [run]
 source = hf_ui
+# R8-T2: branch coverage is now ON — the Total % in `coverage report`
+# is branch-inclusive (statement + branch), not statement-only.
+branch = true
 
 [report]
 show_missing = True
 skip_empty = True
-fail_under = 85
+fail_under = 95
 exclude_lines =
     pragma: no cover
     raise NotImplementedError

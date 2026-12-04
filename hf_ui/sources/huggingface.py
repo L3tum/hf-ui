@@ -8,7 +8,7 @@ from .. import config
 from ..records import ModelRecord
 
 # R6-Arch-1: now_iso() moved to util.py (leaf clock utility).
-from ..util import SHA_RE, dir_size, iso_value, now_iso, scrub_secrets
+from ..util import SHA_RE, dir_size, iso_value, now_iso, scrub_error, scrub_secrets
 from .base import ModelSource, is_safe_model_path, repo_dir_name
 
 log = logging.getLogger("hf_ui.huggingface")
@@ -24,14 +24,42 @@ def hf_repo_cache_dir(home: str, repo_id: str) -> str:
     return os.path.join(home, "hub", repo_dir_name(repo_id))
 
 
+def hf_repo_dirs_on_disk(home: str, repo_id: str) -> list[str]:
+    """R10-H1: ALL `models--*` dirs under `<home>/hub` whose name equals
+    repo_dir_name(repo_id) case-INSENSITIVELY (sorted, deterministic).
+    [] when the hub dir is missing or os.listdir raises OSError."""
+    hub = os.path.join(home, "hub")
+    if not os.path.isdir(hub):
+        return []
+    target = repo_dir_name(repo_id).lower()
+    try:
+        entries = os.listdir(hub)
+    except OSError:
+        return []
+    return [os.path.join(hub, entry) for entry in sorted(entries)
+            if entry.lower() == target]
+
+
+def hf_repo_dir_on_disk(home: str, repo_id: str) -> str | None:
+    """R8-F4: the on-disk `models--*` dir for `repo_id`, matched
+    case-INSENSITIVELY. HF repo ids are case-insensitive, but a
+    case-sensitive filesystem keeps the original case in the dir name
+    when the repo was downloaded outside hf-ui — so the canonical
+    (lowercased) id must still find the on-disk dir. Returns the actual
+    directory path, or None. R10-H1: first match of
+    hf_repo_dirs_on_disk()."""
+    dirs = hf_repo_dirs_on_disk(home, repo_id)
+    return dirs[0] if dirs else None
+
+
 # L-1: a "sha" that is not 40 lowercase hex chars (a mistagged tag like
 # "v1.2.3", or a user-supplied head_commit) would index a phantom
 # snapshot dir and report 0 bytes instead of warning. Validator is
 # util.SHA_RE (S2: no longer a local duplicate).
 
 
-def hf_head_commit(repo_id: str) -> str | None:
-    """Head commit of a repo in the cold cache (the local refs head).
+def hf_head_commit_dir(repo_dir: str) -> str | None:
+    """Head commit of a repo dir in the cold cache (the local refs head).
 
     R6-B2: huggingface_hub writes refs/<default-branch>, not always
     refs/main — for a repo whose default branch is e.g. 'master',
@@ -40,8 +68,11 @@ def hf_head_commit(repo_id: str) -> str | None:
     2. else the single regular file under refs/ (any default-branch name);
     3. else (zero files, or ambiguous >1) the newest snapshots/<sha>
        dir by mtime (sha-named dirs only), or None if none qualifies.
+
+    R8-F4: takes the ACTUAL on-disk repo dir directly (a case-sensitive
+    FS keeps the original case in the dir name for repos downloaded
+    outside hf-ui) — the lowercased-id delegator is hf_head_commit().
     """
-    repo_dir = hf_repo_cache_dir(config.HF_HOME_COLD, repo_id)
     refs_dir = os.path.join(repo_dir, "refs")
     refs_main = os.path.join(refs_dir, "main")
     if os.path.isfile(refs_main):
@@ -74,6 +105,22 @@ def hf_head_commit(repo_id: str) -> str | None:
         return None
     newest = max(names, key=lambda n: os.path.getmtime(os.path.join(snaps_dir, n)))
     return newest
+
+
+def hf_head_commit(repo_id: str) -> str | None:
+    """Head commit of a repo in the cold cache (the local refs head)."""
+    repo_dir = hf_repo_cache_dir(config.HF_HOME_COLD, repo_id)
+    # R8-F4: a case-variant on-disk dir (a download outside hf-ui on a
+    # case-sensitive FS) keeps the original case — the lowercased path
+    # hf_repo_cache_dir() derives does not exist. Resolve it the same
+    # way the import route does, so refs-based head lookup works for
+    # case-variant repos too (not just the exact lowercased path).
+    if not os.path.isdir(repo_dir):
+        on_disk = hf_repo_dir_on_disk(config.HF_HOME_COLD, repo_id)
+        if on_disk is None:
+            return None
+        repo_dir = on_disk
+    return hf_head_commit_dir(repo_dir)
 
 
 def hf_repo_size(home: str, repo_id: str, head_commit: str | None) -> int:
@@ -145,7 +192,7 @@ class HuggingFaceSource(ModelSource):
     # -- download ---------------------------------------------------------
 
     def start_download(self, record: ModelRecord):
-        from huggingface_hub import HfApi, snapshot_download
+        from huggingface_hub import snapshot_download
 
         repo_id = record["repo_id"]
         local_dir = record.get("local_dir") or None
@@ -155,13 +202,33 @@ class HuggingFaceSource(ModelSource):
             # cannot bypass the route check.
             raise RuntimeError(f"local_dir {local_dir} is not inside a "
                                "managed root")
+        if local_dir and config.is_reserved_model_path(local_dir):
+            # R8-ArchM2: the route check is bypassed by a poisoned
+            # state.json — this is the job-time last line of defense
+            # (L-3's containment re-check alone would pass a local_dir
+            # INSIDE $MODEL_ROOT, e.g. hf-ui's own civitai root).
+            # Fires BEFORE snapshot_download is invoked.
+            raise RuntimeError(
+                f"local_dir {local_dir} is a reserved hf-ui "
+                "infrastructure path")
         log.info("%s: starting snapshot_download (local_dir=%s include=%s)",
                  repo_id, local_dir, record.get("include"))
+        # R10-H1: the lowercased id would make snapshot_download create
+        # a SECOND parallel models--org--repo dir beside the existing
+        # case-variant dir (doubling disk usage on every update) —
+        # derive the case-matched id from the on-disk dir name (the
+        # same convention server._discover uses). record["repo_id"]
+        # stays lowercase everywhere else.
+        on_disk = hf_repo_dir_on_disk(config.HF_HOME_COLD, repo_id)
+        dl_repo_id = repo_id
+        if on_disk and os.path.basename(on_disk) != repo_dir_name(repo_id):
+            disk_name = os.path.basename(on_disk)[len("models--"):]
+            dl_repo_id = disk_name.replace("--", "/", 1)
         # Arch Minor 4: pin the COLD cache root per call — huggingface_hub
         # no longer reads a process-wide HF_HOME env var (config.py used
         # to set it at import time; that mutation is gone).
         result = snapshot_download(
-            repo_id=repo_id,
+            repo_id=dl_repo_id,
             token=config.HF_TOKEN or None,
             cache_dir=os.path.join(config.HF_HOME_COLD, "hub"),
             local_dir=local_dir,
@@ -169,8 +236,9 @@ class HuggingFaceSource(ModelSource):
         )
         info_sha = None
         try:
-            api = HfApi(token=config.HF_TOKEN or None)
-            info = api.repo_info(repo_id)
+            # Perf P2: process-wide HfApi singleton — no fresh client
+            # per download.
+            info = _hf_api().repo_info(repo_id)
             info_sha = getattr(info, "sha", None)
             record["publish_date"] = iso_value(getattr(info, "created_at", None))
             record["remote_last_modified"] = iso_value(getattr(info, "last_modified", None))
@@ -207,7 +275,9 @@ class HuggingFaceSource(ModelSource):
         try:
             info = _hf_api().repo_info(repo_id)
         except Exception as e:
-            log.warning("%s: update check failed: %s", repo_id, e)
+            # R8-SecF2: scrub like every sibling remote-exception log —
+            # huggingface_hub exceptions can embed HF_TOKEN.
+            log.warning("%s: update check failed: %s", repo_id, scrub_error(e))
             record["update_available"] = None
             return
         # Only stamp last_update_check on a successful check, so a failed
@@ -224,7 +294,13 @@ class HuggingFaceSource(ModelSource):
         cold = os.path.join(config.HF_HOME_COLD, "hub", repo_dir_name(repo_id))
         hot = os.path.join(config.HF_HOME_HOT, "hub", repo_dir_name(repo_id))
         if not os.path.isdir(cold):
-            raise RuntimeError(f"cold cache dir missing: {cold}")
+            # R10-H1: a case-variant cold dir (original-case download on
+            # a case-sensitive FS) used to make make_hot fail
+            # permanently.
+            on_disk = hf_repo_dir_on_disk(config.HF_HOME_COLD, repo_id)
+            if on_disk is None:
+                raise RuntimeError(f"cold cache dir missing: {cold}")
+            cold = on_disk
         os.makedirs(os.path.dirname(hot), exist_ok=True)
         log.info("%s: copying %s -> %s", repo_id, cold, hot)
         shutil.copytree(cold, hot, symlinks=True, dirs_exist_ok=True)
@@ -302,7 +378,15 @@ class HuggingFaceSource(ModelSource):
                     log.info("hot cache: copied shared blob from cold: %s", rel)
 
     def unhot(self, record: ModelRecord):
-        hot = os.path.join(config.HF_HOME_HOT, "hub", repo_dir_name(record["repo_id"]))
+        repo_id = record["repo_id"]
+        hot = os.path.join(config.HF_HOME_HOT, "hub", repo_dir_name(repo_id))
+        if not os.path.isdir(hot):
+            # R10-H1: same case-variant resolution as make_hot's cold
+            # side (fall back to the lowercased path when nothing
+            # exists).
+            on_disk = hf_repo_dir_on_disk(config.HF_HOME_HOT, repo_id)
+            if on_disk:
+                hot = on_disk
         if os.path.isdir(hot):
             shutil.rmtree(hot)
         record["hot"] = False
@@ -320,11 +404,22 @@ class HuggingFaceSource(ModelSource):
             if not is_safe_model_path(local_dir):
                 raise RuntimeError(
                     f"refusing to delete {local_dir}: not under MODEL_ROOT or HOT_MODEL_ROOT")
+            if config.is_reserved_model_path(local_dir):
+                # R8-ArchM2: a poisoned state.json record could otherwise
+                # rmtree hf-ui's own infrastructure dirs — a local_dir
+                # INSIDE $MODEL_ROOT passes the containment check above.
+                # Containment-first keeps the existing error message for
+                # outside-root paths unchanged.
+                raise RuntimeError(
+                    f"refusing to delete {local_dir}: reserved hf-ui "
+                    "infrastructure path")
             if os.path.isdir(local_dir):
                 shutil.rmtree(local_dir)
+        # R10-H1: remove EVERY case variant on both sides — the
+        # lowercased-only rmtree left orphaned bytes next to the
+        # removed record.
         for home in (config.HF_HOME_COLD, config.HF_HOME_HOT):
-            d = os.path.join(home, "hub", repo_dir_name(repo_id))
-            if os.path.isdir(d):
+            for d in hf_repo_dirs_on_disk(home, repo_id):
                 shutil.rmtree(d)
         record["hot"] = False
 
@@ -336,4 +431,16 @@ class HuggingFaceSource(ModelSource):
         if local_dir and os.path.isdir(local_dir):
             return dir_size(local_dir)
         head = record.get("remote_sha") or hf_head_commit(repo_id)
+        # R8-F4 (residual): the import route may have resolved a case-
+        # VARIANT on-disk dir (original-case download on a case-sensitive
+        # FS) while tracking the lowercased id — the lowercased path
+        # hf_repo_size() derives does not exist, so it would report 0
+        # bytes for a repo that is fully on disk. Measure the actual
+        # on-disk dir when the lowercased one is absent.
+        cold_dir = hf_repo_cache_dir(config.HF_HOME_COLD, repo_id)
+        if not os.path.isdir(cold_dir):
+            on_disk = hf_repo_dir_on_disk(config.HF_HOME_COLD, repo_id)
+            if on_disk is not None and head and SHA_RE.match(head):
+                return dir_size(os.path.join(on_disk, "snapshots", head))
+            return 0
         return hf_repo_size(config.HF_HOME_COLD, repo_id, head)

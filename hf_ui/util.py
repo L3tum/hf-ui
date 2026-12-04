@@ -1,14 +1,18 @@
 """Leaf helpers shared across modules.
 
-This module deliberately has NO internal imports so it can be imported
-from anywhere (stats, sources/...) without circular-import risk — this is
-why the formerly byte-identical `_dir_size` copies and the cross-module
-private reach-ins (`stats._dir_size`, `stats._iso`) live here now
-(Linting M1 + Ponytail D1/N5).
+Single internal dependency: the leaf config module (R8-LintM6:
+`scrub_error` reads the managed-root constants) — config.py imports
+nothing internal, so this stays import-safe from anywhere (stats,
+sources/...) without circular-import risk. This is why the formerly
+byte-identical `_dir_size` copies and the cross-module private
+reach-ins (`stats._dir_size`, `stats._iso`) live here now (Linting M1
++ Ponytail D1/N5).
 """
 import os
 import re
 from datetime import datetime, timezone
+
+from . import config
 
 # S2: canonical "is this a 40-char lowercase git sha" validator. Pre-fix
 # it was defined twice (stats.py + sources/huggingface.py) as
@@ -70,6 +74,26 @@ def dir_size(path: str) -> int:
     return total
 
 
+def env_int(name: str, default: int) -> tuple[int | None, str | None]:
+    """Ponytail S1: shared read-parse core for int-valued env vars —
+    `__main__._port_default` (HF_UI_PORT) and
+    `stats._check_interval_seconds` (HF_UI_CHECK_INTERVAL) were
+    byte-identical copies of it. Returns (value, raw_or_None):
+    (default, None) when unset/set-but-empty, (int(raw), None) when
+    parseable, (None, raw) when malformed — raw is returned ONLY in the
+    malformed case so each caller warns on its OWN channel (stderr in
+    __main__, log.warning in stats). The os.environ read stays at CALL
+    TIME (stats.py Ponytail N2): tests monkeypatch the env, not a
+    config constant."""
+    raw = (os.environ.get(name) or "").strip()
+    if not raw:
+        return default, None
+    try:
+        return int(raw), None
+    except ValueError:
+        return None, raw
+
+
 def iso_value(v) -> str | None:
     """S2 (round 7): datetime -> ISO string; None passes through.
     Callers pass huggingface_hub datetimes only (repo_info's created_at
@@ -80,16 +104,42 @@ def iso_value(v) -> str | None:
     return v.isoformat()
 
 
-def scrub_secrets(s: str, secrets) -> str:
-    """Replace every truthy secret in `secrets` with "[REDACTED]".
+def scrub_secrets(s: str, secret_values) -> str:
+    """Replace every truthy secret in `secret_values` with "[REDACTED]".
 
-    Arch M3 / Ponytail N3: single owner of the replace loop — `server.
-    _scrub` (paths + both keys) and `civitai._redact` (Civitai key) used to
-    each carry their own copy with different coverage (drift-prone).
+    Arch M3 / Ponytail N3: single owner of the replace loop —
+    `util.scrub_error` (paths + both keys) and `civitai._redact` (Civitai
+    key) used to each carry their own copy with different coverage
+    (drift-prone).
     Kept in util.py because it has no config dependency (callers pass the
     secrets, so this module stays import-safe everywhere)."""
     s = str(s or "")
-    for secret in secrets:
+    for secret in secret_values:
         if secret:
             s = s.replace(secret, "[REDACTED]")
     return s
+
+
+def scrub_error(msg) -> str:
+    """Replace absolute container paths with $VAR names, then delegate the
+    secret replacement to scrub_secrets (Arch M3 / Ponytail N3: the
+    secret replace loop now lives in util — one owner). Error text sent to
+    callers / state.json must not leak the filesystem layout or the
+    Civitai API key / HF token (HP-1 / L-NEW-5: requests exceptions embed
+    full download URLs including token=...).
+
+    R8-LintM6: moved here from workflows, where the scrubbing function
+    was underscore-private yet imported across the package by server.py;
+    public + leaf keeps the scrubbing contract in one place (behavior
+    unchanged: same path-substitution order, same scrub_secrets
+    delegation)."""
+    msg = str(msg or "")
+    for var, path in (("$MODEL_ROOT", config.MODEL_ROOT),
+                     ("$HOT_MODEL_ROOT", config.HOT_MODEL_ROOT),
+                     ("$HF_HOME_COLD", config.HF_HOME_COLD),
+                     ("$HF_HOME_HOT", config.HF_HOME_HOT),
+                     ("$CIVITAI_DIR_COLD", config.CIVITAI_DIR_COLD),
+                     ("$CIVITAI_DIR_HOT", config.CIVITAI_DIR_HOT)):
+        if path:
+            msg = msg.replace(path, var)
+    return scrub_secrets(msg, (config.CIVITAI_API_KEY, config.HF_TOKEN))

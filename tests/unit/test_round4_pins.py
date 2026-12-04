@@ -191,6 +191,11 @@ def test_hf_update_delegates_to_start_download(monkeypatch):
         def repo_info(self, repo_id, **kw):
             return info
 
+    # R10-P2: reset the shared client so the patched HfApi is the one used
+    # (start_download goes through the process-global _HF_API singleton;
+    # a prior test's fake may still be cached).
+    import hf_ui.sources.huggingface as hf_src
+    monkeypatch.setattr(hf_src, "_HF_API", None)
     monkeypatch.setattr(huggingface_hub, "HfApi", lambda *a, **k: _FakeApi())
 
     st = state_mod.store()

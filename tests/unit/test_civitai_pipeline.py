@@ -1,6 +1,6 @@
 """P0-2: the Civitai download pipeline, offline.
 
-The pipeline (resolve -> _fetch_model -> _version_files -> per-file
+The pipeline (resolve -> fetch_model -> _version_files -> per-file
 _stream_to with .part + os.replace -> recorded files[]) was previously
 tested only indirectly. Includes the security-critical `_stream_to`
 contract: HTTPS-only, redacted errors, .part KEPT on failure for
@@ -47,7 +47,7 @@ def test_civitai_download_end_to_end(monkeypatch, tmp_path):
               "hashes": {"SHA256": sha}}]
 
     src = CivitaiSource("https://civitai.com")
-    monkeypatch.setattr(src, "_fetch_model", lambda mid: _model_payload(files))
+    monkeypatch.setattr(src, "fetch_model", lambda mid: _model_payload(files))
 
     # Security M-2: downloadUrl hosts must be Civitai first-party (the
     # allowlist) — use the first-party download URL so the pipeline
@@ -86,7 +86,7 @@ def test_civitai_download_no_primary_falls_back_to_model_type(monkeypatch):
     src = CivitaiSource("https://civitai.com")
     model = _model_payload([{"name": "a.bin", "type": "Model"},
                             {"name": "b.bin", "type": "Other"}])
-    version = src._latest_version(model)
+    version = src.latest_version(model)
     assert [f["name"] for f in src._version_files(version)] == ["a.bin"]
 
 
@@ -109,7 +109,7 @@ def test_select_version_files_single_source_of_truth():
 
 
 # ----------------------------------------------------------- latest version
-# Bugs HIGH-1: _latest_version() selection pins — Civitai's `index` is NOT
+# Bugs HIGH-1: latest_version() selection pins — Civitai's `index` is NOT
 # chronological (live-verified against real API data, model 4201: the
 # max-index version is "V1.2" created 2023-01-15 while the actual newest
 # release is "V5.1 Hyper (VAE)" created 2024-05-12), so newest createdAt
@@ -124,7 +124,7 @@ def test_latest_version_prefers_newest_created_at_over_max_index():
         {"id": 202, "index": 99, "createdAt": "2023-06-01T00:00:00Z"},
         {"id": 303, "index": 2, "createdAt": "2024-05-12T00:00:00Z"},
     ]}
-    assert src._latest_version(model)["id"] == 303
+    assert src.latest_version(model)["id"] == 303
 
 
 def test_latest_version_falls_back_to_max_index_without_created_at():
@@ -136,7 +136,7 @@ def test_latest_version_falls_back_to_max_index_without_created_at():
         {"id": 2, "index": 42},
         {"id": 3, "index": 7},
     ]}
-    assert src._latest_version(model)["id"] == 2
+    assert src.latest_version(model)["id"] == 2
 
 
 def test_latest_version_neither_field_picks_first():
@@ -144,7 +144,7 @@ def test_latest_version_neither_field_picks_first():
     newest first)."""
     src = CivitaiSource("https://civitai.com")
     model = {"modelVersions": [{"id": 5}, {"id": 6}]}
-    assert src._latest_version(model)["id"] == 5
+    assert src.latest_version(model)["id"] == 5
 
 
 def test_latest_version_partial_created_at_prefers_dated_versions():
@@ -155,7 +155,7 @@ def test_latest_version_partial_created_at_prefers_dated_versions():
         {"id": 7, "index": 999},
         {"id": 8, "index": 1, "createdAt": "2024-01-01T00:00:00Z"},
     ]}
-    assert src._latest_version(model)["id"] == 8
+    assert src.latest_version(model)["id"] == 8
 
 
 def test_civitai_download_degenerate_remote_name_falls_back(monkeypatch):
@@ -166,7 +166,7 @@ def test_civitai_download_degenerate_remote_name_falls_back(monkeypatch):
     src = CivitaiSource("https://civitai.com")
     model = _model_payload([{"name": ".", "primary": True,
                              "downloadUrl": "https://cdn.example.com/x"}])
-    version = src._latest_version(model)
+    version = src.latest_version(model)
     files = src._version_files(version)
     fname = civ._sanitize_filename(files[0].get("name")) or "file-0"
     assert fname == "file-0"
@@ -633,7 +633,7 @@ def test_start_download_refuses_unsafe_cold_dir(monkeypatch):
     the _assert_safe guard on the dest dir — nothing is created or
     written outside the cold root."""
     src = CivitaiSource("https://civitai.com")
-    monkeypatch.setattr(src, "_fetch_model",
+    monkeypatch.setattr(src, "fetch_model",
                         lambda mid: _model_payload(
                             [{"name": "a.bin", "primary": True}]))
     record = state_mod.new_record(id="civitai-77-escape",
@@ -650,7 +650,7 @@ def test_civitai_start_download_no_files_raises(monkeypatch):
     """Tests M4: a version with zero files -> RuntimeError 'no
     downloadable files' before any disk write or download."""
     src = CivitaiSource("https://civitai.com")
-    monkeypatch.setattr(src, "_fetch_model", lambda mid: _model_payload([]))
+    monkeypatch.setattr(src, "fetch_model", lambda mid: _model_payload([]))
     record = state_mod.new_record(id="civitai-42-empty",
                                   source="civitai.com", name="Test Model",
                                   civitai_model_id=42,
@@ -668,7 +668,7 @@ def test_civitai_start_download_appends_token_to_url(monkeypatch, tmp_path):
     src = CivitaiSource("https://civitai.com")
     files = [{"name": "w.bin", "primary": True,
               "downloadUrl": "https://cdn.example.com/w.bin"}]
-    monkeypatch.setattr(src, "_fetch_model", lambda mid: _model_payload(files))
+    monkeypatch.setattr(src, "fetch_model", lambda mid: _model_payload(files))
 
     seen: list = []
 
@@ -710,7 +710,7 @@ def test_download_url_allowlist_falls_back_to_first_party(monkeypatch,
               "hashes": {"SHA256": sha}}]
 
     src = CivitaiSource("https://civitai.com")
-    monkeypatch.setattr(src, "_fetch_model", lambda mid: _model_payload(files))
+    monkeypatch.setattr(src, "fetch_model", lambda mid: _model_payload(files))
 
     def fake_get(url, **kw):
         assert url == "https://civitai.com/api/download/models/7", url
@@ -749,7 +749,7 @@ def test_download_url_allowlist_rejects_nonstandard_port(monkeypatch,
               "hashes": {"SHA256": sha}}]
 
     src = CivitaiSource("https://civitai.com")
-    monkeypatch.setattr(src, "_fetch_model", lambda mid: _model_payload(files))
+    monkeypatch.setattr(src, "fetch_model", lambda mid: _model_payload(files))
 
     seen: list = []
 
@@ -784,7 +784,7 @@ def test_civitai_start_download_prunes_stale_version_files(monkeypatch):
     src = CivitaiSource("https://civitai.com")
     files = [{"name": "new-name.safetensors", "primary": True,
               "downloadUrl": "https://cdn.example.com/new-name.safetensors"}]
-    monkeypatch.setattr(src, "_fetch_model", lambda mid: _model_payload(files))
+    monkeypatch.setattr(src, "fetch_model", lambda mid: _model_payload(files))
     monkeypatch.setattr(civ.session, "get", lambda *a, **k:
                         _FakeStreamResponse([b"new-version-bytes"]))
 
@@ -820,7 +820,7 @@ def test_civitai_start_download_corrupt_part_meta_does_fresh_download(
     src = CivitaiSource("https://civitai.com")
     files = [{"name": "w.bin", "primary": True,
               "downloadUrl": "https://cdn.example.com/w.bin"}]
-    monkeypatch.setattr(src, "_fetch_model", lambda mid: _model_payload(files))
+    monkeypatch.setattr(src, "fetch_model", lambda mid: _model_payload(files))
 
     dest_dir = os.path.join(config.CIVITAI_DIR_COLD, "42-test-model")
     os.makedirs(dest_dir, exist_ok=True)
@@ -981,6 +981,60 @@ def test_civitai_make_hot_missing_cold_dir_raises(monkeypatch):
         src.make_hot(record)
     assert not os.path.isdir(os.path.join(config.CIVITAI_DIR_HOT,
                                           "999-none"))
+
+
+def test_civitai_make_hot_prunes_stale_version_from_hot(monkeypatch):
+    """R8-F1: after a version rename (v1.bin -> v2.bin) re-running
+    make_hot must NOT keep the stale-version file in the hot dir —
+    copytree never deletes hot-only files, so make_hot prunes hot
+    against the cold file set."""
+    cold = os.path.join(config.CIVITAI_DIR_COLD, "42-renamed")
+    hot = os.path.join(config.CIVITAI_DIR_HOT, "42-renamed")
+    os.makedirs(cold)
+    os.makedirs(hot)
+    # cold holds only the NEW version file...
+    with open(os.path.join(cold, "v2.bin"), "wb") as f:
+        f.write(b"v2-bytes")
+    # ...while hot still holds the STALE old-version file + a stale
+    # copy of the new one (the post-update state copytree leaves behind).
+    for name, data in (("v1.bin", b"v1-bytes"), ("v2.bin", b"old-bytes")):
+        with open(os.path.join(hot, name), "wb") as f:
+            f.write(data)
+
+    src = CivitaiSource("https://civitai.com")
+    record = state_mod.new_record(id="civitai-42-renamed",
+                                  source="civitai.com", name="renamed",
+                                  civitai_dir="42-renamed")
+    src.make_hot(record)
+
+    assert sorted(os.listdir(hot)) == ["v2.bin"], \
+        "stale-version file must be pruned from the hot dir"
+    assert record["hot"] is True
+    assert record["status"] == "done"
+
+
+def test_civitai_make_hot_part_junk_only_raises(monkeypatch):
+    """R8-F2: a cold dir holding ONLY *.part / *.part.meta leftovers
+    from a failed download must raise, not settle status=done +
+    hot=True on an EMPTY hot dir."""
+    cold = os.path.join(config.CIVITAI_DIR_COLD, "42-junk")
+    os.makedirs(cold)
+    with open(os.path.join(cold, "w.bin.part"), "wb") as f:
+        f.write(b"partial")
+    with open(os.path.join(cold, "w.bin.part.meta"), "wb") as f:
+        f.write(b"meta-junk")
+
+    src = CivitaiSource("https://civitai.com")
+    record = state_mod.new_record(id="civitai-42-junk",
+                                  source="civitai.com", name="junk",
+                                  civitai_dir="42-junk")
+    with pytest.raises(RuntimeError, match="no completed files"):
+        src.make_hot(record)
+
+    hot = os.path.join(config.CIVITAI_DIR_HOT, "42-junk")
+    assert not os.path.isdir(hot), "hot dir must not be created"
+    assert record["hot"] is False
+    assert record["status"] != "done"
 
 
 def test_civitai_unhot_removes_hot_dir_and_resets_size(monkeypatch):
@@ -1189,7 +1243,7 @@ def test_medium2_record_files_dict_settles_none(monkeypatch):
     (NEVER raise), with last_update_check stamped (the API outcome
     succeeded)."""
     src = CivitaiSource("https://civitai.com")
-    monkeypatch.setattr(src, "_fetch_model",
+    monkeypatch.setattr(src, "fetch_model",
                         lambda mid: _matching_latest_payload())
     rec = {"id": "civitai-42-med2", "source": "civitai.com",
            "civitai_model_id": 42, "civitai_version_id": 8,
@@ -1204,7 +1258,7 @@ def test_medium2_record_files_list_of_strings_settles_none(monkeypatch):
     """MEDIUM-2 (round 7): `files` as a list of NON-dicts (["a-string"])
     -> same settle semantics as the dict case."""
     src = CivitaiSource("https://civitai.com")
-    monkeypatch.setattr(src, "_fetch_model",
+    monkeypatch.setattr(src, "fetch_model",
                         lambda mid: _matching_latest_payload())
     rec = {"id": "civitai-42-med2b", "source": "civitai.com",
            "civitai_model_id": 42, "civitai_version_id": 8,
@@ -1219,15 +1273,15 @@ def test_medium2_record_files_list_of_strings_settles_none(monkeypatch):
 def test_resolve_url_form_input_extracts_model_id(monkeypatch):
     """Tests M4 (round 7): the documented URL-input branch (_URL_RE on
     https://civitai.com/models/123) was never exercised before —
-    _fetch_model receives 123 and the meta dict carries
+    fetch_model receives 123 and the meta dict carries
     civitai_model_id + name + the slugified civitai_dir."""
     src = CivitaiSource("https://civitai.com")
     fetched: list = []
     monkeypatch.setattr(
-        src, "_fetch_model",
+        src, "fetch_model",
         lambda mid: fetched.append(mid) or {"id": 123, "name": "Some Model"})
     out = src.resolve("https://civitai.com/models/123")
-    assert fetched == [123], "the URL's model id must reach _fetch_model"
+    assert fetched == [123], "the URL's model id must reach fetch_model"
     assert out["civitai_model_id"] == 123
     assert out["name"] == "Some Model"
     assert out["civitai_dir"] == "123-some-model"
