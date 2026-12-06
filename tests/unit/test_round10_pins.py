@@ -12,6 +12,9 @@ Fully offline: huggingface_hub's network functions are faked (same
 style as tests/unit/test_hf_source.py).
 """
 import os
+import shutil
+
+import pytest
 
 from hf_ui import config
 from hf_ui import state as state_mod
@@ -19,6 +22,38 @@ from hf_ui.sources.civitai import _prune_stale_files
 from hf_ui.sources.huggingface import HuggingFaceSource, hf_repo_dir_on_disk, hf_repo_dirs_on_disk
 
 _SHA = "b" * 40  # a valid 40-char lowercase hex git sha
+
+
+def _fs_case_sensitive(root: str) -> bool:
+    """True if 'Foo' and 'foo' can coexist under `root` (the FS is
+    case-sensitive there). APFS/NTFS are case-insensitive by default,
+    and there the R10-H1 pins below cannot seed their case-variant
+    dirs at all."""
+    upper = os.path.join(root, "hf-ui-case-probe-Foo")
+    lower = os.path.join(root, "hf-ui-case-probe-foo")
+    try:
+        os.mkdir(upper)
+        try:
+            os.mkdir(lower)
+        except FileExistsError:
+            return False
+        return True
+    finally:
+        for p in (upper, lower):
+            shutil.rmtree(p, ignore_errors=True)
+
+
+def _skip_if_case_insensitive(tmp_path):
+    """H-3 (Tests M-2, round-12 pass re-review): on a case-insensitive
+    root (APFS/NTFS — the default on macOS/Windows dev machines) the
+    seeded 'models--Org--CaseRepo' name COLLIDES with the lowercased
+    canonical name, so the R10-H1 pins below would pass (or error out
+    at the second makedirs) without exercising the case-variant
+    resolution path they guard. CI (ubuntu-latest, ext4) is
+    case-sensitive, so the pins stay enforced there."""
+    if not _fs_case_sensitive(str(tmp_path)):
+        pytest.skip("R10-H1 pins need a case-sensitive filesystem root "
+                    "(this FS is case-insensitive)")
 
 
 def _seed_repo_dir(home: str, dir_name: str) -> str:
@@ -65,6 +100,7 @@ def test_make_hot_resolves_case_variant_cold_dir(monkeypatch, tmp_path):
     The trailing networked validation (snapshot_download against the
     hot cache) fails offline and is tolerated by the existing
     try/except (warning -> settles done on the local copy)."""
+    _skip_if_case_insensitive(tmp_path)
     cold_home = str(tmp_path / "cold")
     hot_home = str(tmp_path / "hot")
     monkeypatch.setattr(config, "HF_HOME_COLD", cold_home)
@@ -96,6 +132,7 @@ def test_start_delete_removes_every_case_variant(monkeypatch, tmp_path):
     """R10-H1: start_delete rmtree'd ONLY the lowercased dir ->
     orphaned bytes for case-variant repos (record gone, files intact).
     Every case variant on BOTH sides must go."""
+    _skip_if_case_insensitive(tmp_path)
     cold_home = str(tmp_path / "cold")
     hot_home = str(tmp_path / "hot")
     monkeypatch.setattr(config, "HF_HOME_COLD", cold_home)
@@ -118,6 +155,7 @@ def test_unhot_removes_case_variant_hot_dir(monkeypatch, tmp_path):
     """R10-H1: unhot rmtree'd ONLY the lowercased hot dir -> a
     case-variant hot dir survived unhot (and would re-appear as
     'discovered' on the next poll)."""
+    _skip_if_case_insensitive(tmp_path)
     cold_home = str(tmp_path / "cold")
     hot_home = str(tmp_path / "hot")
     monkeypatch.setattr(config, "HF_HOME_COLD", cold_home)
@@ -142,6 +180,7 @@ def test_start_download_reuses_case_variant_dir(monkeypatch, tmp_path):
     (doubling disk usage on every update). With a case-variant cold
     dir the case-matched id must be passed instead — and the record's
     canonical repo_id must stay lowercase."""
+    _skip_if_case_insensitive(tmp_path)
     cold_home = str(tmp_path / "cold")
     hot_home = str(tmp_path / "hot")
     monkeypatch.setattr(config, "HF_HOME_COLD", cold_home)
@@ -218,6 +257,7 @@ def test_hf_repo_dir_on_disk_no_match_or_missing_hub(tmp_path):
 def test_hf_repo_dirs_on_disk_all_variants_sorted(tmp_path):
     """R10-H1: the new public helper returns EVERY case variant,
     sorted (deterministic); [] for a missing hub dir."""
+    _skip_if_case_insensitive(tmp_path)
     home = str(tmp_path / "home")
     hub = os.path.join(home, "hub")
     os.makedirs(os.path.join(hub, "models--Org--CaseRepo"))

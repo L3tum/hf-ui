@@ -13,6 +13,7 @@ import os
 from . import config
 from . import state as state_mod
 from .records import BUSY_STATUSES
+from .util import part_leftovers
 
 log = logging.getLogger("hf_ui.reconcile")
 
@@ -79,10 +80,13 @@ def _clean_stale_part_files():
         # The glob is <COLD>/<civitai-dir>/<name>.part — the civitai dir
         # is the parent dir's basename.
         civ_dir = os.path.basename(os.path.dirname(part))
-        # R11-BugsL2: a recorded completed file legitimately named
-        # *.part — skip it entirely (do NOT unlink P and do NOT unlink
-        # P + '.meta': a completed file has no sidecar of its own).
-        if os.path.basename(part) in recorded_by_dir.get(civ_dir, set()):
+        # R11-BugsL2 (judgment now shared via util.part_leftovers —
+        # Ponytail S3): a recorded completed file legitimately named
+        # *.part is NOT a leftover — skip it entirely (do NOT unlink P
+        # and do NOT unlink P + '.meta': a completed file has no
+        # sidecar of its own).
+        if not part_leftovers([os.path.basename(part)],
+                              recorded_by_dir.get(civ_dir, set())):
             continue
         for p in (part, part + ".meta"):
             with contextlib.suppress(OSError):
@@ -150,7 +154,7 @@ def _gc_orphaned_hot_blobs():
         log.info("GC: removed %d orphaned blob(s) from %s", removed, blobs_root)
 
 
-def run_startup_reconciliation():
+def run_startup_reconciliation() -> None:
     """Called from the app lifespan at startup (Arch Major 2): the four
     startup passes above, in their established order."""
     _reconcile_interrupted_jobs()

@@ -1,9 +1,12 @@
 """Review-round-2 fixes, pinned at the unit level.
 
-Pins _job_delete settling unknown sources to status="error" instead of
-leaving the record stuck "deleting", stats.record_size() reporting
-None (not a fake 0) for an unmeasurable source, and StateStore writing
-updates to disk immediately (flush()/_FLUSH_DELAY removed).
+Pins _job_delete's unknown-source handling (R12-BugsL2: the record is
+now REMOVED — pre-R12 it settled status="error", but the DELETE route
+accepts error-state records for retry, so every retry settled error
+identically and the record could never be deleted via the API),
+stats.record_size() reporting None (not a fake 0) for an unmeasurable
+source, and StateStore writing updates to disk immediately
+(flush()/_FLUSH_DELAY removed).
 """
 import json
 
@@ -12,20 +15,25 @@ from hf_ui import stats, workflows
 from hf_ui.sources.huggingface import HuggingFaceSource
 
 
-def test_job_delete_unknown_source_settles_to_error():
-    """A hand-edited (or corrupt) source value must end in status="error"
-    — get_source() raises inside the job's try, not leave the record
-    stuck in status="deleting" forever."""
+def test_job_delete_unknown_source_removes_record():
+    """R12-BugsL2 (round-12 review, Bugs LOW-2): a hand-edited (or
+    corrupt) source value used to end in status="error" (the F10
+    contract) — but the DELETE route accepts error-state records for
+    retry, so EVERY retry settled error identically: the record could
+    never be deleted via the API (manual state.json surgery only).
+    There is nothing source-specific to clean up for a source this
+    build doesn't know, so _job_delete now REMOVES the record instead
+    of settling it."""
     st = state_mod.store()
     st.upsert(state_mod.new_record(id="bogus--del", source="bogus-source",
                                    name="bogus", status="pending"))
 
     workflows._job_delete("bogus--del")
 
-    rec = st.get("bogus--del")
-    assert rec is not None, "the record must survive a failed delete"
-    assert rec["status"] == "error"
-    assert "unknown source" in rec["message"]
+    assert st.get("bogus--del") is None, \
+        "R12-BugsL2: an unknown-source record must be REMOVED so the " \
+        "API-level delete finally succeeds"
+    assert "bogus--del" not in st.models()
 
 
 def test_job_delete_failure_keeps_record(monkeypatch):

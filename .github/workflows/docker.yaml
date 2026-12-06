@@ -110,8 +110,49 @@ jobs:
       # step above), so no setup-node action is needed.
       - name: Lint frontend JS (eslint)
         run: |
-          npm install --no-audit --no-fund
+          # R12-CI3 (round-12 review): npm ci, not npm install — the
+          # repo ships package-lock.json, and CI must install EXACTLY
+          # the locked versions (npm install can update dependencies
+          # within their semver ranges and would fail if the lockfile
+          # and package.json ever drift out of sync).
+          npm ci --no-audit --no-fund
           npm run lint:js
+
+  # Tests m-2 (round-12 pass re-review): requirements.txt claims Python
+  # 3.12/3.13 support (and carries cp313 wheel hashes), but the test
+  # job above ran on 3.12 only — the claim was verified by nothing.
+  # This leg runs the same Python-side gates (offline pytest +
+  # coverage floor + ruff) on 3.13. The frontend gates (node --test /
+  # eslint) are Python-version independent and stay on the 3.12 leg.
+  # Deliberately a SEPARATE job rather than a matrix on `test`:
+  # `publish` reads needs.test.outputs.should_push, and matrix-job
+  # outputs are not a dataflow this repo (Forgejo Actions) wants to
+  # rely on.
+  test-313:
+    name: Test (Python 3.13)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # v5.6.0
+        with:
+          python-version: "3.13"
+
+      # Same install as the 3.12 leg: requirements-dev.txt =
+      # requirements.txt + pytest/ruff/coverage (all pinned + hashed).
+      - name: Install dependencies
+        run: pip install --require-hashes -r requirements-dev.txt
+
+      # Same gates as the 3.12 leg (offline by design; the .coveragerc
+      # floor fail_under=95 makes `coverage report` exit non-zero).
+      - name: Run unit tests (coverage gate)
+        run: |
+          python -m coverage run -m pytest -q tests/
+          python -m coverage report
+
+      - name: Lint with ruff
+        run: ruff check hf_ui/ tests/
 
   docker-image:
     name: Build and smoke-run the Docker image

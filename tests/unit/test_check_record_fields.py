@@ -20,21 +20,22 @@ import pytest
 
 import hf_ui.sources
 import hf_ui.stats as stats
+from hf_ui import discovery as discovery_mod
 from hf_ui import state as state_mod
 from hf_ui.sources.civitai import CivitaiSource
 from hf_ui.util import dir_size
 
 
 @pytest.fixture()
-def temp_store():
-    """Point the global state singleton at a throwaway file (try/finally
-    reset). Same fixture shape as tests/unit/test_update_hot_resync.py."""
+def temp_store(monkeypatch):
+    """Point the global state singleton at a throwaway file.
+
+    Round-13 (Test M2): monkeypatch.setattr replaces the manual
+    try/finally reset — the original singleton is restored at fixture
+    teardown even when an assertion fails mid-body (Tests P2-1)."""
     path = os.path.join(tempfile.mkdtemp(), "s.json")
-    state_mod._store = state_mod.StateStore(path)
-    try:
-        yield state_mod.store()
-    finally:
-        state_mod._store = None
+    monkeypatch.setattr(state_mod, "_store", state_mod.StateStore(path))
+    yield state_mod.store()
 
 
 def test_check_record_does_not_roll_back_concurrent_update_settle(temp_store,
@@ -175,14 +176,19 @@ def test_unchanged_check_does_not_write_store(temp_store, monkeypatch):
 def test_discover_head_commit_negative_ttl(monkeypatch):
     """R8-L2: a None result is cached for HEAD_MISS_TTL_SECONDS (neither
     never nor the full DISCOVER_TTL_SECONDS); successes keep
-    DISCOVER_TTL_SECONDS."""
+    DISCOVER_TTL_SECONDS.
+
+    Round-13 (H-2 + H-3): the miss answer is a cached raw None now (the
+    _HEAD_MISS sentinel is gone — _ttl_lookup's miss answer is
+    _TTL_MISS), and discover_head_commit lives in discovery.py, so the
+    count rides the discovery-module name."""
     calls = {"n": 0}
 
     def fake_none(repo_id):
         calls["n"] += 1
         return None
 
-    monkeypatch.setattr(stats, "hf_head_commit", fake_none)
+    monkeypatch.setattr(discovery_mod, "hf_head_commit", fake_none)
 
     assert stats.discover_head_commit("org/x") is None
     assert calls["n"] == 1, "the first call must hit the (fake) disk"
@@ -192,7 +198,8 @@ def test_discover_head_commit_negative_ttl(monkeypatch):
 
     with stats._discover_cache_lock:
         ts, val = stats._discover_cache[("hf-head", "org/x")]
-        assert val is stats._HEAD_MISS
+        # Round-13 H-2: the cached miss answer is the raw None itself.
+        assert val is None
         stats._discover_cache[("hf-head", "org/x")] = (
             time.time() - (stats.HEAD_MISS_TTL_SECONDS + 1), val)
     assert stats.discover_head_commit("org/x") is None
@@ -204,7 +211,7 @@ def test_discover_head_commit_negative_ttl(monkeypatch):
         calls["n"] += 1
         return "a" * 40
 
-    monkeypatch.setattr(stats, "hf_head_commit", fake_ok)
+    monkeypatch.setattr(discovery_mod, "hf_head_commit", fake_ok)
     assert stats.discover_head_commit("org/y") == "a" * 40
     assert calls["n"] == 3
     assert stats.discover_head_commit("org/y") == "a" * 40

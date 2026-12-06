@@ -24,16 +24,15 @@ from hf_ui.util import now_iso
 
 
 @pytest.fixture()
-def temp_store():
-    """Point the global state singleton at a throwaway file (try/finally
-    reset — Tests P2-1: the reset must survive an assertion failure).
-    Fixture shape copied from tests/unit/test_update_hot_resync.py."""
+def temp_store(monkeypatch):
+    """Point the global state singleton at a throwaway file.
+
+    Round-13 (Test M2): monkeypatch.setattr replaces the manual
+    try/finally reset — the original singleton is restored at fixture
+    teardown even when an assertion fails mid-body (Tests P2-1)."""
     path = os.path.join(tempfile.mkdtemp(), "s.json")
-    state_mod._store = state_mod.StateStore(path)
-    try:
-        yield state_mod.store()
-    finally:
-        state_mod._store = None
+    monkeypatch.setattr(state_mod, "_store", state_mod.StateStore(path))
+    yield state_mod.store()
 
 
 def test_record_schema_owners_agree():

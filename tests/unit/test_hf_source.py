@@ -11,7 +11,13 @@ import pytest
 
 from hf_ui import config
 from hf_ui import state as state_mod
-from hf_ui.sources.huggingface import HuggingFaceSource, hf_head_commit, hf_repo_size, repo_dir_name
+from hf_ui.sources.huggingface import (
+    HuggingFaceSource,
+    hf_head_commit,
+    hf_repo_cache_dir,
+    hf_repo_size,
+    repo_dir_name,
+)
 
 
 # --------------------------------------------------------------------- resolve
@@ -335,11 +341,15 @@ def test_hf_start_delete_removes_existing_local_dir_and_cold_cache():
 def test_hf_repo_size_falsy_head_is_unmeasurable():
     """R11-BugsL4 (supersedes 'missing snapshot dir is zero'): a FALSY
     head_commit is 'unmeasurable' -> None (the documented contract of
-    stats.record_size(): 'returns None -- not 0 -- when the size cannot
+    stats.record_size(): 'returns None — not 0 — when the size cannot
     be measured'), not a fake measured 0 that would be persisted and
     stop every future re-walk."""
     # R6-D1: call the canonical location directly, not the stats.* alias.
-    assert hf_repo_size(config.HF_HOME_COLD, "org/never-downloaded", None) is None
+    # Round-13 (H-2): resolved-dir signature (home, repo_id) ->
+    # (hf_repo_cache_dir(home, repo_id), head).
+    assert hf_repo_size(hf_repo_cache_dir(config.HF_HOME_COLD,
+                                          "org/never-downloaded"),
+                        None) is None
 
 
 # --------------------------------------------------------------------- R6-B2
@@ -448,3 +458,138 @@ def test_check_for_updates_same_sha_no_flag(monkeypatch):
     assert rec["update_available"] is False
     assert rec["last_update_check"], \
         "a successful check must stamp the throttle"
+
+
+# ------------------------------------------------------------------ revision (round-14 review)
+def test_hf_start_download_passes_revision_and_prefers_api_sha(monkeypatch):
+    """Round-14 review (script parity for --revision): a revision record
+    passes revision= to snapshot_download AND to repo_info, and records
+    the API's sha for THAT revision as the baseline (preferred over the
+    local-refs resolution, which can mis-resolve when the cache also
+    holds a main ref beside the revision's)."""
+    from datetime import datetime, timezone
+
+    import huggingface_hub
+
+    src = HuggingFaceSource()
+    sd_calls, info_calls = {}, []
+
+    def fake_snapshot_download(**kwargs):
+        sd_calls.update(kwargs)
+        return "/tmp/fake-snap"
+
+    monkeypatch.setattr(huggingface_hub, "snapshot_download",
+                        fake_snapshot_download)
+
+    REV_SHA = "f" * 40
+    info = types.SimpleNamespace(sha=REV_SHA,
+                                 created_at=datetime(2024, 1, 1,
+                                                     tzinfo=timezone.utc),
+                                 last_modified=datetime(2024, 2, 1,
+                                                        tzinfo=timezone.utc))
+
+    class _FakeApi:
+        def repo_info(self, repo_id, **kw):
+            info_calls.append(kw)
+            return info
+
+    import hf_ui.sources.huggingface as hf_src
+    monkeypatch.setattr(hf_src, "_HF_API", None)
+    monkeypatch.setattr(huggingface_hub, "HfApi", lambda *a, **k: _FakeApi())
+
+    record = state_mod.new_record(id="org--rev", source="huggingface",
+                                  name="org/rev", repo_id="org/rev",
+                                  revision="main-gs128")
+    src.start_download(record)
+
+    assert sd_calls["revision"] == "main-gs128"
+    assert info_calls and info_calls[0].get("revision") == "main-gs128"
+    # The API sha for the revision wins over the (fake) snapshot path.
+    assert record["remote_sha"] == REV_SHA
+    assert record["status"] == "done"
+
+
+def test_hf_check_for_updates_uses_revision(monkeypatch):
+    """The update check for a revision record queries THAT revision's
+    head via repo_info(revision=...), not main's."""
+    import huggingface_hub
+
+    src = HuggingFaceSource()
+    info_calls = []
+
+    class _FakeApi:
+        def repo_info(self, repo_id, **kw):
+            info_calls.append((repo_id, kw))
+            return types.SimpleNamespace(sha="a" * 40, last_modified=None)
+
+    import hf_ui.sources.huggingface as hf_src
+    monkeypatch.setattr(hf_src, "_HF_API", None)
+    monkeypatch.setattr(huggingface_hub, "HfApi", lambda *a, **k: _FakeApi())
+
+    record = state_mod.new_record(id="org--rev2", source="huggingface",
+                                  name="org/rev2", repo_id="org/rev2",
+                                  revision="main-gs128",
+                                  remote_sha="a" * 40)
+    src.check_for_updates(record)
+
+    assert info_calls and info_calls[0][1].get("revision") == "main-gs128"
+    assert record["update_available"] is False   # same sha -> up to date
+
+
+def test_hf_check_for_updates_no_revision_sends_none(monkeypatch):
+    """Revision-less records keep the pre-revision call shape: no
+    revision kwarg at all (the fakes' explicit signatures keep working)."""
+    import huggingface_hub
+
+    src = HuggingFaceSource()
+    info_calls = []
+
+    class _FakeApi:
+        def repo_info(self, repo_id, **kw):
+            info_calls.append(kw)
+            return types.SimpleNamespace(sha="a" * 40, last_modified=None)
+
+    import hf_ui.sources.huggingface as hf_src
+    monkeypatch.setattr(hf_src, "_HF_API", None)
+    monkeypatch.setattr(huggingface_hub, "HfApi", lambda *a, **k: _FakeApi())
+
+    record = state_mod.new_record(id="org--plain", source="huggingface",
+                                  name="org/plain", repo_id="org/plain",
+                                  remote_sha="a" * 40)
+    src.check_for_updates(record)
+    assert info_calls and "revision" not in info_calls[0]
+
+
+def test_hf_make_hot_verify_passes_revision(monkeypatch):
+    """The hot-cache verification run verifies the record's REVISION, not
+    main (F2's include-honoring rule, generalized to revisions)."""
+    import huggingface_hub
+
+    src = HuggingFaceSource()
+    hot_calls = []
+
+    def fake_snapshot_download(**kwargs):
+        hot_calls.append(kwargs)
+        return "/tmp/fake-hot-snap"
+
+    monkeypatch.setattr(huggingface_hub, "snapshot_download",
+                        fake_snapshot_download)
+
+    repo_id = "org/hotrev"
+    cold = hf_repo_cache_dir(config.HF_HOME_COLD, repo_id)
+    snap = os.path.join(cold, "snapshots", "b" * 40)
+    os.makedirs(snap, exist_ok=True)
+    os.makedirs(os.path.join(cold, "refs"), exist_ok=True)
+    with open(os.path.join(cold, "refs", "main-gs128"), "w") as f:
+        f.write("b" * 40 + "\n")
+
+    record = state_mod.new_record(id="org--hotrev", source="huggingface",
+                                  name="org/hotrev", repo_id=repo_id,
+                                  revision="main-gs128",
+                                  remote_sha="b" * 40)
+    src.make_hot(record)
+
+    assert record["hot"] is True and record["status"] == "done"
+    # First (and only) hot-side snapshot_download call carries the revision.
+    assert hot_calls and hot_calls[0].get("revision") == "main-gs128"
+    assert hot_calls[0]["cache_dir"] == os.path.join(config.HF_HOME_HOT, "hub")

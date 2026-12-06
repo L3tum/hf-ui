@@ -14,6 +14,13 @@ coverage==7.17.5 \
     --hash=sha256:f3c892bf8861acd9e8fe18060672ad736d0ec983ad1f64c12eb0abd6cf17b02e \
     --hash=sha256:94d743e8431478a96291cdf2de4ff38458a4d3ffb008fb056d6d70493a9c82f8
 
+# Tests m3 (round-13 review): hang protection — pytest.ini sets
+# --timeout=30 (the offline suite runs in ~5 s; a 30 s test is a hang,
+# not a slow test). Pure wheel, only dependency is pytest (already
+# locked above).
+pytest-timeout==2.4.0 \
+    --hash=sha256:c42667e5cdadb151aeb5b26d114aff6bdf5a907f176a007a30b940d3d865b5c2
+
 # pytest's transitive deps, pinned + hashed for pip's hash-checking mode
 # (see requirements.txt for why the full set is locked).
 iniconfig==2.3.1 \

@@ -53,6 +53,38 @@ def test_add_model_at_cap_lengths_is_not_rejected_by_caps(client):
 
 
 # ---------------------------------------------------------------------------
+# ImportRequest field length caps (round-14 review: the same R11-SecL4
+# hardening applied to the LAST unbounded request schema — pre-fix,
+# `source` / `repo_id` / `model_dir` had no per-field caps)
+# ---------------------------------------------------------------------------
+
+def test_import_request_over_cap_fields_are_422(client):
+    """Round-14 review: ImportRequest carries the same per-field caps as
+    AddModelRequest — a multi-KB repo_id / model_dir / source fails
+    pydantic validation with 422 (and the 422 detail must name the
+    offending field)."""
+    r = client.post("/api/discovered/import",
+                    json={"source": "huggingface", "repo_id": "a" * 300})
+    assert r.status_code == 422, r.text
+    assert "repo_id" in r.text
+
+    r = client.post("/api/discovered/import",
+                    json={"source": "civitai.com", "model_dir": "b" * 300})
+    assert r.status_code == 422, r.text
+    assert "model_dir" in r.text
+
+
+def test_import_request_at_cap_lengths_passes_caps(client):
+    """Round-14 review control: EXACT-cap values pass the caps themselves
+    — the failure (if any) comes from the route-level checks, not a 422."""
+    r = client.post("/api/discovered/import",
+                    json={"source": "huggingface",
+                          "repo_id": "a" * 256})
+    assert r.status_code == 400, r.text   # 'org/repo' format check, not 422
+    assert "repo_id" in r.json()["error"]
+
+
+# ---------------------------------------------------------------------------
 # R11-BugsL3: local_dir with a non-HF source is refused, not ignored
 # ---------------------------------------------------------------------------
 
@@ -217,7 +249,7 @@ def test_add_hf_record_does_not_trigger_civitai_dedup_scan(client, monkeypatch):
         lambda self, name: {"name": "Ctl Model", "civitai_model_id": 44,
                             "civitai_dir": "44-ctl-model"})
 
-    def fake_start_download(_self, record):
+    def fake_start_download(_self, record, on_progress=None):
         record["status"] = "done"
         record["message"] = ""
 

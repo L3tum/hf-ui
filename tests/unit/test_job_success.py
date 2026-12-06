@@ -23,15 +23,15 @@ from hf_ui.sources.huggingface import HuggingFaceSource
 
 
 @pytest.fixture()
-def temp_store():
-    """Point the global state singleton at a throwaway file (try/finally
-    reset — Tests P2-1: the reset must survive an assertion failure)."""
+def temp_store(monkeypatch):
+    """Point the global state singleton at a throwaway file.
+
+    Round-13 (Test M2): monkeypatch.setattr replaces the manual
+    try/finally reset — the original singleton is restored at fixture
+    teardown even when an assertion fails mid-body (Tests P2-1)."""
     path = os.path.join(tempfile.mkdtemp(), "s.json")
-    state_mod._store = state_mod.StateStore(path)
-    try:
-        yield state_mod.store()
-    finally:
-        state_mod._store = None
+    monkeypatch.setattr(state_mod, "_store", state_mod.StateStore(path))
+    yield state_mod.store()
 
 
 def test_update_on_done_record_settles_to_done_not_updating(temp_store, monkeypatch):
@@ -43,7 +43,7 @@ def test_update_on_done_record_settles_to_done_not_updating(temp_store, monkeypa
         message="downloading...",      # leftover from the F1 cosmetic half
         update_available=True))
 
-    def fake_start_download(_self, record):
+    def fake_start_download(_self, record, on_progress=None):
         record["status"] = "done"      # what the real sources do on success
         record["message"] = ""
         record["downloaded_at"] = "2025-01-01T00:00:00+00:00"
@@ -93,7 +93,7 @@ def test_fresh_download_success_persists_done_and_clears_message(temp_store,
         id="org--fresh", source="huggingface", name="org/fresh",
         repo_id="org/fresh", status="pending"))
 
-    def fake_start_download(_self, record):
+    def fake_start_download(_self, record, on_progress=None):
         record["status"] = "done"
         record["message"] = ""
         record["downloaded_at"] = "now"
@@ -124,15 +124,23 @@ def test_unknown_source_ends_in_error_not_pending(temp_store, monkeypatch):
 
 
 def test_failed_download_persists_size_bytes(temp_store, monkeypatch):
-    """Perf M-1 / Arch M1: a failed record must NOT keep size_bytes=None —
-    otherwise every 5 s poll re-walks the model directory forever. The
-    except branch now calls _persist_sizes (partial files still yield a
-    meaningful number)."""
+    """Perf M-1 / Arch M1: a failed record must NOT keep
+    size_bytes=None FOREVER — otherwise every 5 s poll re-walks the
+    model directory. Round-13 (H-2 semantics): for an HF repo with NO
+    snapshot on disk the answer is genuinely UNMEASURABLE, so the
+    except branch's _persist_sizes() call now persists nothing
+    (size_bytes stays None — the old code persisted a *measured* 0,
+    which would display '0 B' forever on a repo that has no files at
+    all). What stops the poll storm is different now: poll_record_size
+    TTL-caches the None answer for POLL_SIZE_TTL_SECONDS (round-12 H-1
+    sentinel, raw-cached by round-13 H-2), and the unmeasurable path
+    itself performs no FS walk (falsy head -> immediate None), so the
+    per-window cost is ~3 syscalls, not a directory walk."""
     temp_store.upsert(state_mod.new_record(
         id="org--fail2", source="huggingface", name="org/fail2",
         repo_id="org/fail2"))
 
-    def fake_start_download(_self, record):
+    def fake_start_download(_self, record, on_progress=None):
         raise RuntimeError("boom")
 
     monkeypatch.setattr(HuggingFaceSource, "start_download", fake_start_download)
@@ -140,8 +148,10 @@ def test_failed_download_persists_size_bytes(temp_store, monkeypatch):
 
     rec = temp_store.get("org--fail2")
     assert rec["status"] == "error"
-    assert rec["size_bytes"] is not None, \
-        "failure path must persist the (partial) size to stop poll re-walks"
+    assert rec["size_bytes"] is None, \
+        ("an HF record with no snapshot on disk is UNMEASURABLE (None) — "
+         "persisting a measured 0 would display '0 B' forever; the poll "
+         "storm is bounded by poll_record_size's TTL cache instead")
 
 
 def test_update_available_not_cleared_by_plain_download(temp_store, monkeypatch):
@@ -151,7 +161,7 @@ def test_update_available_not_cleared_by_plain_download(temp_store, monkeypatch)
         id="org--badge", source="huggingface", name="org/badge",
         repo_id="org/badge", status="pending", update_available=True))
 
-    def fake_start_download(_self, record):
+    def fake_start_download(_self, record, on_progress=None):
         record["status"] = "done"
         record["message"] = ""
 
@@ -176,7 +186,7 @@ def test_download_success_persists_sizes_before_done(temp_store, monkeypatch):
         id="org--order", source="huggingface", name="org/order",
         repo_id="org/order", status="downloading"))
 
-    def fake_start_download(_self, rec):
+    def fake_start_download(_self, rec, on_progress=None):
         rec["status"] = "done"
         rec["message"] = ""
     monkeypatch.setattr(HuggingFaceSource, "start_download",
@@ -185,3 +195,28 @@ def test_download_success_persists_sizes_before_done(temp_store, monkeypatch):
     workflows._job_download("org--order")
     assert calls == ["sizes", "done"], \
         f"MEDIUM-2: sizes must persist before done, got {calls}"
+
+
+def test_persist_sizes_skips_state_save_when_nothing_measurable(
+        temp_store, monkeypatch):
+    """Round-14 review: when BOTH sizes are unmeasurable (a hot HF record
+    whose head is not a sha — e.g. a hot-resync-failed error record),
+    _persist_sizes() used to call st.update() with an EMPTY fields dict,
+    paying a full serialize+fsync state save that changes no field. The
+    update must be skipped entirely."""
+    temp_store.upsert(state_mod.new_record(
+        id="org--cold", source="huggingface", name="org/cold",
+        repo_id="org/cold", hot=True,
+        remote_sha="notasha"))   # non-sha head -> record_size AND hot_size None
+
+    calls = []
+    orig = temp_store.update
+
+    def spy(mid, **fields):
+        calls.append((mid, fields))
+        return orig(mid, **fields)
+
+    monkeypatch.setattr(temp_store, "update", spy)
+    workflows._persist_sizes("org--cold")
+    assert calls == [], \
+        "an empty measurement result must not trigger a state save"

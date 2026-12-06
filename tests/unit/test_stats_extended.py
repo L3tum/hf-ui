@@ -5,8 +5,10 @@ import os
 import time
 
 import hf_ui.sources.civitai as civ
+from hf_ui import sizes as sizes_mod
 from hf_ui import stats
 from hf_ui.sources.civitai import CivitaiSource
+from hf_ui.util import dir_size
 
 
 # ------------------------------------------------------------------ P1-2: TTL
@@ -16,13 +18,18 @@ def test_ttl_lookup_hit_before_expiry():
 
 
 def test_ttl_lookup_miss_after_expiry(monkeypatch):
-    """A cache entry older than the requested TTL is a miss."""
+    """A cache entry older than the requested TTL is a miss —
+    round-13 H-2: the miss answer is the _TTL_MISS sentinel, NOT None
+    (a raw None is a cacheable value now)."""
     stats._ttl_store("k-expire", 42)
     _real_time = time.time
+    # Round-13 (H-3): _ttl_lookup resolves time through the sizes-module
+    # global, so the clock patch rides there.
     monkeypatch.setattr(
-        stats.time, "time",
+        sizes_mod.time, "time",
         lambda: _real_time() + stats.DISCOVER_TTL_SECONDS + 1)
-    assert stats._ttl_lookup("k-expire", stats.DISCOVER_TTL_SECONDS) is None
+    assert stats._ttl_lookup("k-expire", stats.DISCOVER_TTL_SECONDS) \
+        is sizes_mod._TTL_MISS
 
 
 def test_ttl_cache_no_speculative_eviction():
@@ -215,8 +222,12 @@ def test_check_record_unknown_source_returns_record_unchanged():
 
 
 # ------------------------------------------------------------- P1-4: size edge cases
+# Round-13 (H-3): dir_size is util's — these pins used to reach it
+# through stats' old module-level import; the util name is the source
+# of truth now.
+
 def test_dir_size_missing_dir_zero():
-    assert stats.dir_size("/nonexistent/hf-ui-test-dir") == 0
+    assert dir_size("/nonexistent/hf-ui-test-dir") == 0
 
 
 def test_dir_size_sums_nested_files(tmp_path):
@@ -224,7 +235,7 @@ def test_dir_size_sums_nested_files(tmp_path):
     sub.mkdir()
     (tmp_path / "a.bin").write_bytes(b"12345")
     (sub / "b.bin").write_bytes(b"1234567890")   # 10 bytes
-    assert stats.dir_size(str(tmp_path)) == 15
+    assert dir_size(str(tmp_path)) == 15
 
 
 def test_dir_size_ignores_unreadable_members(tmp_path):
@@ -234,7 +245,7 @@ def test_dir_size_ignores_unreadable_members(tmp_path):
 
     os.chmod(bad, 0)   # dir exists but is not listable
     try:
-        assert stats.dir_size(str(tmp_path)) == 3
+        assert dir_size(str(tmp_path)) == 3
     finally:
         os.chmod(bad, 0o755)
 
@@ -244,7 +255,8 @@ def test_check_interval_empty_env_uses_default(monkeypatch):
     """F7 regression: set-but-empty `HF_UI_CHECK_INTERVAL` (classic
     compose footgun) used to crash at import; malformed values log +
     fall back instead."""
-    import hf_ui.stats as s
+    # Round-13 (H-3): the interval logic moved to update_checks.py.
+    import hf_ui.update_checks as s
 
     monkeypatch.setenv("HF_UI_CHECK_INTERVAL", "")
     assert s._check_interval_seconds() == 6 * 3600
@@ -281,15 +293,17 @@ def test_poll_record_size_failure_negative_cached_and_warned_once(
 
     stats._size_fail_warned.clear()   # module-global; deterministic start
     calls = {"n": 0}
-    real_record_size = stats.record_size
+    real_record_size = sizes_mod.record_size
 
     def counting(r):
         calls["n"] += 1
         return real_record_size(r)
 
-    monkeypatch.setattr(stats, "record_size", counting)
+    # Round-13 (H-3): poll_record_size resolves record_size through the
+    # sizes-module name, so the count rides there.
+    monkeypatch.setattr(sizes_mod, "record_size", counting)
 
-    with caplog.at_level(logging.WARNING, logger="hf_ui.stats"):
+    with caplog.at_level(logging.WARNING, logger="hf_ui.sizes"):
         v1 = stats.poll_record_size(rec)
         v2 = stats.poll_record_size(rec)
 
@@ -328,7 +342,8 @@ def test_record_size_warns_again_after_recovery(monkeypatch, caplog):
     stats._size_fail_warned.clear()
     rec = {"id": "m-flaky", "source": "fake"}
 
-    with caplog.at_level(logging.WARNING, logger="hf_ui.stats"):
+    # Round-13 (H-3): the warning now logs on the hf_ui.sizes logger.
+    with caplog.at_level(logging.WARNING, logger="hf_ui.sizes"):
         assert stats.record_size(rec) is None   # failure #1 -> warning
         assert stats.record_size(rec) == 7      # success -> id discarded
         assert stats.record_size(rec) is None   # failure #2 -> warns again

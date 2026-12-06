@@ -121,6 +121,18 @@ test("humanSize: binary units with one decimal place", () => {
   assert.equal(humanSize(1099511627776), "1.0 TB"); // top of the unit table
 });
 
+test("humanSize: null/undefined = unmeasured -> em-dash (R12-SecL4)", () => {
+  // The API's null size_bytes/hot_size_bytes sentinel means 'not yet
+  // measured' (e.g. an HF record whose head commit is not a 40-hex
+  // sha) — it must render like fmtDate's null placeholder, NOT as
+  // '0 B' (a model that was never measured is not a model that
+  // measured as zero bytes).
+  assert.equal(humanSize(null), "\u2014");
+  assert.equal(humanSize(undefined), "\u2014");
+  // A genuine 0 stays '0 B' — the measured-zero sentinel is distinct.
+  assert.equal(humanSize(0), "0 B");
+});
+
 // ---------------------------------------------------------------- fmtDate()
 // Algorithm (from the source): falsy input -> "—" (em-dash placeholder);
 // otherwise new Date(s); unparseable (isNaN) -> esc(s) passthrough,
@@ -235,6 +247,57 @@ test("discItemHtml: hostile discovered item stays inside its attribute quotes", 
   // cache_dir is escaped in the "cache: ..." subtitle.
   assert.ok(!out.includes("<b>cache</b>"));
   assert.ok(out.includes("cache: &lt;b&gt;cache&lt;/b&gt;"));
+});
+
+// ------------------------------------------------------------- Security L-1
+// Security L-1 (round-12 pass re-review): `source` is operator-controlled
+// input (a hand-edited state.json value flows into an href) — only the
+// two registry Civitai hosts may become link targets. Pre-fix ANY
+// civitai-prefixed source became an href target, so a source of
+// "civitai.evil.example" was an open redirect behind a model name
+// (click required). These pins lock the allowlist AND the legitimate
+// link behavior.
+
+test("Security L-1: nameLink — civitai.com record links to https://civitai.com/models/<id>", () => {
+  assert.equal(
+    nameLink({ source: "civitai.com", civitai_model_id: 42, name: "Nice Model" }),
+    '<a href="https://civitai.com/models/42" target="_blank" rel="noopener">Nice Model</a>',
+  );
+});
+
+test("Security L-1: nameLink — civitai.red record links to https://civitai.red/models/<id>", () => {
+  assert.equal(
+    nameLink({ source: "civitai.red", civitai_model_id: 7, name: "Red Model" }),
+    '<a href="https://civitai.red/models/7" target="_blank" rel="noopener">Red Model</a>',
+  );
+});
+
+test("Security L-1: nameLink — huggingface record links to the repo page", () => {
+  assert.equal(
+    nameLink({ source: "huggingface", repo_id: "org/repo", name: "HF Model" }),
+    '<a href="https://huggingface.co/org/repo" target="_blank" rel="noopener">HF Model</a>',
+  );
+});
+
+test("Security L-1: nameLink — civitai-prefixed NON-allowlisted source renders plain text (no open redirect)", () => {
+  // "civitai.evil.example" starts with "civitai" — pre-fix it became an
+  // href target. It must now render as plain text.
+  const out = nameLink({ source: "civitai.evil.example", civitai_model_id: 1, name: "Evil" });
+  assert.equal(out, "Evil");
+  assert.ok(!out.includes("href"), "non-allowlisted source must not produce a link");
+  assert.ok(!out.includes("civitai.evil.example"), "the hostile host must not appear in the output");
+});
+
+test("Security L-1: nameLink — allowlist-suffix trick 'civitai.com.evil.example' renders plain text", () => {
+  assert.equal(
+    nameLink({ source: "civitai.com.evil.example", civitai_model_id: 1, name: "Suffix Trick" }),
+    "Suffix Trick",
+  );
+});
+
+test("Security L-1: nameLink — allowlisted host WITHOUT civitai_model_id renders plain text", () => {
+  // Pre-existing guard (no id -> no linkable URL); unchanged.
+  assert.equal(nameLink({ source: "civitai.com", name: "No Id" }), "No Id");
 });
 
 // --------------------------------------------------------------- R8-T1

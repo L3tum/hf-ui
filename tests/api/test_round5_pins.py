@@ -17,7 +17,7 @@ import types
 
 from hf_ui import config, server
 from hf_ui import state as state_mod
-from tests.fakes import _FakeStreamResponse  # R6-S2
+from tests.fakes import FakeStreamResponse  # R6-S2
 
 # ---------------------------------------------------------------------------
 # Security M-1: chunked Transfer-Encoding rejected with 411
@@ -302,7 +302,7 @@ def test_civitai_red_add_route_records_red_source(client, monkeypatch):
 
     def fake_get(url, **kw):
         assert url == "https://civitai.red/api/download/models/10", url
-        return _FakeStreamResponse([payload])
+        return FakeStreamResponse([payload])
     monkeypatch.setattr(civ.session, "get", fake_get)
 
     r = client.post("/api/models", json={"source": "civitai.red",

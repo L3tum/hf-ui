@@ -10,16 +10,17 @@ from contextlib import asynccontextmanager
 from urllib.parse import urlsplit
 
 from fastapi import FastAPI, HTTPException
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 
-from . import config, jobs, stats
+from . import config, discovery, gguf, jobs, stats
 from . import state as state_mod
 from .reconcile import run_startup_reconciliation
-from .records import BUSY_STATUSES, MUTATING_STATUSES, ModelRecord
-from .sources import CIVITAI_BASES, SOURCES, get_source
+from .records import BUSY_STATUSES, MUTATING_STATUSES, ModelRecord, record_id_for
+from .sources import CIVITAI_BASES, get_source
 from .sources.base import CandidatesError, RemoteLookupError, is_safe_model_path, slugify
-from .sources.civitai import version_files_as_records  # R8-S2: module-level builder
+from .sources.civitai import version_files_as_records, version_meta_stamps
 from .sources.huggingface import hf_head_commit_dir, hf_repo_cache_dir, hf_repo_dir_on_disk
 from .util import scrub_error
 from .workflows import _job_check_all, _job_delete, _job_download, _job_make_hot
@@ -58,7 +59,10 @@ ERR_RESPONSE_MAX = 300  # HTTP 400 response `error` fields
 # THE REQUEST PATH; N parallel check-one calls would pin all ~40 anyio
 # worker threads. Bound the in-flight synchronous checks (same width as
 # the check-all nested pool below) and refuse with 429 past the cap.
-_MAX_CONCURRENT_CHECKS = 4
+# Round-13 (Arch Medium-3): the width comes from the ONE shared budget
+# config.MAX_CONCURRENT_REMOTE_CALLS (was two local literals + a third
+# literal in workflows.py's check-all pool — same width, three owners).
+_MAX_CONCURRENT_CHECKS = config.MAX_CONCURRENT_REMOTE_CALLS
 _CHECK_SEM = threading.Semaphore(_MAX_CONCURRENT_CHECKS)
 
 # R6-P4 (Security M-3): the M-3 rationale now also covers the REMOTE
@@ -69,7 +73,8 @@ _CHECK_SEM = threading.Semaphore(_MAX_CONCURRENT_CHECKS)
 # otherwise starve polling and every other route by pinning all ~40
 # anyio worker threads. Same non-blocking acquire + 429 treatment as
 # _CHECK_SEM. (HF paths make no remote calls and stay unbounded.)
-_MAX_CONCURRENT_REMOTE_LOOKUPS = 4
+# Round-13 (Arch Medium-3): same shared budget as _CHECK_SEM.
+_MAX_CONCURRENT_REMOTE_LOOKUPS = config.MAX_CONCURRENT_REMOTE_CALLS
 _REMOTE_SEM = threading.Semaphore(_MAX_CONCURRENT_REMOTE_LOOKUPS)
 
 if not (config.HF_UI_USERNAME and config.HF_UI_PASSWORD):
@@ -114,6 +119,44 @@ def _http_exception_handler(request, exc):
     already use {"error"}."""
     return JSONResponse(status_code=exc.status_code,
                         content={"error": exc.detail}, headers=exc.headers)
+
+
+@app.exception_handler(RequestValidationError)
+def _request_validation_exception_handler(request, exc):
+    """R12-TestsM3 (round-12 review, Tests Major-3): a NON-OBJECT JSON
+    body (e.g. POST /api/models with [1,2,3]) fails pydantic's model
+    validation and used to fall through to FastAPI's DEFAULT 422
+    rendering — {"detail": [...]}, the ONLY error shape in the app
+    without the single {"error": ...} envelope every other error path
+    emits (tests/api/test_error_envelope.py's module docstring recorded
+    that exclusion as 'framework-level, out of scope'; R12 closes it).
+    Flatten pydantic's errors() messages into the envelope (loc-aware:
+    "name: String should have at most 256 characters" — the loc
+    elements after the 'body'/'path'/... routing prefix name the
+    offending field; the pre-R12 default rendering also exposed the
+    field name, and tests/api/test_round11_pins.py's length-cap pins
+    assert on it).
+
+    (Starlette dispatches on the most specific registered handler by
+    walking the exception's MRO, so a RequestValidationError resolves
+    to THIS handler rather than the catch-all Exception handler below
+    — regardless of registration order.)"""
+    msgs = []
+    for d in exc.errors():
+        if not isinstance(d, dict):
+            msgs.append(str(d))
+            continue
+        loc_parts = [str(p) for p in (d.get("loc") or [])]
+        # Drop the routing prefix ('body' for request bodies) — it
+        # names the transport slot, not the field.
+        if loc_parts and loc_parts[0] in ("body", "path", "query", "header"):
+            loc_parts = loc_parts[1:]
+        prefix = ".".join(loc_parts)
+        msg = d.get("msg", str(d))
+        msgs.append(f"{prefix}: {msg}" if prefix else msg)
+    return JSONResponse(status_code=422,
+                        content={"error": "; ".join(msgs)
+                                 or "invalid request body"})
 
 
 @app.exception_handler(Exception)
@@ -307,17 +350,6 @@ def _queue_model_job(mid: str, job, *args) -> JSONResponse:
     return JSONResponse(status_code=202, content={"queued": True, "id": mid})
 
 
-def record_id_for(source: str, *, repo_id: str | None = None,
-                  civitai_model_id: int | None = None,
-                  slug: str | None = None) -> str:
-    """Single owner of record-ID derivation (Ponytail S3: the add and import
-    routes used to each re-implement the `org/repo` -> `org--repo` and
-    `civitai-{id}-{slug}` naming)."""
-    if source == "huggingface":
-        return (repo_id or "").replace("/", "--")
-    return f"civitai-{civitai_model_id or 'unknown'}-{slug or ''}"
-
-
 def _enrich(record: ModelRecord) -> ModelRecord:
     """Fill in size bytes for records whose size is not yet known.
     Perf H1: live walks are TTL-cached (stats.POLL_SIZE_TTL_SECONDS
@@ -341,71 +373,6 @@ def _enrich(record: ModelRecord) -> ModelRecord:
     return out
 
 
-def _discover(tracked_repo_ids: set, tracked_civitai_dirs: set,
-              tracked_ids: frozenset = frozenset()) -> list[dict]:
-    """Models present on disk but not tracked in state."""
-    discovered = []
-    hub_cold = os.path.join(config.HF_HOME_COLD, "hub")
-    hub_hot = os.path.join(config.HF_HOME_HOT, "hub")
-    if os.path.isdir(hub_cold):
-        for entry in sorted(os.listdir(hub_cold)):
-            if not entry.startswith("models--") or not os.path.isdir(os.path.join(hub_cold, entry)):
-                continue
-            # Review Arch m8 / Security L-4: match tracked record-ids FIRST.
-            # The naive inverse ("--" -> "/") is lossy for repo names that
-            # contain "--" themselves; reversing such a dir fabricates a repo
-            # id that imports "successfully" as a permanently dead record.
-            # R10-H1: a case-variant on-disk dir (original-case download on
-            # a case-sensitive FS, the flow R8-F4's import now enables)
-            # would otherwise stay listed as discovered next to its tracked
-            # twin forever — re-import -> 409, and a "deleted" model
-            # resurrects on the next poll (ghost loop). tracked ids and
-            # repo_ids are lowercase by construction -> lowercase the
-            # on-disk side.
-            if entry[len("models--"):].lower() in tracked_ids:
-                continue
-            repo_id = entry[len("models--"):].replace("--", "/", 1)
-            if repo_id.lower() in tracked_repo_ids:
-                continue
-            # R6-P1: TTL-cached — re-reading every untracked repo's refs
-            # head on every 5-15 s poll was the one uncached per-poll
-            # disk access that scales with library size (NFS/SMB
-            # $MODEL_ROOT).
-            head = stats.discover_head_commit(repo_id)
-            discovered.append({
-                "source": "huggingface",
-                "cache_dir": entry,
-                "repo_id": repo_id,
-                # HP-3: TTL-cached so the 5 s poll does not re-walk
-                # untracked repos every cycle.
-                "size_bytes": stats.discover_repo_size(config.HF_HOME_COLD, repo_id, head),
-                "hot": os.path.isdir(os.path.join(hub_hot, entry)),
-            })
-    if os.path.isdir(config.CIVITAI_DIR_COLD):
-        for entry in sorted(os.listdir(config.CIVITAI_DIR_COLD)):
-            d = os.path.join(config.CIVITAI_DIR_COLD, entry)
-            if not os.path.isdir(d) or entry in tracked_civitai_dirs:
-                continue
-            m = re.match(r"^(\d+)-(.*)$", entry)
-            discovered.append({
-                # Arch M9: host identity is not recoverable from disk, so
-                # discovered civitai dirs default to civitai.com — the
-                # import route only accepts "civitai.com"/"civitai.red",
-                # and the old bare "civitai" value was not a usable source
-                # id (which is why the UI hardcoded "civitai.com"). A
-                # civitai.red-origin dir imported this way is
-                # checked/downloaded through civitai.com — documented
-                # limitation; the UI pass switches index.html to send
-                # d.source verbatim, making the server the single owner
-                # of the default.
-                "source": "civitai.com",
-                "cache_dir": entry,
-                "model_dir": entry,
-                "model_id": int(m.group(1)) if m else None,
-                "size_bytes": stats.discover_dir_size(d),
-                "hot": os.path.isdir(os.path.join(config.CIVITAI_DIR_HOT, entry)),
-            })
-    return discovered
 
 
 # ---------------------------------------------------------------------------
@@ -446,15 +413,24 @@ def health():
 
 
 class AddModelRequest(BaseModel):
-    source: str
-    # R11-SecL4: explicit length caps document intent + fail earlier
-    # with a pydantic 422 (the 1 MB body cap already bounds these in
-    # practice; the caps make the per-field contract visible).
+    # R11-SecL4 + round-13 (Security LOW-2): explicit length caps on
+    # EVERY field — `source` and `include` were unbounded before
+    # round-13 (a multi-MB `source`/`include` string was the widest
+    # single field in the schema). The caps document intent + fail
+    # earlier with a pydantic 422 (the 1 MB body cap already bounds
+    # these in practice; the caps make the per-field contract visible).
+    source: str = Field(max_length=64)
     name: str | None = Field(default=None, max_length=256)
     local_dir: str | None = Field(default=None, max_length=1024)
     # Comma-separated file patterns (the only form the UI / API users send;
     # the list form was unused and undocumented — removed, Ponytail S2).
-    include: str | None = None
+    include: str | None = Field(default=None, max_length=1024)
+    # HF git revision (branch / tag / PR ref) to track; None = default
+    # branch. Round-14 review (script parity): the old download script
+    # used --revision for branch downloads (e.g. 'main-gs128'). One
+    # record per repo: re-adding the same repo at another revision 409s
+    # (delete + re-add to switch).
+    revision: str | None = Field(default=None, max_length=256)
 
 
 @app.post("/api/models", status_code=202)
@@ -463,9 +439,16 @@ def add_model(req: AddModelRequest):
     # implemented') is gone — source="torrent" is not a registered
     # source id, so it falls into the generic unknown-source 400 below
     # like any other unregistered id (single rejection path).
-    if req.source not in SOURCES:
-        return JSONResponse(status_code=400, content={"error": f"unknown source: {req.source}"})
-    src = SOURCES[req.source]
+    # Ponytail S3 (round-12 pass re-review): unified with the other
+    # call sites — get_source() is the ONE source-lookup path (its
+    # ValueError carries the same "unknown source: ..." message the old
+    # membership check hand-built, now scrubbed like every other error
+    # response).
+    try:
+        src = get_source(req.source)
+    except ValueError as e:
+        return JSONResponse(status_code=400,
+                            content={"error": scrub_error(str(e))[:ERR_RESPONSE_MAX]})
 
     include = None
     if req.include:
@@ -485,6 +468,25 @@ def add_model(req: AddModelRequest):
         return JSONResponse(
             status_code=400,
             content={"error": "local_dir is only supported for Hugging Face models"})
+    # R12-BugsL1 (Bugs LOW-1): include patterns reach ONLY
+    # HuggingFaceSource.start_download's allow_patterns —
+    # CivitaiSource.start_download never reads them, so the record used
+    # to CLAIM a filter was in effect when nothing was filtered (the
+    # same silent-ignore class R11-BugsL3 fixed for local_dir). Refuse
+    # with 400 instead of ignoring (before any remote lookup, so this
+    # path is fully offline, like the local_dir refusal above).
+    if include is not None and req.source != "huggingface":
+        return JSONResponse(
+            status_code=400,
+            content={"error": "include is only supported for Hugging Face models"})
+    # Round-14 review: same silent-ignore refusal class as local_dir /
+    # include — Civitai has no revision concept, so refuse before any
+    # remote lookup (fully offline path).
+    revision = (req.revision or "").strip() or None
+    if revision is not None and req.source != "huggingface":
+        return JSONResponse(
+            status_code=400,
+            content={"error": "revision is only supported for Hugging Face models"})
     if local_dir and not is_safe_model_path(local_dir):
         return JSONResponse(
             status_code=400,
@@ -547,33 +549,26 @@ def add_model(req: AddModelRequest):
     if st.get(mid):
         return JSONResponse(status_code=409, content={"error": f"model already tracked: {mid}"})
 
-    # R6-B5: record-id dedup is slug-based, so a remote rename (same
-    # civitai_model_id, new name/slug) would slip past st.get(mid) and
-    # download the same model twice under a second id. Scan existing
-    # records for same source + civitai_model_id — one full deepcopy
-    # pass over st.models(), fine at LAN scale (the same cost
-    # list_models pays on every poll).
-    # R11-BugsI1: "same source" is now "ANY Civitai host" (CIVITAI_BASES,
-    # the registry in sources/base.py) instead of the exact request
-    # source — the same civitai_model_id added via civitai.red while
-    # already tracked under civitai.com (and vice versa) is the SAME
-    # remote model and must be a 409, not a second download under a
-    # second record id. (HF records are never in CIVITAI_BASES, so the
-    # scan's behavior for them is unchanged.)
-    if meta.get("civitai_model_id") is not None:
-        for rec in st.models().values():
-            if (rec.get("source") in CIVITAI_BASES
-                    and rec.get("civitai_model_id") == meta["civitai_model_id"]):
-                return JSONResponse(
-                    status_code=409,
-                    content={"error": f"model already tracked "
-                                      f"(civitai model id {meta['civitai_model_id']})"})
+    # R6-B5 record-id dedup scan (moved to discovery.find_civitai_twin —
+    # R12-ArchM2): a remote rename (same civitai_model_id, new
+    # name/slug) would slip past st.get(mid) and download the same
+    # model twice under a second id. "Same source" means ANY Civitai
+    # host (R11-BugsI1). The scan reads no `files`, so the strip_files
+    # view list_models uses suffices (R12-D1).
+    cid = meta.get("civitai_model_id")
+    if cid is not None and discovery.find_civitai_twin(
+            st.models(strip_files=True), cid):
+        return JSONResponse(
+            status_code=409,
+            content={"error": f"model already tracked "
+                              f"(civitai model id {cid})"})
 
     rec = state_mod.new_record(
         id=mid,
         source=req.source,
         local_dir=local_dir,
         include=include,
+        revision=revision,
         **meta,
     )
     st.upsert(rec)
@@ -607,6 +602,21 @@ def add_model(req: AddModelRequest):
     return {"id": mid}
 
 
+@app.post("/api/normalize-gguf")
+def normalize_gguf():
+    """Round-14 review (script parity): create the stable-name symlinks
+    (model.gguf / mmproj.gguf / draft.gguf) in every directory under
+    $MODEL_ROOT/gguf — the old download script's link_gguf_subfolders.
+
+    Synchronous (documented exception, same class as the unhot route):
+    a purely local one-level walk + pattern match, no remote calls, no
+    per-model busy state — queueing it would buy nothing. Idempotent:
+    re-runs report unchanged links instead of rewriting them. A
+    destination that exists as a REAL file is skipped, never clobbered.
+    """
+    return gguf.normalize_gguf_folders()
+
+
 @app.get("/api/models")
 def list_models():
     st = state_mod.store()
@@ -627,8 +637,9 @@ def list_models():
         if rec.get("civitai_dir"):
             tracked_civitai_dirs.add(rec["civitai_dir"])
     return {"models": models,
-            "discovered": _discover(tracked_repo_ids, tracked_civitai_dirs,
-                                    tracked_ids)}
+            "discovered": discovery.discover_untracked(tracked_repo_ids,
+                                                      tracked_civitai_dirs,
+                                                      tracked_ids)}
 
 
 @app.get("/api/models/{mid}")
@@ -736,7 +747,10 @@ def check_one(mid: str):
             status_code=429,
             content={"error": "too many update checks in flight; retry shortly"})
     try:
-        return stats.check_record(rec)
+        # Round-13 (Arch Medium-2): persist under the CANONICAL STORE
+        # KEY (the URL's `mid`) — identical to rec["id"] for every
+        # record in the store, but load-bearing rather than assumed.
+        return stats.check_record(rec, mid)
     finally:
         _CHECK_SEM.release()
 
@@ -746,10 +760,14 @@ class CheckAllBody(BaseModel):
 
 
 @app.post("/api/models/check-updates", status_code=202)
-def check_all(body: CheckAllBody | None = None):
+def check_all(body: CheckAllBody):
     """F-6: the all-models check runs as a tracked background job, not
-    synchronously in a request thread."""
-    force = bool(body.force) if body else False
+    synchronously in a request thread.
+
+    Round-13 (N5): the body is REQUIRED — a no-body POST now gets a
+    FastAPI 422 instead of being silently treated as force=False.
+    The UI always sends {"force": ...} (index.html checkAll)."""
+    force = bool(body.force)
     if not runner.submit("check-all", _job_check_all, force):
         return JSONResponse(status_code=202,
                             content={"queued": False, "reason": "check already running"})
@@ -760,21 +778,16 @@ class ImportRequest(BaseModel):
     # model_dir starts with "model_" -> silence Pydantic's namespace warning
     model_config = ConfigDict(protected_namespaces=())
 
-    source: str
-    repo_id: str | None = None
-    model_dir: str | None = None
-
-
-def _settle_imported(st, rec: ModelRecord, log_label: str) -> dict:
-    """Tail of import_discovered's HF + Civitai branches (nit: the
-    size-set + upsert + log + return block was duplicated verbatim).
-    `log_label` renders as "imported discovered <log_label>" — the
-    per-branch wording ("HF model: org/repo" / "Civitai model dir: 42-x")
-    stays byte-identical to the old branch-local log calls."""
-    rec["size_bytes"] = stats.record_size(rec)
-    st.upsert(rec)
-    log.info("imported discovered %s", log_label)
-    return st.get(rec["id"])
+    # Round-14 review: the same per-field length caps the round-13
+    # Security LOW-2 pass applied to AddModelRequest — `source`,
+    # `repo_id` and `model_dir` were the last unbounded request fields.
+    # model_dir must be a single directory NAME directly under
+    # $MODEL_ROOT/civitai (the route rejects anything longer than a
+    # legal on-disk name anyway) and repo_id is an 'org/repo' pair;
+    # 256 is generous headroom for both.
+    source: str = Field(max_length=64)
+    repo_id: str | None = Field(default=None, max_length=256)
+    model_dir: str | None = Field(default=None, max_length=256)
 
 
 @app.post("/api/discovered/import")
@@ -823,7 +836,7 @@ def import_discovered(req: ImportRequest):
             # lowercased path may not exist on a case-sensitive FS).
             remote_sha=hf_head_commit_dir(cache_dir),
         )
-        return _settle_imported(st, rec, f"HF model: {req.repo_id}")
+        return discovery.settle_imported(st, rec, f"HF model: {req.repo_id}")
     # R8-ArchM1: registry-derived (same rationale as add_model) — the
     # fetch branch below is bounded by _REMOTE_SEM (R6-P4) only for
     # sources the registry knows as Civitai hosts.
@@ -849,7 +862,7 @@ def import_discovered(req: ImportRequest):
         m = re.match(r"^(\d+)-(.*)$", model_dir)
         model_id = int(m.group(1)) if m else None
         # Review Bugs LOW-5: slugify the suffix so the record-id matches what
-        # the add route derives for the same remote model -- an unslugged
+        # the add route derives for the same remote model — an unslugged
         # suffix would track one model twice under two record ids.
         slug = slugify(m.group(2) if m else model_dir)
         mid = record_id_for(req.source, civitai_model_id=model_id, slug=slug)
@@ -882,7 +895,9 @@ def import_discovered(req: ImportRequest):
                 version = src.latest_version(model)
                 # R6-S1: shared stamp trio + files-record builder (was
                 # triplicated / verbatim-duplicated vs civitai.py).
-                rec.update(src.version_meta_stamps(model, version))
+                # (Ponytail S2, round-12 pass re-review: module-level
+                # function now — no instance needed.)
+                rec.update(version_meta_stamps(model, version))
                 rec["files"] = version_files_as_records(version)
             except Exception as e:
                 log.warning("%s: remote metadata fetch failed at import "
@@ -891,5 +906,5 @@ def import_discovered(req: ImportRequest):
             finally:
                 # R6-P4: release only what was acquired.
                 _REMOTE_SEM.release()
-        return _settle_imported(st, rec, f"Civitai model dir: {model_dir}")
+        return discovery.settle_imported(st, rec, f"Civitai model dir: {model_dir}")
     return JSONResponse(status_code=400, content={"error": f"cannot import source: {req.source}"})

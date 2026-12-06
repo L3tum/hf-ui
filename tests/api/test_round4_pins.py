@@ -13,10 +13,11 @@ import hashlib
 import os
 import time
 
-from hf_ui import config, stats
+from hf_ui import config
+from hf_ui import sizes as sizes_mod
 from hf_ui import state as state_mod
 from hf_ui.sources.civitai import CivitaiSource
-from tests.fakes import _FakeStreamResponse  # R6-S2
+from tests.fakes import FakeStreamResponse  # R6-S2
 
 
 # ------------------------------------------------------- H-4: civitai add
@@ -56,7 +57,7 @@ def test_civitai_add_route_happy_path_end_to_end(client, monkeypatch):
 
     def fake_get(url, **kw):
         assert url == "https://civitai.com/api/download/models/9", url
-        return _FakeStreamResponse([payload])
+        return FakeStreamResponse([payload])
     monkeypatch.setattr(civ.session, "get", fake_get)
 
     r = client.post("/api/models", json={"source": "civitai.com", "name": "77"})
@@ -110,13 +111,15 @@ def test_get_model_hot_size_poll_is_ttl_cached(client, monkeypatch):
         size_bytes=100))   # cold size persisted -> only the hot side walks
 
     walks = {"n": 0}
-    real_hot_size = stats.hot_size
+    real_hot_size = sizes_mod.hot_size
 
     def counting_hot_size(rec):
         walks["n"] += 1
         return real_hot_size(rec)
 
-    monkeypatch.setattr(stats, "hot_size", counting_hot_size)
+    # Round-13 (H-3): poll_hot_size lives in sizes.py and resolves
+    # hot_size through the sizes-module name, so the count rides there.
+    monkeypatch.setattr(sizes_mod, "hot_size", counting_hot_size)
 
     r = client.get("/api/models/civitai-42-x")
     assert r.status_code == 200, r.text

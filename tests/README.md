@@ -1,6 +1,6 @@
 # tests/
 
-Each themed review round (rounds 2, 4, 5, 6, 7, 8, 9, 10, 11) produced findings
+Each themed review round (rounds 2, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13) produced findings
 that were fixed and then pinned by regression tests named after that round, so
 a finding id in a report traces straight to the test that guards it.
 Topic-named files (`test_api_paths.py`, `test_job_success.py`,
@@ -16,6 +16,9 @@ a single round's findings.
 | `api/test_include_filter.py` | F2 / Tests H-2: the `include` file filter is honored by the make-hot step (`allow_patterns`), not only by the download step |
 | `api/test_security.py` | security gate (C1/H1 findings + fixes): Civitai import-wipe path-escape refusal, `local_dir` validation, auth mode (open / 401 / 200 / malformed header → 401 never 500 / username-without-password stays open), busy-guard 409, check-all 202, symlink-escape refusal, ambiguous-search 409 candidates, the CSRF Origin-guard battery (cross-origin / null-Origin / wrong-port rejected; same-origin + no-Origin pass; GET exempt), R11-SecL1 malformed-origin battery (schemeless `//host` + explicit port 0 → 403, same-origin control), R11-TestsM1-sec auth middleware `except Exception → 401 never 500` branch pinned by direct call |
 | `api/test_round11_pins.py` | R11-SecL4 AddModelRequest length caps (name 256 / local_dir 1024 → 422, exact-cap control), R11-BugsL3 non-HF `local_dir` refusal (civitai.com + civitai.red + would-pass-containment arms, HF acceptance control), R11-BugsI1 cross-host Civitai dedup (same civitai_model_id via the other host → 409 both directions, HF control) |
+| `api/test_round12_pins.py` | R12-BugsL1: `include` sent with a non-HF source is refused with 400 before any remote lookup (pre-R12 silently ignored — Civitai's downloader never reads include patterns) |
+| `unit/test_round12_pins.py` | R12-SecM1 `repo_info(timeout=30)` wired, R12-BugsL2 `_job_delete` on a source-ABSENT record removes the record, R12-BugsL3 load-time id-mismatch heal (adopt the store key), R12-SecL4 non-sha-head `hf_repo_size` → None + `record_size` passes a source-level None through without the spurious failure warning, R12-BugsL4 Civitai `hot_size` fallback-dir resolution, H-1 poll-path TTL caches serve cached None (the unmeasurable-sentinel class, superseded by round-13's `_TTL_MISS` accessor — pins updated in place), Tests m-1 `discover_untracked` skips stray non-`models--` hub entries |
+| `unit/test_round13_pins.py` | round-13 fixes: `util.part_leftovers` shared `.part` leftover-vs-recorded predicate semantics (R10-H2/R11-BugsL2 rule in one place), two distinct jobs executing concurrently in the 2-worker pool (Tests m1), middleware execution order pinned (Arch Minor-2 — csrf-origin → auth → body-size), shared remote-call budget constant wired into all three limiter sites (Arch Medium-3 / Perf F-5) |
 | `api/test_api_paths.py` | P1-1 standing API route tests: happy paths + endpoint-hardening regressions (health/index/404s, interactive docs disabled L-NEW-1, clickjacking headers L-NEW-7, `/api/health` auth-exempt Arch Minor 8, reserved `local_dir` sub-paths L-NEW-2, API-level F1 regression) |
 | `unit/test_round4_pins.py` | H-1 make-hot failure settles `error`, H-3/R6-B4 `JobRunner.reset()` sentinel purge + surviving-job drop, R6-T1 worker exception propagation, M-1 update delegates to `start_download` |
 | `api/test_round4_pins.py` | H-4 Civitai add-route happy path end-to-end, M-2 hot-size poll TTL cache |
@@ -44,3 +47,22 @@ a single round's findings.
 | `unit/test_branch_pins.py` | round-10 Tests m-1..m-5: job wrappers on a record gone before job start (quiet no-op), `record_size` warn-once + success-discards-id semantics, `dir_size` broken-symlink OSError guard, `_gc_orphaned_hot_blobs` branch pins, `scrub_error` falsy-path-constant branch, `_stream_to` empty-`.part` no-Range branch |
 | `e2e/test_e2e_offline.py` | S-5: offline end-to-end bridge — the whole model lifecycle through the real API routes, job wrappers, and source code with only the network boundaries faked |
 | `frontend/helpers.test.mjs` | frontend (Node built-in test runner — run `node --test "tests/frontend/*.test.mjs"` from the repo root): `esc()` / `humanSize()` / `fmtDate()` XSS-escape + formatter contract, R8-T1 `filterModels` + `buildDeleteItems` exact-strings pins, R8-SecF3 auth decision pins (prompt budget, cancelled-prompt give-up, Basic header builder), R11-M1 `pollAccepts` poll-acceptance pins (200 + `models` array accepted; 401 error envelope / status 0 / null body / non-array `models` rejected) |
+| `frontend/glue.test.mjs` | round-13 (Test M1 + Arch Minor-1): the frontend GLUE layer executed against fetch/window shims — fetch rejection → status 0 → `pollAccepts` false → `lastData` untouched (the headline pin), healthy 200 commit + single render, 401 envelope never committed (R11-M1 through the glue), non-JSON 200 → null body rejected, 401 → prompted credentials → single retry carrying the Authorization header (R8-SecF3) |
+
+## Accepted untested branches (round-13 Test m2)
+
+The coverage gate (`.coveragerc`, `fail_under=95`; branch-inclusive) runs at
+~99%. The residual missing lines were each inspected (round-13 Test m2:
+"the uncovered 1% is all defensive / structurally unreachable"). They are
+**accepted, not bugs**: testing them would pin accident, not contract.
+
+| Line | What it is | Why it is accepted |
+|---|---|---|
+| `workflows.py:161` | `_job_update` hot-resync guard: "hot record with `local_dir`; skipping hot resync" log | Impossible combo via the API — the make-hot route refuses `local_dir` models, so they can never be hot. Defensive against a hand-edited `state.json` (this codebase's philosophy is to heal hand-edits gracefully, e.g. load-time id heal), where skipping the resync is the SAFE behavior — running `make_hot` on a user-managed dir would error. The round-13 review suggested either testing or removing this line; keeping + documenting was chosen (removing the guard would change the pathological-case behavior). |
+| `workflows.py:64-65` | `except Exception: log.exception("size persistence failed")` in `_job_update` | Size-persistence failure mid-job (StateStore write raising) — a defensive log-only path; the job itself is unaffected. |
+| `util.py:67-68` | `except OSError: continue` in `dir_size()`'s entry enumeration | `entry.stat()` raising on a file that disappears mid-walk (TOCTOU race with concurrent download/delete) — not deterministically reproducible in a test. |
+| `state.py:346-348` | `get_store()` lazy singleton init (`_store is None` → build from `config.STATE_FILE`) | Tests swap `state_mod._store` directly (singleton-swap fixtures); the lazy-init path is the production first-call path and is exercised by any real server run (and by the smoke test). |
+| `base.py:101, 126` | `ModelSource` no-op default bodies (`check_for_updates` `pass`, `make_hot` `return 0`) | ABC defaults overridden by BOTH concrete sources — unreachable through the concrete-class dispatch that every test and the server use. |
+| `server.py:147-148` | `RequestValidationError` handler's non-dict error-entry branch (`if not isinstance(d, dict)`) | Pathological Pydantic error shape (an error entry that is not the standard dict) — defensive against a Pydantic version quirk. |
+| `server.py:80->87, 152->154` | Partial branch misses adjacent to the above | Same defensive class. |
+| `huggingface.py:38-39, 83-84, 95-96, 407, 524` + 4 branch misses | Config/import fallbacks and error-shape branches in the HF source | Defensive fallbacks (import-time config resolution, error-text shaping) — inspected individually in the round-13 pass; none reachable by a legitimate record flow. |

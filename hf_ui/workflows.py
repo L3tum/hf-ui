@@ -12,8 +12,8 @@ import traceback
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 
+from . import config, stats
 from . import state as state_mod
-from . import stats
 from .records import MUTATING_STATUSES
 from .sources import get_source
 from .util import scrub_error
@@ -47,12 +47,23 @@ def _persist_sizes(record_id: str):
     try:
         fields = {}
         sz = stats.record_size(rec)
-        # Arch m11: None means "not yet measured" -- persisting a fake 0
+        # Arch m11: None means "not yet measured" — persisting a fake 0
         # would stop every future re-walk.
         if sz is not None:
             fields["size_bytes"] = sz
-        fields["hot_size_bytes"] = (stats.hot_size(rec) if rec.get("hot") else 0)
-        st.update(record_id, **fields)
+        # H-1 pass re-review: hot_size() can now return None too
+        # (unmeasurable head) — same treatment: an unmeasurable hot
+        # size is NOT persisted (the poll path's TTL cache re-derives
+        # it), so no fake '0 B' and no stale value is frozen into
+        # state.json.
+        hot_sz = stats.hot_size(rec) if rec.get("hot") else 0
+        if hot_sz is not None:
+            fields["hot_size_bytes"] = hot_sz
+        # Round-14 review: an unmeasurable-everything hot record yields an
+        # EMPTY fields dict — skip the update entirely instead of paying a
+        # full serialize+fsync state save that changes no field.
+        if fields:
+            st.update(record_id, **fields)
     except Exception:
         log.exception("%s: size persistence failed", record_id)
 
@@ -129,7 +140,16 @@ def _job_download(record_id: str, updating: bool = False):
         src = get_source(record["source"])
         # Ponytail D1: the base-class start_update shim is gone — an
         # update IS a re-download of the latest version.
-        src.start_download(record)
+        # Arch M3 / Bugs LOW-3 (round-12 review, queued pass): the
+        # progress SINK — the source reports progress through this
+        # callback and the JOB layer persists it under the canonical
+        # store key (record_id), never record["id"]. The source layer
+        # no longer touches the state singleton at all (see
+        # ModelSource.start_download's contract).
+        def _report_progress(message: str):
+            st.update(record_id, message=message)
+
+        src.start_download(record, on_progress=_report_progress)
         _apply_job_changes(record_id, before, record)
         # R6-B1: updating a HOT model re-downloads into the COLD root
         # only — without this the hot copy (what downstream consumers
@@ -224,9 +244,15 @@ def _job_make_hot(record_id: str):
 
 
 def _job_delete(record_id: str):
-    """F10 (review High #2): an unknown/corrupt `source` value in state
-    now settles to status="error" instead of leaving the record stuck
-    in status="deleting" forever."""
+    """F10 (review High #2) + R12-BugsL2 (round-12 review Bugs LOW-2):
+    an unknown/corrupt `source` value in state is settled OUT instead
+    of leaving the record stuck in status="deleting" forever — and
+    because there is nothing source-specific to clean up for a source
+    this build doesn't know, the record is REMOVED (pre-F10 it got
+    stuck 'deleting'; F10 settled it status='error', but the DELETE
+    route accepts error-state records for retry, so EVERY retry
+    settled error identically and the record could never be deleted
+    via the API — manual state.json surgery only)."""
     st = state_mod.store()
     record = st.get(record_id)
     if not record:
@@ -235,7 +261,20 @@ def _job_delete(record_id: str):
     st.update(record_id, status="deleting", message="deleting...", error=None)
     try:
         # F10: get_source() inside the try (sibling-wrapper contract).
-        src = get_source(record["source"])
+        # R12-BugsL2: .get() — a record MISSING the key entirely
+        # (hand-edited state.json) is the same unknown-source class.
+        src = get_source(record.get("source"))
+    except ValueError:
+        # R12-BugsL2 (Bugs LOW-2): unknown source -> remove the record
+        # outright instead of settling status='error' (see the
+        # docstring: the error-settle was a retry loop that could
+        # never succeed via the API).
+        st.remove(record_id)
+        log.info("%s: removed record with unknown source %r "
+                 "(nothing source-specific left to clean)",
+                 record_id, record.get("source"))
+        return
+    try:
         src.start_delete(record)
     except Exception as e:
         # Security L-1: scrub the traceback (same treatment as _job_download).
@@ -271,9 +310,9 @@ def _job_check_all(force: bool = False):
     """
     st = state_mod.store()
     now = time.time()
-    due = []
+    due: list[tuple[str, dict]] = []
     skipped = 0
-    for rec in st.models().values():
+    for mid, rec in st.models().items():
         if rec.get("status") in MUTATING_STATUSES:
             skipped += 1
             continue
@@ -289,12 +328,16 @@ def _job_check_all(force: bool = False):
             # whole check-all job (job exceptions are never retrieved).
             except (ValueError, TypeError):
                 pass
-        due.append(dict(rec))
+        due.append((mid, dict(rec)))
     checked = 0
     if due:
-        # (import moved to module top — Linting N4)
-        with ThreadPoolExecutor(max_workers=4, thread_name_prefix="check") as pool:
-            for fut in [pool.submit(stats.check_record, r) for r in due]:
+        # Round-13 (Arch Medium-3): pool width from the ONE shared
+        # budget (was a local literal — same width, a third owner).
+        with ThreadPoolExecutor(
+                max_workers=config.MAX_CONCURRENT_REMOTE_CALLS,
+                thread_name_prefix="check") as pool:
+            for fut in [pool.submit(stats.check_record, r, mid)
+                        for mid, r in due]:
                 try:
                     fut.result()
                     checked += 1

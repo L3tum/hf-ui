@@ -17,6 +17,10 @@ class ModelRecord(TypedDict, total=False):
     civitai_dir: str | None
     local_dir: str | None
     include: list[str] | None
+    # HF git revision (branch / tag / PR ref) the record tracks; None = the
+    # repo's default branch. Drives snapshot_download(revision=...) and the
+    # update check's repo_info(revision=...).
+    revision: str | None
     files: list[dict]
     hot: bool
     status: str
@@ -51,3 +55,18 @@ KNOWN_STATUSES = BUSY_STATUSES | {"done", "error"}
 # Statuses in which files are actively being written — check-all skips
 # these (N4: derived from BUSY_STATUSES so the two lists cannot drift).
 MUTATING_STATUSES = BUSY_STATUSES - {"pending"}
+
+
+def record_id_for(source: str, *, repo_id: str | None = None,
+                  civitai_model_id: int | None = None,
+                  slug: str | None = None) -> str:
+    """Single owner of record-ID derivation (Ponytail S3: the add and import
+    routes used to each re-implement the `org/repo` -> `org--repo` and
+    `civitai-{id}-{slug}` naming).
+
+    R12-ArchM2 (round-12 review, Architecture M2, queued pass): moved
+    out of server.py — pure record-identity logic with no transport
+    dependency; records.py is the schema/identity module."""
+    if source == "huggingface":
+        return (repo_id or "").replace("/", "--")
+    return f"civitai-{civitai_model_id or 'unknown'}-{slug or ''}"

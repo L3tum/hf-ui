@@ -186,6 +186,7 @@
       <input id="add-name" placeholder="Paste a model name, org/repo, or Civitai URL">
       <input id="add-dir" placeholder="destination dir (HF local_dir, optional)">
       <input id="add-include" placeholder="include patterns, comma-separated (HF only)">
+      <input id="add-revision" placeholder="revision (HF branch/tag, optional)">
       <button class="primary" id="add-btn">Add</button>
     </div>
     <div class="hint">Hugging Face: <code>org/repo</code>. Civitai: model name, numeric id, or <code>https://civitai.com/models/12345/...</code></div>
@@ -202,6 +203,7 @@
         <input type="checkbox" id="check-force"> force (ignore 6&nbsp;h throttle)
       </label>
       <button class="small" id="check-all-btn">Check all for updates</button>
+      <button class="small" id="normalize-gguf-btn" title="Create model.gguf / mmproj.gguf / draft.gguf symlinks in every folder under $MODEL_ROOT/gguf">Normalize GGUF links</button>
     </div>
     <table>
       <thead>
@@ -267,6 +269,12 @@ function esc(s) {
   ));
 }
 function humanSize(n) {
+  // R12-SecL4 (round-12 review, Security L-4): null = 'not yet
+  // measured' (the API's sentinel for an unmeasurable size — e.g. an
+  // HF record whose head commit is not a 40-hex sha). Render it as
+  // '—' like fmtDate() does for null, NOT as '0 B': a model that has
+  // never been measured is not a model that measured as zero bytes.
+  if (n === null || n === undefined) return "—";
   if (!n) return "0 B";
   const u = ["B", "KB", "MB", "GB", "TB"];
   let i = 0; n = Number(n);
@@ -289,11 +297,21 @@ function srcBadge(m) {
     return `<span class="badge src-civitai">${esc(m.source)}</span>`;
   return `<span class="badge">${esc(m.source || "?")}</span>`;
 }
+// Security L-1 (round-12 pass re-review): `source` is operator-controlled
+// input (a hand-edited state.json value flows into an href) — only the two
+// registry Civitai hosts may become link targets. Previously ANY
+// civitai-prefixed source value became an href target, so a `source` of
+// "civitai.evil.example" rendered a link to that host: an open redirect
+// behind a model name, click required. Unknown sources render plain text.
+// The href below interpolates m.source WITHOUT esc() on purpose: after the
+// allowlist check it is one of two hardcoded literal strings, not user
+// data.
+const CIVITAI_LINK_HOSTS = ["civitai.com", "civitai.red"];
 function nameLink(m) {
   if (m.source === "huggingface" && m.repo_id)
     return `<a href="https://huggingface.co/${esc(m.repo_id)}" target="_blank" rel="noopener">${esc(m.name)}</a>`;
-  if (m.source && m.source.startsWith("civitai") && m.civitai_model_id)
-    return `<a href="https://${esc(m.source)}/models/${esc(m.civitai_model_id)}" target="_blank" rel="noopener">${esc(m.name)}</a>`;
+  if (CIVITAI_LINK_HOSTS.includes(m.source) && m.civitai_model_id)
+    return `<a href="https://${m.source}/models/${esc(m.civitai_model_id)}" target="_blank" rel="noopener">${esc(m.name)}</a>`;
   return esc(m.name);
 }
 function rowHtml(m) {
@@ -304,8 +322,10 @@ function rowHtml(m) {
   // Arch m10: an HF model downloaded with local_dir never lands in the
   // cold cache, so make-hot would fail deterministically -- don't offer it.
   const canMakeHot = canAct && !(m.source === "huggingface" && m.local_dir);
-  const rid = m.repo_id ? esc(m.repo_id)
-            : (m.civitai_model_id ? `${esc(m.source)} model #${esc(m.civitai_model_id)}` : esc(m.id));
+  // Round-14: a record pinned to an HF revision shows it next to the repo id.
+  const rid = m.repo_id
+    ? esc(m.repo_id) + (m.revision ? ` @ ${esc(m.revision)}` : "")
+    : (m.civitai_model_id ? `${esc(m.source)} model #${esc(m.civitai_model_id)}` : esc(m.id));
   const updateCell =
     m.update_available === true
       ? `<span class="badge upd-new">new version</span> ${canAct ? `<button class="small" data-action="update" data-id="${esc(m.id)}">Update</button>` : ""}`
@@ -417,6 +437,16 @@ function pollAccepts(resp) {
     && Array.isArray(resp.body.models);
 }
 /* hf-ui:end-pure-helpers */
+/* hf-ui:begin-glue */
+// The glue layer (api()/refresh()/scheduleRefresh()/toast + the auth
+// state they carry) is marked like the pure-helpers block so the
+// node --test suite can execute it against fetch/window shims
+// (round-13 review, Test M1 / Arch Minor-1: the glue was previously
+// linted but NEVER run — a regression that stopped calling
+// pollAccepts(), or passed the wrong status, kept the suite green).
+// The harness supplies fetch/prompt/document/render/$/timers and
+// passes lastData/lastRenderKey as parameter bindings so the tests
+// can observe the commits.
 function toast(msg, isErr) {
   const t = $("toast");
   t.textContent = msg;
@@ -554,6 +584,7 @@ async function refresh() {
     scheduleRefresh();          // L-1: self-rescheduling, adaptive delay
   }
 }
+/* hf-ui:end-glue */
 
 // --------------------------------------------------------------- render
 // R6-T2: srcBadge/nameLink/rowHtml/discItemHtml moved into the
@@ -578,17 +609,30 @@ async function addModel() {
   // local_dir, so send null for any non-HF source even if #add-dir
   // still held a value — double gate: the input is hidden for those
   // sources, and the API now 400s a Civitai local_dir as well.
-  const local_dir = source === "huggingface"
+  // Lint M-1 (round-13 review): local is camelCase; the API field
+  // name local_dir is spelled out explicitly at the payload sites.
+  const localDir = source === "huggingface"
     ? ($("add-dir").value.trim() || null)
     : null;
-  const include = $("add-include").value.trim() || null;
+  // R12-BugsL1-UI (Bugs LOW-1): include patterns reach ONLY HF's
+  // allow_patterns, so send null for any non-HF source even if
+  // #add-include still held a value — double gate: the input is hidden
+  // for those sources, and the API now 400s a Civitai include as well.
+  const include = source === "huggingface"
+    ? ($("add-include").value.trim() || null)
+    : null;
+  // Round-14: same double gate for the revision field (HF-only; the API
+  // 400s a Civitai revision).
+  const revision = source === "huggingface"
+    ? ($("add-revision").value.trim() || null)
+    : null;
   if (!name) { toast("Enter a model name / org-repo / URL", true); return; }
   $("add-btn").disabled = true;
   try {
-    const { status, body } = await post("/api/models", { source, name, local_dir, include });
+    const { status, body } = await post("/api/models", { source, name, local_dir: localDir, include, revision });
     if (status === 0) return;   // R8-Archm4: fetch rejected; api() toasted
     if (status === 409 && body && body.candidates) {
-      candPayload = { source, local_dir, include };
+      candPayload = { source, local_dir: localDir, include, revision };
       showCand(body.candidates);
       return;
     }
@@ -596,7 +640,7 @@ async function addModel() {
       toast((body && (body.error || body.detail)) || `add failed (${status})`, true);
       return;
     }
-    $("add-name").value = ""; $("add-dir").value = ""; $("add-include").value = "";
+    $("add-name").value = ""; $("add-dir").value = ""; $("add-include").value = ""; $("add-revision").value = "";
     toast(`Added: ${body.id} — download queued`);
     refresh();
   } finally {
@@ -631,6 +675,7 @@ async function confirmCand() {
   const body = { source: candPayload.source, name: String(candChoice) };
   if (candPayload.local_dir) body.local_dir = candPayload.local_dir;
   if (candPayload.include) body.include = candPayload.include;
+  if (candPayload.revision) body.revision = candPayload.revision;
   const { status, body: rb } = await post("/api/models", body);
   if (status === 0) return;   // R8-Archm4: fetch rejected; api() toasted
   if (status >= 400) toast((rb && (rb.error || rb.detail)) || "add failed", true);
@@ -732,11 +777,16 @@ async function importDisc(body) {
 // a Civitai site (value starts with "civitai") — Civitai's
 // start_download() never reads local_dir, so offering the input there
 // advertised a placement request the server silently ignored.
-function syncAddDirVisibility() {
-  $("add-dir").hidden = $("add-source").value.startsWith("civitai");
+// R12-BugsL1-UI (Bugs LOW-1): #add-include gets the same treatment —
+// include only reaches HF's allow_patterns.
+function syncAddOptionalFieldsVisibility() {
+  const civitai = $("add-source").value.startsWith("civitai");
+  $("add-dir").hidden = civitai;
+  $("add-include").hidden = civitai;
+  $("add-revision").hidden = civitai;
 }
-$("add-source").addEventListener("change", syncAddDirVisibility);
-syncAddDirVisibility();
+$("add-source").addEventListener("change", syncAddOptionalFieldsVisibility);
+syncAddOptionalFieldsVisibility();
 $("add-btn").onclick = addModel;
 $("add-name").addEventListener("keydown", (e) => { if (e.key === "Enter") addModel(); });
 $("cand-confirm").onclick = confirmCand;
@@ -744,6 +794,20 @@ $("cand-cancel").onclick = closeCand;
 $("del-confirm").onclick = confirmDelete;
 $("del-cancel").onclick = closeDel;
 $("check-all-btn").onclick = checkAll;
+// Round-14 (script parity): GGUF stable-name symlinks over $MODEL_ROOT/gguf.
+$("normalize-gguf-btn").onclick = async () => {
+  const { status, body } = await post("/api/normalize-gguf");
+  if (status === 0) return;   // fetch rejected; api() toasted
+  if (status >= 400) {
+    toast((body && (body.error || body.detail)) || "normalize failed", true);
+    return;
+  }
+  toast(`GGUF links: ${(body && body.linked) || 0} linked, ` +
+        `${(body && body.unchanged) || 0} unchanged, ` +
+        `${(body && body.missing) || 0} missing, ` +
+        `${(body && body.skipped) || 0} skipped`);
+  refresh();
+};
 document.querySelectorAll(".filter-row button[data-filter]").forEach((b) => {
   b.onclick = () => {
     filter = b.dataset.filter;

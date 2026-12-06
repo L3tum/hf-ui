@@ -1,6 +1,7 @@
 """ModelSource protocol + shared helpers."""
 import os
 import re
+from collections.abc import Callable
 
 from ..records import ModelRecord
 
@@ -63,7 +64,7 @@ class ModelSource:
     not a persistence concern.)
     """
 
-    def resolve(self, name) -> dict:
+    def resolve(self, name: str) -> dict:
         """Resolve a user-supplied name to record metadata.
 
         Returns a dict of record fields to merge into the record.
@@ -75,27 +76,54 @@ class ModelSource:
         """
         raise NotImplementedError
 
-    def start_download(self, record: ModelRecord):
+    def start_download(self, record: ModelRecord,
+                       on_progress: Callable[[str], None] | None = None) -> None:
+        """Download the record's remote model into the cold root.
+
+        Arch M3 (round-12 review, queued pass): `on_progress`, when
+        given, is a callback the source calls with a progress message
+        string while the download is in flight (e.g. Civitai's
+        per-file 'downloading <name> (i/N)...'). The callback belongs
+        to the JOB layer (workflows._job_download), which persists it
+        under the job's canonical store key. The SOURCE layer never
+        touches the state singleton — pre-R12 CivitaiSource wrote
+        progress via state.store().update(record["id"], ...) directly,
+        which reached into the global singleton from the source layer
+        (Arch M1/M3) and keyed the write on record["id"] (the
+        Bugs LOW-3 drift class)."""
         raise NotImplementedError
 
-    def check_for_updates(self, record: ModelRecord):
+    def check_for_updates(self, record: ModelRecord) -> None:
         # Arch Major 1/3: no remote update semantics by default — sources
         # without remote state inherit this no-op; the HF and Civitai
         # sources override. Mutates `record` in place, never raises
         # (see the class docstring contract).
         pass
 
-    def make_hot(self, record: ModelRecord):
+    def make_hot(self, record: ModelRecord) -> None:
         raise NotImplementedError
 
-    def unhot(self, record: ModelRecord):
+    def unhot(self, record: ModelRecord) -> None:
         raise NotImplementedError
 
-    def start_delete(self, record: ModelRecord):
+    def start_delete(self, record: ModelRecord) -> None:
         raise NotImplementedError
 
-    def record_size(self, record: ModelRecord) -> int:
+    def record_size(self, record: ModelRecord) -> int | None:
+        # R12-SecL4: int | None — 'not yet measured' is a legitimate
+        # result (see sizes.record_size's contract), not just an int.
         raise NotImplementedError
+
+    def hot_size(self, record: ModelRecord) -> int | None:
+        # Round-13 (Arch Medium-1): the hot-side size measurement lives
+        # on the source — the stats-layer dispatch (sizes.hot_size) has
+        # no `if src ==` branches; adding a provider means implementing
+        # its hot_size(), not touching the stats layer. Sources without
+        # hot-storage semantics report a measured zero (nothing ever
+        # lands in the hot root for them); HF and Civitai override.
+        # int | None contract matches record_size: None = unmeasurable
+        # (never a persisted fake 0).
+        return 0
 
 
 class CandidatesError(Exception):

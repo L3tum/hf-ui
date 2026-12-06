@@ -3,6 +3,7 @@ copytree + shared-blob repair + a hot-cache snapshot_download run."""
 import logging
 import os
 import shutil
+from collections.abc import Callable
 
 from .. import config
 from ..records import ModelRecord
@@ -123,28 +124,47 @@ def hf_head_commit(repo_id: str) -> str | None:
     return hf_head_commit_dir(repo_dir)
 
 
-def hf_repo_size(home: str, repo_id: str, head_commit: str | None) -> int | None:
-    """Size of the repo's current snapshot dir (the 'measured' size
-    the UI shows).
+def hf_repo_size(repo_dir: str, head_commit: str | None) -> int | None:
+    """Size of the repo's snapshot dir at `head_commit` (the 'measured'
+    size the UI shows).
 
     R11-BugsL4: a FALSY head_commit is 'unmeasurable', so this returns
-    None (not 0) — the documented contract of stats.record_size()
-    ('returns None -- not 0 -- when the size cannot be measured'); a
+    None (not 0) — the documented contract of sizes.record_size()
+    ('returns None — not 0 — when the size cannot be measured'); a
     stored/persisted 0 would be read as a *measured* zero and stop
     every future re-walk.
 
-    Shared-blob symlinks count once: dedup by (st_dev, st_ino) --
+    R12-SecL4 (round-12 review, Security L-4): a NON-SHA head_commit
+    value is 'unmeasurable' the same way — pre-R12 this branch returned
+    0, which _persist_sizes() persisted as a *measured* zero, so the UI
+    displayed '0 B' forever (the size poll path treats a persisted 0 as
+    final).
+
+    Round-13 (H-2): takes the RESOLVED repo dir instead of
+    (home, repo_id) — pre-round-13 the lowercased
+    hf_repo_cache_dir(home, repo_id) was baked into this function even
+    though it is only ONE candidate on-disk dir on a case-sensitive
+    filesystem, and HuggingFaceSource.record_size()'s case-variant
+    branch (R8-F4) was a hand-rolled fork of this function that
+    returned 0 where this returns None — the 'persisted 0 displays
+    "0 B" forever' bug class, still live in the fork (round-13
+    Ponytail S2). Callers now resolve the actual dir first (canonical
+    or case-variant) and pass it in; the fork is gone (see
+    record_size below).
+
+    Shared-blob symlinks count once: dedup by (st_dev, st_ino) —
     same semantics as util.dir_size(), which this now delegates to
     (review Simplify S1)."""
     if not head_commit:
         return None
     # L-1: refuse non-sha head values (see util.SHA_RE).
+    # R12-SecL4: unmeasurable -> None, NOT 0 (a persisted 0 would
+    # display '0 B' forever; see docstring).
     if not SHA_RE.match(head_commit):
         log.warning("hf_repo_size: %r is not a git sha; refusing to "
                     "measure", head_commit)
-        return 0
-    return dir_size(os.path.join(hf_repo_cache_dir(home, repo_id),
-                                "snapshots", head_commit))
+        return None
+    return dir_size(os.path.join(repo_dir, "snapshots", head_commit))
 
 
 # One HfApi client per process (Arch M2: check-all used to construct one
@@ -182,7 +202,7 @@ class HuggingFaceSource(ModelSource):
 
     # -- resolution ------------------------------------------------------
 
-    def resolve(self, name) -> dict:
+    def resolve(self, name: str) -> dict:
         """HF repo ids are case-insensitive, so ids are canonicalized
         (lowercased) at resolve time — otherwise 'Org/Repo' vs
         'org/repo' would derive two record ids + two distinct cache
@@ -197,11 +217,21 @@ class HuggingFaceSource(ModelSource):
 
     # -- download ---------------------------------------------------------
 
-    def start_download(self, record: ModelRecord):
+    def start_download(self, record: ModelRecord,
+                       on_progress: Callable[[str], None] | None = None) -> None:
+        # Arch M3 (round-12 review): protocol symmetry with
+        # CivitaiSource.start_download — HF emits no per-file progress
+        # (huggingface_hub's snapshot_download exposes no progress
+        # hook), so the sink is accepted but never called here.
         from huggingface_hub import snapshot_download
 
         repo_id = record["repo_id"]
         local_dir = record.get("local_dir") or None
+        # Revision (branch / tag / PR ref) this record tracks; None = the
+        # default branch. Passed to snapshot_download so the cold cache
+        # materializes THAT revision, and to repo_info so remote_sha is the
+        # revision's head (not main's).
+        revision = record.get("revision") or None
         if local_dir and not is_safe_model_path(local_dir):
             # L-3: the add-route validated this once; re-check at download
             # time so a record written/imported with a poisoned local_dir
@@ -233,29 +263,51 @@ class HuggingFaceSource(ModelSource):
         # Arch Minor 4: pin the COLD cache root per call — huggingface_hub
         # no longer reads a process-wide HF_HOME env var (config.py used
         # to set it at import time; that mutation is gone).
-        result = snapshot_download(
+        dl_kwargs = dict(
             repo_id=dl_repo_id,
             token=config.HF_TOKEN or None,
             cache_dir=os.path.join(config.HF_HOME_COLD, "hub"),
             local_dir=local_dir,
             allow_patterns=record.get("include") or None,
         )
+        # Conditional (not revision=None) so a revision-less call stays
+        # byte-identical to the pre-revision API shape.
+        if revision:
+            dl_kwargs["revision"] = revision
+        result = snapshot_download(**dl_kwargs)
         info_sha = None
         try:
             # Perf P2: process-wide HfApi singleton — no fresh client
             # per download.
-            info = _hf_api().repo_info(repo_id)
+            # R12-SecM1 (Security M-1): bounded like every other remote
+            # lookup in this codebase (~30 s) — huggingface_hub's
+            # default is NO timeout, so a wedged huggingface.co would
+            # pin one of the two job workers forever and every job
+            # queued behind it.
+            info_kwargs = {"timeout": 30}
+            if revision:
+                info_kwargs["revision"] = revision
+            info = _hf_api().repo_info(repo_id, **info_kwargs)
             info_sha = getattr(info, "sha", None)
             record["publish_date"] = iso_value(getattr(info, "created_at", None))
             record["remote_last_modified"] = iso_value(getattr(info, "last_modified", None))
         except Exception:
             log.warning("%s: repo_info() failed, publish_date unknown", repo_id)
-        # Prefer the local refs/main (authoritative for what we have on disk);
+        # Prefer the local refs head (authoritative for what we have on disk);
         # in local_dir mode the cache may lack refs, so fall back to the
         # remote head sha captured at download time, then the return value.
-        record["remote_sha"] = (
-            _downloaded_commit_sha(repo_id, result) or info_sha
-        )
+        # For a REVISION record the API sha is preferred instead: the local
+        # refs resolution (refs/main -> single ref file -> newest snapshot)
+        # can mis-resolve when the cache dir already holds a main ref beside
+        # the revision's (e.g. the repo was downloaded under main outside
+        # hf-ui before being tracked at a branch).
+        if revision:
+            record["remote_sha"] = info_sha or _downloaded_commit_sha(
+                repo_id, result)
+        else:
+            record["remote_sha"] = (
+                _downloaded_commit_sha(repo_id, result) or info_sha
+            )
         record["status"] = "done"
         record["downloaded_at"] = now_iso()   # R6-Arch-1: util clock
         record["message"] = ""
@@ -279,7 +331,20 @@ class HuggingFaceSource(ModelSource):
             record["update_available"] = None
             return
         try:
-            info = _hf_api().repo_info(repo_id)
+            # R12-SecM1 (Security M-1, round-12 review Priority #2):
+            # huggingface_hub's default is NO timeout — a wedged
+            # huggingface.co would hold this anyio worker forever, and
+            # Security M-3's _CHECK_SEM counts the call in-flight the
+            # whole time: a few parallel hung checks would exhaust the
+            # cap permanently (every later check-one 429s, forever).
+            # The ~30 s bound matches the documented accepted-risk
+            # model ('a synchronous ~30 s remote call on the request
+            # path').
+            # Revision records check THEIR branch/tag, not main.
+            info_kwargs = {"timeout": 30}
+            if record.get("revision"):
+                info_kwargs["revision"] = record["revision"]
+            info = _hf_api().repo_info(repo_id, **info_kwargs)
         except Exception as e:
             # R8-SecF2: scrub like every sibling remote-exception log —
             # huggingface_hub exceptions can embed HF_TOKEN.
@@ -325,17 +390,23 @@ class HuggingFaceSource(ModelSource):
         # the purely-local Civitai make-hot). The networked repair run
         # happens first; only ITS failure degrades to a warning, and
         # make-hot still settles done — not error — on the local copy.
+        hot_kwargs = dict(
+            repo_id=repo_id,
+            token=config.HF_TOKEN or None,
+            cache_dir=os.path.join(config.HF_HOME_HOT, "hub"),
+            # F2: honor the record's include filter on the hot side too —
+            # without it this run pulled the ENTIRE repo into the hot
+            # cache, including files the user excluded from the cold copy.
+            # Same expression as start_download.
+            allow_patterns=record.get("include") or None,
+        )
+        # Revision records verify THEIR revision (same rule as the cold
+        # download; conditional so a revision-less call keeps the
+        # pre-revision call shape).
+        if record.get("revision"):
+            hot_kwargs["revision"] = record["revision"]
         try:
-            snapshot_download(
-                repo_id=repo_id,
-                token=config.HF_TOKEN or None,
-                cache_dir=os.path.join(config.HF_HOME_HOT, "hub"),
-                # F2: honor the record's include filter on the hot side too —
-                # without it this run pulled the ENTIRE repo into the hot
-                # cache, including files the user excluded from the cold copy.
-                # Same expression as start_download.
-                allow_patterns=record.get("include") or None,
-            )
+            snapshot_download(**hot_kwargs)
         except Exception as e:
             # HF exceptions can embed the token — scrub before logging.
             log.warning("%s: hot-cache validation failed (offline? rate "
@@ -442,7 +513,18 @@ class HuggingFaceSource(ModelSource):
 
     # -- size -------------------------------------------------------------
 
-    def record_size(self, record: ModelRecord) -> int:
+    def record_size(self, record: ModelRecord) -> int | None:
+        """Size of the record's on-disk repo contents.
+
+        R12-SecL4 + round-13 H-2: int | None, and EVERY path delegates
+        to hf_repo_size() for the unmeasurable (falsy or non-sha) head
+        answer. Pre-round-13 the case-variant branch below was a
+        hand-rolled fork that returned 0 where hf_repo_size() returns
+        None — the exact 'persisted 0 displays "0 B" forever' bug class
+        R12-SecL4 fixed in the canonical path, still live in the fork
+        (round-13 Ponytail S2: 'a live correctness inconsistency, not
+        just duplication'). The fork is gone: both branches now share
+        hf_repo_size() on the resolved on-disk dir."""
         repo_id = record["repo_id"]
         local_dir = record.get("local_dir")
         if local_dir and os.path.isdir(local_dir):
@@ -450,14 +532,28 @@ class HuggingFaceSource(ModelSource):
         head = record.get("remote_sha") or hf_head_commit(repo_id)
         # R8-F4 (residual): the import route may have resolved a case-
         # VARIANT on-disk dir (original-case download on a case-sensitive
-        # FS) while tracking the lowercased id — the lowercased path
-        # hf_repo_size() derives does not exist, so it would report 0
-        # bytes for a repo that is fully on disk. Measure the actual
+        # FS) while tracking the lowercased id — measure the actual
         # on-disk dir when the lowercased one is absent.
         cold_dir = hf_repo_cache_dir(config.HF_HOME_COLD, repo_id)
         if not os.path.isdir(cold_dir):
             on_disk = hf_repo_dir_on_disk(config.HF_HOME_COLD, repo_id)
-            if on_disk is not None and head and SHA_RE.match(head):
-                return dir_size(os.path.join(on_disk, "snapshots", head))
-            return 0
-        return hf_repo_size(config.HF_HOME_COLD, repo_id, head)
+            if on_disk is not None:
+                cold_dir = on_disk
+        return hf_repo_size(cold_dir, head)
+
+    def hot_size(self, record: ModelRecord) -> int | None:
+        """Hot-side size: the hot home's repo dir at the record's head.
+
+        Round-13 (Arch Medium-1): moved here from the stats layer's
+        `if src == "huggingface"` branch — the dispatch (sizes.hot_size)
+        has no provider-specific branches anymore. R12-SecL4 semantics
+        apply via hf_repo_size(): None for an unmeasurable head (never
+        a persisted fake 0). A record with no repo_id at all
+        (hand-edited state.json) is unmeasurable too — the old
+        stats-layer fall-through reported a measured 0 there."""
+        repo_id = record.get("repo_id")
+        if not repo_id:
+            return None
+        head = record.get("remote_sha") or hf_head_commit(repo_id)
+        return hf_repo_size(hf_repo_cache_dir(config.HF_HOME_HOT, repo_id),
+                            head)

@@ -1,17 +1,23 @@
 """Shared offline test fakes.
 
-R6-S2: `_FakeStreamResponse` was duplicated verbatim (with behavioral
+R6-S2: `FakeStreamResponse` was duplicated verbatim (with behavioral
 divergence) across four test files — tests/unit/test_civitai_pipeline.py,
 tests/unit/test_round5_pins.py, tests/api/test_round4_pins.py,
 tests/api/test_round5_pins.py. The original "no shared import path"
 justification is stale: tests/ and its subpackages all have __init__.py,
 so this single merged superset — plus the two exception-raising variants
 that only ever lived in test_civitai_pipeline.py — is shared by all four.
+
+R12-D2 (round-12 review): the names dropped their leading underscore —
+underscore-private names imported ACROSS modules (tests.fakes -> the
+four test files) are a convention violation; these are shared test
+fixtures, so they get public names (FakeStreamResponse / OSErrorStream
+/ EvilStream). Behavior is unchanged.
 """
 import requests
 
 
-class _FakeStreamResponse:
+class FakeStreamResponse:
     """Mimics a requests streaming response (ctx manager + iter_content).
 
     Superset constructor with keyword defaults, satisfying every call
@@ -50,7 +56,7 @@ class _FakeStreamResponse:
         yield from self._chunks
 
 
-class _OSErrorStream(_FakeStreamResponse):
+class OSErrorStream(FakeStreamResponse):
     """iter_content yields one chunk then raises OSError — the canonical
     ENOSPC-mid-write failure (F3's exception half + Resume)."""
 
@@ -59,7 +65,7 @@ class _OSErrorStream(_FakeStreamResponse):
         raise OSError("No space left on device")
 
 
-class _EvilStream(_FakeStreamResponse):
+class EvilStream(FakeStreamResponse):
     """iter_content raises an OSError whose message embeds a secret (the
     HP-1 redaction pin). The token value is faked; scrub_secrets() turns
     it into [REDACTED] when it matches config.CIVITAI_API_KEY."""

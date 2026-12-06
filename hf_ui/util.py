@@ -74,6 +74,33 @@ def dir_size(path: str) -> int:
     return total
 
 
+# The Civitai download temp-file suffixes (stream to <dest>.part, then
+# os.replace(); <dest>.part.meta is the resume sidecar).
+PART_SUFFIXES = (".part", ".part.meta")
+
+
+def part_leftovers(names, recorded) -> list[str]:
+    """Ponytail S3 (round-13 review): the `.part` leftover-vs-recorded
+    rule in ONE place — which of `names` are Civitai download-temp
+    leftovers rather than recorded completed files.
+
+    A name is a leftover iff it carries a temp-file suffix (`.part` /
+    `.part.meta`) AND its FULL name is not in `recorded` (the set of
+    completed file names — files[].name as written to disk).
+    R10-H2/R11-BugsL2: a remote file LEGITIMATELY named e.g.
+    weights.bin.part is a COMPLETED file once recorded, and survives
+    verbatim — its download's own temp file (weights.bin.part.part)
+    is not recorded and IS swept. Callers keep their surrounding
+    contract: make_hot's usable-filter + copytree-ignore
+    (sources/civitai.py) use it directly, and reconcile's startup
+    sweep deletes leftovers plus each one's `.part.meta` sidecar.
+    (CivitaiSource._prune_stale_files is intentionally BROADER — it
+    also sweeps stale non-part files from an older version, with a
+    pinned base-name defensive keep; see test_round10_pins.)"""
+    return [n for n in names
+            if n.endswith(PART_SUFFIXES) and n not in recorded]
+
+
 def env_int(name: str, default: int) -> tuple[int | None, str | None]:
     """Ponytail S1: shared read-parse core for int-valued env vars —
     `__main__._port_default` (HF_UI_PORT) and

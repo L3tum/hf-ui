@@ -34,21 +34,24 @@ def client():
 
 
 @pytest.fixture(autouse=True)
-def _clean_state():
+def _clean_state(monkeypatch):
     """Start each test with an empty state file AND empty model roots.
 
     P2-2: previously the session-wide model roots persisted across
     tests, so a model directory created by one test could be visible to
     the next (discover(), size walks, cleanup assertions). Wiping both
     roots per test enforces the independence every test should have.
-    """
+
+    Round-13 (Ponytail D1 + Test M2): the test-only StateStore.load()
+    method is gone — the fixture installs a FRESH StateStore bound to
+    the (just-deleted) state file via monkeypatch, which restores the
+    original singleton at teardown."""
     from hf_ui import state as state_mod
 
-    store = state_mod.store()
     path = config.STATE_FILE
     if os.path.exists(path):
         os.remove(path)
-    store.load()
+    monkeypatch.setattr(state_mod, "_store", state_mod.StateStore(path))
     for root in (config.MODEL_ROOT, config.HOT_MODEL_ROOT):
         shutil.rmtree(root, ignore_errors=True)
         os.makedirs(root, exist_ok=True)

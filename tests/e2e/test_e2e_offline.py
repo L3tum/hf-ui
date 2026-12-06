@@ -52,7 +52,8 @@ class _FakeHfApi:
     def __init__(self, token=None):
         pass
 
-    def repo_info(self, repo_id):
+    def repo_info(self, repo_id, timeout=None):
+        # timeout kwarg: R12-SecM1 — the sources pass timeout=30.
         return SimpleNamespace(sha=SHA, created_at=None, last_modified=None)
 
 
@@ -80,6 +81,38 @@ def _wait_job_started(mid, timeout=10):
             return
         time.sleep(0.02)
     raise AssertionError(f"{mid}: update job never started; "
+                         f"last state: {state_mod.store().get(mid)}")
+
+
+def _wait_make_hot_ran(mid, timeout=10):
+    """R12-TestsM1 (Tests Major-1): wait until the queued make-hot job
+    has ACTUALLY RUN before _wait_status() is asked for the terminal
+    status. Pre-fix, _wait_status(mid) with the default want=('done',
+    'error') matched the STALE pre-job 'done' (the download job's
+    settle) before the make-hot worker thread even started — the
+    subsequent 'rec[\"hot\"] is True' assert then failed against a
+    record the job had not touched yet (a latent flake that depends
+    on worker-thread scheduling vs the 50 ms poll interval).
+
+    'It ran' = any of:
+    - status is the transient 'making_hot' (the job body's first
+      store write) — job in flight;
+    - status is 'error' — the job ran and failed (terminal, the test
+     's next assert fails fast with the real message);
+    - hot is True — the job's persistent EFFECT. Unlike the transient
+      status, the effect CANNOT be missed on a fast machine where the
+      job settles between two polls (hot=True can only be written by
+      the job itself; the route short-circuits with 200 — not the
+      202 these tests assert — for already-hot records, so no
+      pre-existing hot=True can fake it)."""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        rec = state_mod.store().get(mid)
+        if rec and (rec["status"] in ("making_hot", "error")
+                    or rec.get("hot")):
+            return
+        time.sleep(0.02)
+    raise AssertionError(f"{mid}: make-hot job never ran; "
                          f"last state: {state_mod.store().get(mid)}")
 
 
@@ -120,7 +153,8 @@ def _install_versioned_remote(monkeypatch):
         def __init__(self, token=None):
             pass
 
-        def repo_info(self, repo_id):
+        def repo_info(self, repo_id, timeout=None):
+            # timeout kwarg: R12-SecM1 — the sources pass timeout=30.
             return SimpleNamespace(sha=remote["sha"], created_at=None,
                                    last_modified=None)
 
@@ -144,6 +178,7 @@ def _add_download_make_hot_v1(client, mid_want="org--e2e"):
     assert rec["status"] == "done", f"download failed: {rec['message']}"
     r = client.post(f"/api/models/{mid}/hot")
     assert r.status_code == 202, r.text
+    _wait_make_hot_ran(mid)
     rec = _wait_status(mid)
     assert rec["status"] == "done", f"make-hot failed: {rec['message']}"
     rec = state_mod.store().get(mid)
@@ -184,6 +219,7 @@ def test_full_lifecycle_offline(client, monkeypatch):
     # 3. MAKE HOT -----------------------------------------------------
     r = client.post(f"/api/models/{mid}/hot")
     assert r.status_code == 202, r.text
+    _wait_make_hot_ran(mid)
     rec = _wait_status(mid)
     assert rec["status"] == "done", f"make-hot failed: {rec['message']}"
     rec = state_mod.store().get(mid)

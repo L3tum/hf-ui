@@ -336,8 +336,11 @@ def test_corrupt_backup_replace_failure_still_starts_fresh(
 
 
 def test_save_write_failure_unlinks_tmp_and_propagates(tmp_path, monkeypatch):
-    """Tests M3 (round 7): on a _save_locked() write failure (fsync
-    raising here), the `.state-*.tmp` temp file must be unlinked and
+    """Tests M3 (round 7): on a save write failure (fsync
+    raising here — H-1 round-13: fsync now runs in
+    _commit_snapshot() WITHOUT the data lock held, but the
+    temp-file cleanup + propagation contract is unchanged),
+    the `.state-*.tmp` temp file must be unlinked and
     the exception must propagate to the caller (upsert) — swallowing it
     would leave a stale temp file AND a silently-lost write."""
     p = str(tmp_path / "state.json")

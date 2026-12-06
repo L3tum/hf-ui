@@ -37,6 +37,14 @@ STATE_FILE = _env("STATE_FILE", os.path.join(MODEL_ROOT, ".hf-ui", "state.json")
 CIVITAI_DIR_COLD = os.path.join(MODEL_ROOT, "civitai")
 CIVITAI_DIR_HOT = os.path.join(HOT_MODEL_ROOT, "civitai")
 
+# Arch Medium-3 (round-13 review): the ONE concurrency budget for
+# synchronous remote-call paths — check_one's semaphore (server.py),
+# the add/import remote-lookup semaphore (server.py), and the check-all
+# nested pool (workflows.py) all use this width. Deliberately NOT an env
+# var: the width is a documented accepted-risk decision
+# (docs/SECURITY.md "Synchronous update-check cap"), not a knob.
+MAX_CONCURRENT_REMOTE_CALLS = 4
+
 # Arch Minor 4: the cache location is pinned per call via cache_dir=
 # (HuggingFaceSource.start_download -> cold root, make_hot -> hot root);
 # there is deliberately no process-wide HF_HOME env mutation here.

@@ -24,7 +24,7 @@ import tempfile
 from hf_ui import config, reconcile, stats, workflows
 from hf_ui import state as state_mod
 from hf_ui.util import dir_size, scrub_error
-from tests.fakes import _FakeStreamResponse
+from tests.fakes import FakeStreamResponse
 
 
 # ------------------------------------------------------------------ Tests m-1
@@ -35,22 +35,22 @@ def test_job_wrappers_noop_when_record_gone_before_start(monkeypatch, caplog):
     import hf_ui.state as s_mod
 
     path = os.path.join(tempfile.mkdtemp(), "s.json")
-    s_mod._store = state_mod.StateStore(path)
-    try:
-        with caplog.at_level(logging.WARNING, logger="hf_ui.workflows"):
-            workflows._job_download("ghost")
-            workflows._job_make_hot("ghost")
-            workflows._job_delete("ghost")
-        assert state_mod.store().models() == {}, \
-            "no record may be created or persisted"
-        assert not os.path.exists(path), \
-            "nothing persisted for a record that never existed"
-        warns = [r for r in caplog.records
-                 if "record gone before job start" in r.getMessage()]
-        assert len(warns) == 1, \
-            "only _job_download logs the gone-record warning"
-    finally:
-        s_mod._store = None
+    # Round-13 (Test M2): monkeypatch.setattr replaces the manual
+    # try/finally reset (restoration at teardown survives mid-body
+    # assertion failures — Tests P2-1).
+    monkeypatch.setattr(s_mod, "_store", state_mod.StateStore(path))
+    with caplog.at_level(logging.WARNING, logger="hf_ui.workflows"):
+        workflows._job_download("ghost")
+        workflows._job_make_hot("ghost")
+        workflows._job_delete("ghost")
+    assert state_mod.store().models() == {}, \
+        "no record may be created or persisted"
+    assert not os.path.exists(path), \
+        "nothing persisted for a record that never existed"
+    warns = [r for r in caplog.records
+             if "record gone before job start" in r.getMessage()]
+    assert len(warns) == 1, \
+        "only _job_download logs the gone-record warning"
 
 
 # ------------------------------------------------------------------ Tests m-2
@@ -76,7 +76,7 @@ def test_record_size_failure_warns_once_per_episode(monkeypatch, caplog):
                                name="m2/branch-pin")
     state_mod.store().upsert(rec)
 
-    with caplog.at_level(logging.WARNING, logger="hf_ui.stats"):
+    with caplog.at_level(logging.WARNING, logger="hf_ui.sizes"):
         assert stats.record_size(rec) is None    # failure #1 -> warns
         assert stats.record_size(rec) is None    # failure #2 -> NO re-warn
         assert "m2-branch-pin" in stats._size_fail_warned
@@ -205,7 +205,7 @@ def test_stream_to_empty_part_with_matching_meta_restarts_without_range(
 
     def fake_get(url, **kw):
         seen.update(kw)
-        return _FakeStreamResponse([b"hello"])
+        return FakeStreamResponse([b"hello"])
 
     monkeypatch.setattr(civ.session, "get", fake_get)
     civ._stream_to("https://civitai.com/api/download/models/42", dest,

@@ -24,7 +24,7 @@ import pytest
 from hf_ui import config
 from hf_ui import state as state_mod
 from hf_ui.sources.civitai import CivitaiSource
-from tests.fakes import _FakeStreamResponse  # R6-S2
+from tests.fakes import FakeStreamResponse  # R6-S2
 
 # ---------------------------------------------------------------------------
 # Security H-1: non-loopback bind refusal in open mode
@@ -206,7 +206,7 @@ def test_job_failure_traceback_redacted_before_logging(monkeypatch, caplog):
         id="org--scrubbed", source="huggingface", name="org/scrubbed",
         repo_id="org/scrubbed", status="pending"))
 
-    def fake_start_download(_self, record):
+    def fake_start_download(_self, record, on_progress=None):
         raise RuntimeError(
             "GET https://civitai.com/api/download/models/7?token="
             + config.CIVITAI_API_KEY + " failed")
@@ -265,7 +265,7 @@ def test_civitai_download_duplicate_sanitized_names_deduped(monkeypatch):
 
     def fake_get(url, **kw):
         assert url == "https://civitai.com/api/download/models/7", url
-        return _FakeStreamResponse([payloads.pop(0)])
+        return FakeStreamResponse([payloads.pop(0)])
     monkeypatch.setattr(civ.session, "get", fake_get)
 
     st = state_mod.store()
@@ -472,20 +472,29 @@ def test_api_get_non_dict_json_raises_malformed_value_error(monkeypatch):
 # m7: hf_repo_size with a non-sha head_commit
 # ---------------------------------------------------------------------------
 
-def test_hf_repo_size_non_sha_head_is_zero_and_warns(caplog):
-    """m7: a head_commit value that is not a 40-char git sha (a
-    mistagged tag like 'v1.2.3', or a hand-edited state value) must
-    REFUSE to measure — return 0 AND log a warning — instead of indexing
-    a phantom snapshot dir and reporting a silent 0. Pinned at the unit
+def test_hf_repo_size_non_sha_head_is_unmeasurable_and_warns(caplog):
+    """m7 + R12-SecL4 (round-12 review, Security L-4): a head_commit
+    value that is not a 40-char git sha (a mistagged tag like 'v1.2.3',
+    or a hand-edited state value) must REFUSE to measure — instead of
+    indexing a phantom snapshot dir. R12-SecL4 changed the refusal
+    sentinel from 0 to None: the documented contract of
+    stats.record_size() is 'returns None — not 0 — when the size
+    cannot be measured', and a persisted 0 would display '0 B'
+    forever (the size poll path treats a persisted 0 as final). The
+    warning is unchanged — the refusal stays LOUD. Pinned at the unit
     level (the only seam that exercises the non-sha branch; the module
     lives in sources/huggingface.py now — stats.py re-exports it
     back-compat)."""
     import logging
 
-    from hf_ui.sources.huggingface import hf_repo_size
+    from hf_ui.sources.huggingface import hf_repo_cache_dir, hf_repo_size
 
     with caplog.at_level(logging.WARNING, logger="hf_ui.huggingface"):
-        size = hf_repo_size(config.HF_HOME_COLD, "org/any", "not-a-sha")
-    assert size == 0, "a non-sha head must refuse to measure (0)"
+        # Round-13 (H-2): resolved-dir signature.
+        size = hf_repo_size(hf_repo_cache_dir(config.HF_HOME_COLD, "org/any"),
+                            "not-a-sha")
+    assert size is None, \
+        "a non-sha head must refuse to measure (None = unmeasurable, " \
+        "not a fake measured 0)"
     assert "not a git sha" in caplog.text, \
-        "the refusal must be LOUD (a warning), not a silent 0"
+        "the refusal must be LOUD (a warning), not silent"

@@ -163,7 +163,7 @@ def test_add_model_happy_path_end_to_end(client, monkeypatch):
     'updating'), with the badge cleared on updates."""
     calls = []
 
-    def fake_start_download(_self, record):
+    def fake_start_download(_self, record, on_progress=None):
         calls.append(record["repo_id"])
         record["status"] = "done"
         record["message"] = ""
@@ -409,7 +409,7 @@ def test_update_route_settles_record_and_clears_badge(client, monkeypatch):
     start_update override no longer exists (base shim removed)."""
     calls = []
 
-    def fake_start_download(_self, record):
+    def fake_start_download(_self, record, on_progress=None):
         calls.append(record["repo_id"])
 
     monkeypatch.setattr(HuggingFaceSource, "start_download", fake_start_download)
@@ -455,7 +455,7 @@ def test_add_duplicate_is_409(client, monkeypatch):
     first POST never touches the network (fully offline test)."""
     calls = []
 
-    def fake_start_download(_self, record):
+    def fake_start_download(_self, record, on_progress=None):
         calls.append(record["repo_id"])
         record["status"] = "done"
         record["message"] = ""
@@ -493,7 +493,7 @@ def test_add_civitai_same_model_id_after_remote_rename_is_409(client, monkeypatc
     before any record is created."""
     import hf_ui.sources.civitai as civ
 
-    def fake_start_download(_self, record):
+    def fake_start_download(_self, record, on_progress=None):
         record["status"] = "done"
         record["message"] = ""
 
@@ -534,7 +534,7 @@ def test_add_hf_case_variant_is_409_already_tracked(client, monkeypatch):
     no network)."""
     calls = []
 
-    def fake_start_download(_self, record):
+    def fake_start_download(_self, record, on_progress=None):
         calls.append(record["repo_id"])
         record["status"] = "done"
         record["message"] = ""

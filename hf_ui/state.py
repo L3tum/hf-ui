@@ -22,6 +22,12 @@ class StateStore:
         self.path = path
         self._lock = threading.RLock()
         self._data = {"version": 1, "models": {}}
+        # H-1 (round-13 review, Perf F-1): the save path no longer holds
+        # the process-wide data lock across fsync — see _snapshot() /
+        # _commit_snapshot() for the seq-guarded commit protocol that
+        # keeps the on-disk file monotonic without the lock held slow.
+        self._save_seq = 0        # last snapshot serialized (under _lock)
+        self._committed_seq = 0   # last snapshot whose file replaced
         self._load()
 
     def _load(self):
@@ -95,35 +101,46 @@ class StateStore:
                             rec["error"] = (
                                 f"malformed status {bad!r} in state "
                                 f"file; set to 'error' at load time")
-                    # Security L-1 / Bugs LOW-1: a record MISSING its
-                    # `id` field (absent or empty) used to reach
+                    # Security L-1 / Bugs LOW-1: a record whose `id`
+                    # field is MISSING (absent or empty) used to reach
                     # stats.check_record's `st.update(record["id"],
                     # **changed)` as an unhandled KeyError -> permanent
                     # 500 on the check-updates path (reachable via a
                     # hand-edited state.json — the README documents
-                    # state.json as hand-writable). In well-formed
+                    # state.json as hand-writable). Bugs LOW-3 (round
+                    # 12): a record whose `id` field is present but
+                    # MISMATCHES the store's dict key is the same
+                    # drift class on the persistence side — the
+                    # `st.update(record["id"], ...)` sites (stats.
+                    # check_record's badge/throttle-stamp write and
+                    # civitai.py's per-file progress write) would then
+                    # land on a DIFFERENT record's key (cross-record
+                    # contamination) or on a key that exists in no
+                    # record (silent lost update). In well-formed
                     # files the store's dict key IS the canonical
                     # record id (upsert() keys by record["id"]), so
                     # heal in place: adopt the key as the record's id.
                     # Same heal-not-backup path as the status heal
                     # above; persist so the fix sticks across restarts.
-                    no_id = [mid for mid, rec in data["models"].items()
-                             if not rec.get("id")]
-                    if no_id:
-                        for mid in no_id:
+                    bad_id = [mid for mid, rec in data["models"].items()
+                              if rec.get("id") != mid]
+                    if bad_id:
+                        for mid in bad_id:
+                            rec = data["models"][mid]
                             log.warning(
-                                "state: models[%r] is missing its 'id' "
-                                "field in %s; adopting the store key",
-                                mid, self.path)
+                                "state: models[%r] has id %r != store "
+                                "key %r in %s; adopting the store key",
+                                mid, rec.get("id"), mid, self.path)
                             data["models"][mid]["id"] = mid
                     # R11-PonytailS1: the single healed write for the
                     # whole pass — fires only when at least one
                     # healing occurred above.
-                    if bad or bad_status or no_id:
-                        # RLock: re-enters on the load() call path (lock
-                        # already held), acquires on the __init__ path.
-                        with self._lock:
-                            self._save_locked()   # atomic healed write
+                    if bad or bad_status or bad_id:
+                        # RLock: _save() -> _snapshot() re-enters on the
+                        # load() call path (lock already held) and
+                        # acquires fresh on the __init__ path; the slow
+                        # fsync runs without the lock (H-1, round-13).
+                        self._save()   # atomic healed write
                     # Arch Minor 10: `"version": 1` used to be inert —
                     # at least surface it now, so a future schema change
                     # can migrate old files instead of silently
@@ -158,24 +175,89 @@ class StateStore:
         self._data.setdefault("version", 1)
         self._data.setdefault("models", {})
 
-    def _save_locked(self):
+    def _snapshot(self) -> tuple[str, int]:
+        """Serialize the current in-memory state to JSON under the data
+        lock and assign it the next write-seq. Returns (payload, seq).
+
+        H-1 (round-13 review, Perf F-1): the serialization (and thus the
+        seq bump) is the ONLY save step that needs the data lock — it is
+        an in-memory operation that takes microseconds. The caller then
+        writes + fsyncs WITHOUT the lock held, so the UI's 5-15 s poll
+        reads (get()/models()) no longer block behind a slow fsync on
+        NFS/SMB network-mounted $MODEL_ROOT deployments.
+        """
+        with self._lock:
+            self._save_seq += 1
+            seq = self._save_seq
+            return json.dumps(self._data, indent=2, default=str), seq
+
+    def _commit_snapshot(self, payload: str, seq: int) -> None:
+        """Write `payload` to a temp file, fsync it (slow op, lock-free),
+        then os.replace() it over the state file — unless an equal-or-
+        newer snapshot has ALREADY committed (the seq-guard).
+
+        H-1 (round-13 review, Perf F-1): the seq-guard is what makes the
+        lock-free fsync safe. Snapshots serialize under the data lock in
+        mutation order, so a newer snapshot's bytes are a strict superset
+        of an older one's mutations. The on-disk file therefore always
+        advances monotonically in snapshot order: when this writer's
+        fsync finishes last but a newer snapshot already replaced the
+        file, the newer file already contains everything this payload
+        does — discarding it is loss-free. The only lock acquisitions
+        here are the seq bookkeeping and the rename itself (a cheap
+        metadata op on every filesystem, including NFS).
+        """
         d = os.path.dirname(self.path) or "."
         os.makedirs(d, exist_ok=True)
         fd, tmp = tempfile.mkstemp(dir=d, prefix=".state-", suffix=".tmp")
+        commit = False
         try:
             with os.fdopen(fd, "w") as f:
-                json.dump(self._data, f, indent=2, default=str)
+                f.write(payload)
+                f.flush()
                 # F8: fsync before the rename so a power loss between
                 # write and replace cannot leave a truncated state.json
                 # (atomicity was already preserved; this is the durability
-                # half).
-                f.flush()
+                # half). H-1 (round-13): runs WITHOUT the data lock held.
                 os.fsync(f.fileno())
-            os.replace(tmp, self.path)
+            with self._lock:
+                commit = seq > self._committed_seq
+                if commit:
+                    os.replace(tmp, self.path)
+                    self._committed_seq = seq
         except Exception:
             with contextlib.suppress(OSError):
                 os.unlink(tmp)
             raise
+        if not commit:
+            # Superseded: an equal-or-newer file already on disk
+            # subsumes this payload's mutations — unlink our temp.
+            with contextlib.suppress(OSError):
+                os.unlink(tmp)
+
+    def _save(self):
+        """One immediate durable write of the current state.
+
+        CRIT-2 / Arch M-6: temp file + fsync + atomic rename, so a
+        crash mid-write never leaves a half-written state.json and
+        concurrent readers never see a torn file. The file is rewritten
+        whole on every call — this app has tens of records, not
+        thousands; a full rewrite keeps the write path trivial and
+        atomic.
+
+        H-1 (round-13 review, Perf F-1): durability semantics are
+        unchanged from the old _save_locked() contract — every
+        update()/upsert()/remove() still returns only after its state
+        is on disk — but the fsync no longer holds the process-wide
+        data lock (pre-fix every concurrent get()/models() read
+        blocked for the full serialize + fsync + rename duration).
+        Either this snapshot's own file lands (os.replace), or a
+        newer snapshot's file already landed and subsumes its
+        mutations (the seq-guard discard in _commit_snapshot) — in
+        both cases the caller's mutations are durable on return.
+        """
+        payload, seq = self._snapshot()
+        self._commit_snapshot(payload, seq)
 
     def models(self, strip_files: bool = False) -> dict:
         """{id: record-copy} for all records; strip_files=True omits the
@@ -195,49 +277,50 @@ class StateStore:
             return {mid: copy.deepcopy(r)
                     for mid, r in self._data["models"].items()}
 
-    def load(self):
-        """Re-read the state file from disk (replaces in-memory data).
-
-        (test-only surface — the process-wide singleton is never
-        reloaded in production)."""
-        with self._lock:
-            self._load()
-
-    def get(self, mid: str):
+    def get(self, mid: str) -> ModelRecord | None:
         with self._lock:
             r = self._data["models"].get(mid)
             # Arch M7: deep copy — dict(r) left `files` (and the dicts
             # inside it) aliased between store and caller.
             return copy.deepcopy(r) if r else None
 
-    def upsert(self, record: dict):
+    def upsert(self, record: ModelRecord):
         with self._lock:
             # Arch M7: store a copy — dict(record) aliased the caller's
             # `files` list back INTO the store.
             self._data["models"][record["id"]] = copy.deepcopy(record)
-            self._save_locked()
+        self._save()
 
-    def update(self, mid: str, **fields):
+    def update(self, mid: str, **fields) -> ModelRecord | None:
         """Update fields of one record; writes immediately and returns the
         new record or None.
 
-        Review High #8: the L-2/L-5 coalescing machinery is gone -- every
+        Review High #8: the L-2/L-5 coalescing machinery is gone — every
         write is immediate and durable.  Its only remaining call site was a
         per-file progress string, so at LAN state-file sizes the simpler
-        immediate-write semantics win."""
+        immediate-write semantics win.
+
+        H-1 (round-13 review, Perf F-1): the mutation (microseconds) and
+        the result copy happen under the data lock; the durable write
+        follows via _save() WITHOUT the lock held. Safe because
+        _snapshot() re-takes the lock at serialize time, so this
+        writer's mutation is always captured in its own snapshot — and
+        any concurrent mutation lands in a LATER snapshot whose file
+        supersedes this one (see _commit_snapshot)."""
         with self._lock:
             r = self._data["models"].get(mid)
             if not r:
                 return None
             r.update(fields)
-            self._save_locked()
             # Arch M7: deep copy (same aliasing rationale as get()).
-            return copy.deepcopy(r)
+            result = copy.deepcopy(r)
+        self._save()
+        return result
 
-    def remove(self, mid: str):
+    def remove(self, mid: str) -> None:
         with self._lock:
             self._data["models"].pop(mid, None)
-            self._save_locked()
+        self._save()
 
 
 _store = None
@@ -247,9 +330,12 @@ def store() -> StateStore:
     """Lazy singleton built from config.STATE_FILE.
 
     R11-ArchM1 (round-11 decision, recorded): this singleton is the
-    app's DELIBERATE single-instance seam — workflows, server, stats,
-    sources/huggingface and sources/civitai all call state.store()
-    directly, and that is intentional, not technical debt to remove.
+    app's DELIBERATE single-instance seam — workflows, server, stats
+    and reconcile call state.store() directly, and that is intentional,
+    not technical debt to remove. (Arch m-1, round-12 pass re-review:
+    the old list also named sources/huggingface and sources/civitai —
+    R12-ArchM3 moved the sources layer's progress writes to the
+    on_progress sink, so sources/ now has zero store() call sites.)
     There is deliberately NO file lock around the state file: the
     single-process assumption is documented in docs/SECURITY.md
     (Arch m13), so StateStore's in-process RLock is the whole
@@ -279,6 +365,8 @@ def new_record(**fields) -> ModelRecord:
         "civitai_dir": None,
         "local_dir": None,
         "include": None,
+        # HF revision (branch/tag/PR ref) — None = default branch.
+        "revision": None,
         "files": [],
         "hot": False,
         "status": "pending",

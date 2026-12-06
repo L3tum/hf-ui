@@ -10,13 +10,14 @@ import logging
 import os
 import re
 import shutil
+from collections.abc import Callable
 from urllib.parse import urlparse
 
 import requests
 
-from .. import config, state
+from .. import config
 from ..records import ModelRecord
-from ..util import dir_size, now_iso, scrub_secrets, sizekb_to_bytes
+from ..util import dir_size, now_iso, part_leftovers, scrub_secrets, sizekb_to_bytes
 from .base import CIVITAI_BASES, CandidatesError, ModelSource, RemoteLookupError, slugify
 
 log = logging.getLogger("hf_ui.civitai")
@@ -49,6 +50,23 @@ def _sha256_file(path: str) -> str:
     return h.hexdigest()
 
 
+def model_dirname(record: dict) -> str:
+    """On-disk dir name of a Civitai record under the cold/hot civitai
+    roots: record["civitai_dir"] when present, else the
+    {civitai_model_id}-{slugify(name)} fallback that
+    CivitaiSource._cold_dir()/_hot_dir() resolve to.
+
+    R12-BugsL4 (round-12 review, Bugs LOW-4): stats.hot_size() must
+    resolve the on-disk dir the SAME way the download path does —
+    pre-R12 it read only record["civitai_dir"], so a record missing
+    that field (hand-edited state.json) reported a
+    permanently-measured-0 hot size even though start_download() wrote
+    its bytes to the fallback dir."""
+    return (record.get("civitai_dir") or
+            f"{record.get('civitai_model_id')}-"
+            f"{slugify(record.get('name', ''))}")
+
+
 def select_version_files(files: list[dict]) -> list[dict]:
     """The file set this tool downloads for a Civitai version — and, by
     design, the SAME set the update check compares against (F1: pre-F1
@@ -77,6 +95,24 @@ def version_files_as_records(version: dict) -> list[dict]:
          "sha256": (f.get("hashes") or {}).get("SHA256") or None}
         for f in select_version_files(version.get("files", []))
     ]
+
+
+def version_meta_stamps(model: dict, version: dict) -> dict:
+    """R6-S1: the version-meta stamp trio — civitai_version_id +
+    remote_version_updated_at + publish_date — shared by
+    check_for_updates' settle-on-first-check, start_download and
+    server.import_discovered (was triplicated).
+
+    Ponytail S2 (round-12 pass re-review): module level now — it takes
+    no `self` and nothing about it is CivitaiSource-specific; this is
+    where its sibling helpers (model_dirname, select_version_files,
+    version_files_as_records) already live, so the three call sites can
+    share it without an instance."""
+    return {
+        "civitai_version_id": version["id"],
+        "remote_version_updated_at": version.get("updatedAt"),
+        "publish_date": model.get("createdAt") or version.get("publishedAt"),
+    }
 
 
 def _stream_to(url: str, dest: str, expected_sha256: str | None = None,
@@ -214,7 +250,7 @@ def _stream_to(url: str, dest: str, expected_sha256: str | None = None,
                             f"{target[:80]}"))
                 for hop in r.history:
                     # Security H-1: hop.url is the redirect SOURCE, i.e. the
-                    # download URL we augmented with ?token=<key> -- redact it
+                    # download URL we augmented with ?token=<key> — redact it
                     # exactly like exception strings.
                     log.info("download redirected %s -> %s",
                              hop.status_code, _redact(hop.url))
@@ -267,15 +303,31 @@ def _redact(s: str) -> str:
     return scrub_secrets(s, (config.CIVITAI_API_KEY,))
 
 
+# Round-14 review: cap the sanitized name well under the 255-byte
+# filesystem limit — the download writes <name>.part and keeps a
+# <name>.part.meta sidecar (10 extra bytes), and the dedupe pass can
+# append "-NN" (3 more). Pre-cap, a remote file name longer than the
+# FS limit failed the download mid-stream with ENAMETOOLONG (a
+# scrubbed status=error that a retry can never get past).
+_MAX_FILENAME_BYTES = 200
+
+
 def _sanitize_filename(name: str) -> str | None:
     """Remote-supplied Civitai file name -> on-disk file name.
 
     Returns None for degenerate names (empty after sanitization, "." or
     "..") which would place the stream outside the model directory
-    (Security L-2); callers fall back to `file-{i}`.
+    (Security L-2); callers fall back to `file-{i}`. Names longer than
+    the filesystem's 255-byte limit are truncated to
+    _MAX_FILENAME_BYTES (UTF-8 bytes, so multi-byte names stay legal
+    on-disk names) — see the _MAX_FILENAME_BYTES comment above.
     """
     s = re.sub(r"[^\w.\-]+", "_", (name or "").strip())
     s = s.lstrip(".")  # no leading dots ("..x" -> "x")
+    if len(s) > _MAX_FILENAME_BYTES:      # cheap char-level pre-cut
+        s = s[:_MAX_FILENAME_BYTES]
+    while s and len(s.encode("utf-8")) > _MAX_FILENAME_BYTES:
+        s = s[:-1]                        # byte-exact trim (unicode)
     if s in ("", ".", ".."):
         return None
     return s
@@ -301,7 +353,16 @@ def _prune_stale_files(dest_dir: str, expected_names: set[str]):
     be unlinked immediately after its own download — silent byte loss).
     A `.part`/`.part.meta` entry is otherwise judged by its base name
     (suffixes stripped); anything whose base name IS expected is kept
-    defensively (should not exist after a successful download)."""
+    defensively (should not exist after a successful download).
+
+    Note (Ponytail S3, round-13 review): the NARROW .part-leftover
+    judgment (full-name match against the recorded set) is shared in
+    util.part_leftovers() — used by make_hot's usable-filter +
+    copytree-ignore and reconcile's startup sweep. This pass is
+    intentionally BROADER (it also removes stale non-part files from
+    an older version, and keeps a .part whose BASE name is expected —
+    pinned by test_round10_pins.test_prune_keeps_part_of_expected_base),
+    so it does not delegate to the predicate."""
     try:
         entries = list(os.listdir(dest_dir))
     except OSError:
@@ -380,7 +441,7 @@ class CivitaiSource(ModelSource):
 
     # -- resolution ----------------------------------------------------------
 
-    def resolve(self, name) -> dict:
+    def resolve(self, name: str) -> dict:
         name = (name or "").strip()
         m = _URL_RE.match(name)
         if m or name.isdigit():
@@ -417,39 +478,22 @@ class CivitaiSource(ModelSource):
             return max(with_index, key=lambda v: v["index"])
         return versions[0]  # API lists latest first
 
-    def _version_files(self, version: dict) -> list[dict]:
-        # F1: delegate to the module-level selector so the download side
-        # and the update-check side (check_for_updates) share ONE
-        # definition of "the file set this tool downloads".
-        return select_version_files(version.get("files", []))
-
-    def _model_dirname(self, record: dict) -> str:
-        return (record.get("civitai_dir") or
-                f"{record.get('civitai_model_id')}-{slugify(record.get('name', ''))}")
-
     def _cold_dir(self, record: dict) -> str:
-        return os.path.join(config.CIVITAI_DIR_COLD, self._model_dirname(record))
+        # R12-BugsL4: the module-level model_dirname() — the SAME name
+        # resolution stats.hot_size() uses, so the two sides cannot
+        # drift. (Ponytail D1, round-12 pass re-review: the one-line
+        # _model_dirname() method that delegated here is gone — call
+        # the module function directly.)
+        return os.path.join(config.CIVITAI_DIR_COLD, model_dirname(record))
 
     def _hot_dir(self, record: dict) -> str:
-        return os.path.join(config.CIVITAI_DIR_HOT, self._model_dirname(record))
+        return os.path.join(config.CIVITAI_DIR_HOT, model_dirname(record))
 
     def _assert_safe(self, path: str) -> str:
         """Containment guard before any destructive or copying operation."""
         if not _is_safe_civitai_dir(path):
             raise RuntimeError(f"unsafe civitai path refused: {path}")
         return path
-
-    # -- public wrappers (Arch M4) --------------------------------------------
-    def version_meta_stamps(self, model: dict, version: dict) -> dict:
-        """R6-S1: the version-meta stamp trio — civitai_version_id +
-        remote_version_updated_at + publish_date — shared by
-        check_for_updates' settle-on-first-check, start_download and
-        server.import_discovered (was triplicated)."""
-        return {
-            "civitai_version_id": version["id"],
-            "remote_version_updated_at": version.get("updatedAt"),
-            "publish_date": model.get("createdAt") or version.get("publishedAt"),
-        }
 
     # -- update check (Bugs HIGH-2) -----------------------------------------
 
@@ -508,7 +552,7 @@ class CivitaiSource(ModelSource):
                 # R6-S1: shared stamp trio + files-record builder (was
                 # triplicated / duplicated vs start_download + the import
                 # route).
-                record.update(self.version_meta_stamps(model, latest))
+                record.update(version_meta_stamps(model, latest))
                 record["files"] = version_files_as_records(latest)
                 record["update_available"] = False
                 return
@@ -571,12 +615,18 @@ class CivitaiSource(ModelSource):
             changed = True
         return changed
 
-    def start_download(self, record: ModelRecord):
+    def start_download(self, record: ModelRecord,
+                       on_progress: Callable[[str], None] | None = None) -> None:
         model_id = record["civitai_model_id"]
         model = self.fetch_model(model_id)
         version = self.latest_version(model)
         version_id = version["id"]
-        files = self._version_files(version)
+        # F1: select_version_files is the shared file-set definition.
+        # (Ponytail S1, round-12 pass re-review: the one-line
+        # _version_files() method delegating here is gone — the update
+        # check and the download side both call the module function
+        # directly.)
+        files = select_version_files(version.get("files", []))
         if not files:
             raise RuntimeError(
                 f"Civitai model {model_id} version {version_id}: "
@@ -635,9 +685,15 @@ class CivitaiSource(ModelSource):
             if config.CIVITAI_API_KEY:
                 url += (("&" if "?" in url else "?") +
                         f"token={config.CIVITAI_API_KEY}")
-            state.store().update(record["id"],
-                                 message=f"downloading {fname} "
-                                         f"({i + 1}/{len(files)})...")
+            # Arch M3 (round-12 review, queued pass): progress goes to
+            # the JOB layer's on_progress sink (see the base-class
+            # contract) — the source layer no longer reaches into the
+            # global state singleton, and the write is keyed on the
+            # job's canonical store key instead of record["id"]
+            # (Bugs LOW-3).
+            if on_progress:
+                on_progress(f"downloading {fname} "
+                            f"({i + 1}/{len(files)})...")
             log.info("%s: fetching %s -> %s", model_id, fname, dest)
             _sha = (f.get("hashes") or {}).get("SHA256") or None
             # L-NEW-4: verify the recorded SHA-256 against the bytes that
@@ -660,7 +716,7 @@ class CivitaiSource(ModelSource):
         record["files"] = recorded_files
         # R6-S1: shared stamp trio (was triplicated vs check_for_updates
         # + server.import_discovered).
-        record.update(self.version_meta_stamps(model, version))
+        record.update(version_meta_stamps(model, version))
         record["status"] = "done"
         record["downloaded_at"] = now_iso()   # R6-Arch-1: util clock
         record["message"] = ""
@@ -683,9 +739,12 @@ class CivitaiSource(ModelSource):
         # file legitimately named *.part survives verbatim — R10-H2
         # semantics) OR it is not a temp-file suffix at all.
         recorded = {f.get("name") for f in (record.get("files") or [])}
-        usable = [e for e in os.listdir(cold)
-                  if e in recorded
-                  or (not e.endswith(".part") and not e.endswith(".part.meta"))]
+        # Ponytail S3 (round-13 review): the .part leftover-vs-recorded
+        # judgment lives in util.part_leftovers — one shared predicate
+        # (the usable set is its complement over the dir listing).
+        entries = os.listdir(cold)
+        leftovers = set(part_leftovers(entries, recorded))
+        usable = [e for e in entries if e not in leftovers]
         if not usable:
             raise RuntimeError(
                 f"cold civitai dir has no completed files "
@@ -694,13 +753,11 @@ class CivitaiSource(ModelSource):
 
         def _ignore_unrecorded_part_junk(_dir, names):
             # R11-BugsL2: copytree ignore callable (ignore(dir, names)
-            # -> list) — skip only .part / .part.meta-suffixed names NOT
-            # in `recorded` (ignore_patterns("*.part") used to exclude
+            # -> list) — skip exactly the util.part_leftovers(names,
+            # recorded) set (ignore_patterns("*.part") used to exclude
             # a recorded file legitimately named e.g.
             # weights.bin.part from the hot copy unconditionally).
-            return [n for n in names
-                    if n not in recorded
-                    and (n.endswith(".part") or n.endswith(".part.meta"))]
+            return part_leftovers(names, recorded)
 
         # F8: failed downloads leave *.part / *.part.meta junk in the
         # cold dir and nothing ever cleans the hot side — keep it out of
@@ -736,5 +793,20 @@ class CivitaiSource(ModelSource):
 
     def record_size(self, record: ModelRecord) -> int:
         # Contract: record_size() = cold/managed bytes only. The hot copy
-        # size is reported separately via stats.hot_size() / hot_size_bytes.
+        # size is reported separately via hot_size() / hot_size_bytes.
         return dir_size(self._cold_dir(record))
+
+    def hot_size(self, record: ModelRecord) -> int | None:
+        """Hot-side size: contents of the model's hot civitai dir.
+
+        Round-13 (Arch Medium-1): moved here from the stats layer's
+        `if src in CIVITAI_BASES` branch — the dispatch (sizes.hot_size)
+        has no provider-specific branches anymore. R12-BugsL4 (round-12
+        review, Bugs LOW-4): resolve the on-disk dir the SAME way the
+        download path does — civitai_dir when present, else the
+        {civitai_model_id}-{slugify(name)} fallback (model_dirname).
+        Pre-R12 a record missing record["civitai_dir"] (hand-edited
+        state.json) reported a permanent *measured* zero even though
+        start_download() had written its bytes to the fallback dir."""
+        return dir_size(os.path.join(config.CIVITAI_DIR_HOT,
+                                     model_dirname(record)))

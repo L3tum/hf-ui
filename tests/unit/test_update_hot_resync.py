@@ -17,16 +17,15 @@ from hf_ui.sources.huggingface import HuggingFaceSource
 
 
 @pytest.fixture()
-def temp_store():
-    """Point the global state singleton at a throwaway file (try/finally
-    reset — Tests P2-1: the reset must survive an assertion failure).
-    Same fixture shape as tests/unit/test_job_success.py."""
+def temp_store(monkeypatch):
+    """Point the global state singleton at a throwaway file.
+
+    Round-13 (Test M2): monkeypatch.setattr replaces the manual
+    try/finally reset — the original singleton is restored at fixture
+    teardown even when an assertion fails mid-body (Tests P2-1)."""
     path = os.path.join(tempfile.mkdtemp(), "s.json")
-    state_mod._store = state_mod.StateStore(path)
-    try:
-        yield state_mod.store()
-    finally:
-        state_mod._store = None
+    monkeypatch.setattr(state_mod, "_store", state_mod.StateStore(path))
+    yield state_mod.store()
 
 
 def test_update_hot_resync_failure_settles_error_and_keeps_hot(temp_store,
@@ -40,7 +39,7 @@ def test_update_hot_resync_failure_settles_error_and_keeps_hot(temp_store,
         id="org--hotfail", source="huggingface", name="org/hotfail",
         repo_id="org/hotfail", status="done", hot=True))
 
-    def fake_start_download(_self, record):
+    def fake_start_download(_self, record, on_progress=None):
         record["remote_sha"] = "c" * 40    # the cold update applied
         record["status"] = "done"
         record["message"] = ""
@@ -88,7 +87,7 @@ def test_in_place_files_mutation_reaches_state_json(temp_store, monkeypatch):
         repo_id="org/mut", status="pending",
         files=[{"name": "v1.bin", "size_bytes": 1}]))
 
-    def fake_start_download(_self, record):
+    def fake_start_download(_self, record, on_progress=None):
         record["files"].append({"name": "v2.bin", "size_bytes": 1})
         record["status"] = "done"
         record["message"] = ""

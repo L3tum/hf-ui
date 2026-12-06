@@ -12,7 +12,9 @@ LAN.
 ## Features
 
 - **Add models** from Hugging Face (`org/repo`, optional `local_dir`
-  materialized dir + include patterns) or Civitai (name search, numeric id,
+  materialized dir + include patterns + optional git `revision`
+  (branch/tag/PR ref — the record tracks THAT revision, and update
+  checks compare against its head)) or Civitai (name search, numeric id,
   or `https://civitai.com/models/<id>/...` URL; ambiguous names show a
   candidate picker).
 - **Download jobs** run in the background, at most 2 concurrent. HF downloads use
@@ -44,6 +46,14 @@ LAN.
   be imported and managed without re-downloading.
 - **Delete**: removes cold + hot copies (guarded to `$MODEL_ROOT` /
   `$HOT_MODEL_ROOT`) and the state record.
+- **Normalize GGUF links**: one button creates the stable-name symlinks
+  (`model.gguf` / `mmproj.gguf` / `draft.gguf`) in every directory under
+  `$MODEL_ROOT/gguf` — parity with the download script this tool
+  replaced. Matched case-insensitively, first match in sorted order,
+  relative targets, symlinks never selected as targets; a destination
+  that exists as a real file is skipped, never clobbered; re-runs are
+  idempotent. Embedding GGUFs are a FALLBACK for `model.gguf` (only
+  when no main-quant pattern matched) — not an overwrite.
 ## Building the image
 
 ```bash
@@ -169,6 +179,7 @@ Civitai files live in `$MODEL_ROOT/civitai/<modelId>-<slug>/` (cold) and
 | POST | `/api/models/{id}/check-updates` | check this model now |
 | POST | `/api/models/check-updates` | check all → 202 background job (`{"queued": true}`) |
 | POST | `/api/discovered/import` | track an existing on-disk model without downloading; for Civitai dirs a best-effort remote metadata fetch records version id + files so the update badge settles |
+| POST | `/api/normalize-gguf` | create the `model.gguf` / `mmproj.gguf` / `draft.gguf` symlinks in every dir under `$MODEL_ROOT/gguf`; returns the per-dir summary (`{linked, unchanged, skipped, missing, dirs[]}`) |
 
 Notes on the API:
 
@@ -200,6 +211,12 @@ Notes on the API:
   `--` (e.g. `a--b/c--d`) — such models may show "Unmanaged on disk"
   and their import can 409. Legal but rare on the Hub; the other
   sources are unaffected.
+- **Revisions (HF)**: `revision` pins the record to a branch/tag/PR ref
+  (e.g. `main-gs128`); downloads, make-hot verification and update
+  checks all target THAT revision. One record per repo: re-adding the
+  same repo at another revision 409s — delete + re-add to switch.
+  The HF cache dir is keyed by repo, not revision, so two revisions of
+  one repo would share a cache dir; that is why records are per-repo.
 - **Failed delete**: if the delete job fails partway (e.g. a path guard
   refusal or an IO error), the record stays in `status: "error"` with the
   reason in `message`/`error` so the files are not abandoned untracked;

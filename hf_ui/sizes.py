@@ -1,0 +1,208 @@
+"""Size-measurement dispatch + measurement-result TTL caches.
+
+Round-13 split (Arch H-3): stats.py used to carry four unrelated
+responsibilities — size-measurement dispatch, poll-path TTL caches,
+discovery-path TTL caches, and update-check logic — and reached into
+provider implementations instead of the base ABC. This module owns
+the measurement dispatch (record_size / hot_size) and the poll-path
+TTL caches (poll_record_size / poll_hot_size), plus the shared
+measurement-result TTL machinery (_discover_cache + _ttl_lookup /
+_ttl_store): discovery.py's discover-path caches ride the SAME dict
+(namespaced keys) because both cache families are measurement answers
+the 5-15 s UI poll re-derives. update_checks.py owns the
+update-check logic; stats.py remains a re-export façade so existing
+import sites (routes, tests) keep working unchanged.
+
+Contract notes (carried over from stats.py):
+- int | None: None = "not yet measured" / unmeasurable — a persisted
+  0 is a MEASURED zero (genuinely empty) and stops future re-walks
+  (Perf F10).
+- POLL_SIZE_TTL_SECONDS must stay strictly above the UI active-poll
+  interval (pinned by
+  test_stats_extended.test_poll_size_ttl_exceeds_ui_active_poll_interval).
+"""
+import logging
+import threading
+import time
+
+from . import sources
+from .records import ModelRecord
+
+log = logging.getLogger("hf_ui.sizes")
+
+# ---------------------------------------------------------------------------
+# Shared measurement-result TTL machinery
+# ---------------------------------------------------------------------------
+
+# Round-13 (H-2, Security LOW-1 / Ponytail S1): the "no entry" answer is
+# the _TTL_MISS sentinel, NOT a raw None — pre-round-13 _ttl_lookup()
+# returned None on a miss, which is indistinguishable from a CACHED
+# None answer, so unmeasurable sizes (record_size/hot_size/hf_repo_size
+# -> None) and HEAD misses (hf_head_commit -> None) were never actually
+# cached: they recomputed — and hf_repo_size's 'not a git sha' warning
+# re-logged — on EVERY 5-15 s UI poll, forever. A raw None is now a
+# perfectly cacheable value: "the answer within this window is None".
+# The value sentinels that existed to work around this
+# (_SIZE_UNMEASURABLE / _HEAD_MISS) and the _POLL_SIZE_FAIL failure tag
+# are gone — the value IS the answer, whatever it is. (The fixed failure
+# modes stay fixed: record_size() failures still get the one-time
+# warning + the same TTL window, and miss answers still ride their own
+# short TTLs where the value itself selects them — see
+# discovery.discover_head_commit.)
+_TTL_MISS = object()
+
+# R6-P1: values are ints (sizes) or str heads (discover_head_commit);
+# round-13 H-2: or None (an unmeasurable/absent answer — cacheable like
+# any other value now).
+_discover_cache: dict[tuple, tuple[float, int | str | None]] = {}
+_discover_cache_lock = threading.Lock()
+
+
+def _ttl_lookup(key: tuple, ttl_seconds: int):
+    """Value if the entry exists and is younger than `ttl_seconds`, else
+    _TTL_MISS (round-13 H-2: the miss answer is a sentinel, not None —
+    see the _TTL_MISS comment above for the bug class this closes)."""
+    with _discover_cache_lock:
+        ent = _discover_cache.get(key)
+        if ent is not None and time.time() - ent[0] < ttl_seconds:
+            return ent[1]
+    return _TTL_MISS
+
+
+def _ttl_store(key: tuple, value: int | str | None) -> None:
+    with _discover_cache_lock:
+        # N3 (Ponytail): no speculative eviction — the cache is bounded by
+        # the number of model dirs on disk, which a LAN tool does not have
+        # thousands of.
+        _discover_cache[key] = (time.time(), value)
+
+
+# Perf P-1 (round 7): record ids whose record_size() failure has already
+# been warned about once; a SUCCESS discards the id again, so a record
+# that recovers and later fails again can warn once more.
+_size_fail_warned: set = set()
+
+
+def record_size(record: ModelRecord) -> int | None:
+    """Computed size for a record (not persisted).
+
+    Review Arch m11: returns None — not 0 — when the size cannot be
+    measured (unknown source, IO error).  0 is a *measured* sentinel
+    that would stop every future re-walk; None keeps "not yet measured".
+
+    Arch Major 1/3: dispatch through the source registry — adding a
+    provider means implementing ModelSource.record_size(), not adding
+    an `if src ==` branch here (round-13 Arch Medium-1 generalized the
+    same rule to the hot side, see hot_size()).
+
+    Note: `sources.SOURCES` is resolved through the module attribute at
+    call time (the old stats.py imported SOURCES function-locally for
+    exactly this reason) — tests patch `hf_ui.sources.SOURCES` and
+    expect the patch to be seen here.
+    """
+    try:
+        size = sources.SOURCES[record["source"]].record_size(record)
+        # R12-SecL4 (round-12 review, Security L-4): the source's
+        # record_size() may return None = 'not yet measured'
+        # (hf_repo_size's unmeasurable-head sentinel — R11-BugsL4's
+        # falsy-head path plus R12's non-sha-head path). Pre-R12 the
+        # int(None) coercion below raised TypeError into the
+        # except-branch, logging a spurious 'record_size failed'
+        # warning and parking the record id in the _size_fail_warned
+        # negative cache.
+        if size is None:
+            return None
+        size = int(size)
+    except Exception as e:
+        # Perf P-1 (round 7): demoted from log.exception() — a full
+        # traceback on EVERY 5 s poll, forever, for a hand-edited state
+        # file — to a ONE-TIME warning per record id (see
+        # poll_record_size's negative cache below).
+        rid = record.get("id")
+        if rid not in _size_fail_warned:
+            _size_fail_warned.add(rid)
+            log.warning("record_size failed for %s: %s", rid, e)
+        return None
+    _size_fail_warned.discard(record.get("id"))
+    return size
+
+
+# Perf H1: while a download is in flight, size_bytes stays None until the
+# job settles, so EVERY poll re-walks the growing model directory (a
+# stat-storm on NFS/SMB shares that competes with the download itself).
+# The poll path now caches its live size walks for a short window — a
+# few-seconds-old number is fine for progress display. Job-side
+# persistence (_persist_sizes) keeps using the uncached
+# record_size()/hot_size() above.
+# Perf Major 2: this TTL MUST stay strictly above the UI active-poll
+# interval (5 s, POLL_ACTIVE_MS in hf_ui/static/index.html) — at TTL ==
+# poll interval a cache hit expires before the very next poll (a read-only
+# hit never refreshes the timestamp), so a record with size_bytes=None
+# re-walks the full directory every 5 s: the stat-storm above.
+POLL_SIZE_TTL_SECONDS = 15
+
+
+def poll_record_size(record: dict) -> int | None:
+    """TTL-cached record_size() for the poll hot path (Perf H1).
+
+    Round-13 H-2 (Security LOW-1): the answer — int OR None (both a
+    failure and an unmeasurable answer are None) — is cached VERBATIM
+    under its own key. Pre-round-13 the None answer rode the
+    _POLL_SIZE_FAIL sentinel, which conflated 'record_size raised'
+    with 'record_size answered unmeasurable' — the inconsistency the
+    round-12 _SIZE_UNMEASURABLE fix applied to the HOT path only.
+    Functionally both are 'the window's answer is None', so they now
+    cache identically, and a failure still keeps its one-time warning +
+    window (record_size's _size_fail_warned + this cache)."""
+    key = ("poll-size", record.get("source"), record.get("id"))
+    cached = _ttl_lookup(key, POLL_SIZE_TTL_SECONDS)
+    if cached is not _TTL_MISS:
+        return cached
+    value = record_size(record)
+    _ttl_store(key, value)
+    return value
+
+
+def poll_hot_size(record: dict) -> int | None:
+    """TTL-cached hot_size() for the poll hot path (Perf H1).
+
+    R12-SecL4: int | None — hot_size() can return None (unmeasurable
+    HF head; see its docstring). Round-13 H-2: that None caches
+    directly under its own key (pre-round-13 it rode the
+    _SIZE_UNMEASURABLE sentinel — same window semantics, no longer
+    needing a value tag because _ttl_lookup() distinguishes "no entry"
+    from "the answer is None" now)."""
+    key = ("poll-hot-size", record.get("source"), record.get("id"))
+    cached = _ttl_lookup(key, POLL_SIZE_TTL_SECONDS)
+    if cached is not _TTL_MISS:
+        return cached
+    value = hot_size(record)
+    _ttl_store(key, value)
+    return value
+
+
+def hot_size(record: ModelRecord) -> int | None:
+    """Size of the hot copy of a record.
+
+    R12-SecL4 (Security L-4): returns None when the HF head is
+    unmeasurable (hf_repo_size's non-sha sentinel) — the same
+    None-means-unmeasured semantics as record_size(), so a '0 B'
+    never displays for an unmeasurable model.
+
+    H-1 pass re-review (Bugs LOW potential): a record with NO resolvable
+    head at all (remote_sha absent AND no local refs head) is
+    unmeasurable too — None, not the old `return 0`, which displayed a
+    persistent measured '0 B' on the hot side while the cold side
+    reported '—' for the same record.
+
+    Round-13 (Arch Medium-1): the provider-specific measurement moved
+    onto the sources (ModelSource.hot_size) — this dispatch has no
+    `if src ==` branches anymore; adding a provider means implementing
+    its hot_size(), not touching this module. The unknown/absent-
+    source fallback (a measured zero, pinned by
+    test_check_record_fields.test_hot_size_unknown_source_returns_zero)
+    stays here."""
+    s = sources.SOURCES.get(record.get("source"))
+    if s is None:
+        return 0
+    return s.hot_size(record)

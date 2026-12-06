@@ -30,7 +30,7 @@ from hf_ui import config, reconcile, workflows
 from hf_ui import state as state_mod
 from hf_ui.jobs import JobRunner
 from hf_ui.sources.civitai import CivitaiSource
-from hf_ui.sources.huggingface import HuggingFaceSource, hf_repo_size
+from hf_ui.sources.huggingface import HuggingFaceSource, hf_repo_cache_dir, hf_repo_size
 
 # ---------------------------------------------------------------------------
 # R11-BugsL1: start_delete with a null repo_id (stuck-delete loop)
@@ -167,19 +167,24 @@ def test_civitai_make_hot_copies_recorded_part_named_file():
 
 def test_hf_repo_size_falsy_head_returns_none(tmp_path):
     """R11-BugsL4: a falsy head_commit is 'unmeasurable' -> None (the
-    documented contract of stats.record_size()), not 0."""
-    assert hf_repo_size(str(tmp_path), "org/repo", None) is None
+    documented contract of stats.record_size()), not 0.
+
+    Round-13 (H-2): resolved-dir signature."""
+    home = str(tmp_path)
+    assert hf_repo_size(hf_repo_cache_dir(home, "org/repo"), None) is None
 
 
 def test_hf_repo_size_empty_snapshot_dir_is_measured_zero(tmp_path):
     """R11-BugsL4 control: a RESOLVABLE head with an existing-but-empty
     snapshot dir is a MEASURED size — 0 as an int (dir_size of an empty
-    dir), explicitly not None."""
+    dir), explicitly not None.
+
+    Round-13 (H-2): resolved-dir signature."""
     home = str(tmp_path)
     sha = "ab" * 20
     snap = os.path.join(home, "hub", "models--org--repo", "snapshots", sha)
     os.makedirs(snap)
-    size = hf_repo_size(home, "org/repo", sha)
+    size = hf_repo_size(hf_repo_cache_dir(home, "org/repo"), sha)
     assert size == 0
     assert size is not None
 
@@ -194,8 +199,10 @@ def test_state_load_heals_all_three_defects_with_single_write(
     """R11-PonytailS1: a state file carrying ALL THREE heal-defect
     classes (one non-dict entry, one record with a malformed status,
     one record missing its 'id' field) must heal to the correct final
-    state with EXACTLY ONE _save_locked() write call (pre-fix: up to
-    three redundant fsync'd writes)."""
+    state with EXACTLY ONE _save() write call (pre-fix: up to
+    three redundant fsync'd writes). H-1 (round-13): the write unit is
+    _save() now (snapshot + seq-guarded commit) instead of
+    _save_locked()."""
     path = str(tmp_path / "state.json")
     data = {
         "version": 1,
@@ -217,13 +224,13 @@ def test_state_load_heals_all_three_defects_with_single_write(
         json.dump(data, f)
 
     calls = []
-    original_save = state_mod.StateStore._save_locked
+    original_save = state_mod.StateStore._save
 
     def spy(self):
         calls.append(1)
         original_save(self)
 
-    monkeypatch.setattr(state_mod.StateStore, "_save_locked", spy)
+    monkeypatch.setattr(state_mod.StateStore, "_save", spy)
     store = state_mod.StateStore(path)
 
     assert len(calls) == 1, \
@@ -249,8 +256,10 @@ def test_state_load_heals_all_three_defects_with_single_write(
 
 def test_state_load_clean_file_performs_no_write(tmp_path, monkeypatch):
     """R11-PonytailS1 control: a well-formed state file must trigger
-    ZERO _save_locked() writes at load ('write only when at least one
-    healing occurred' semantics)."""
+    ZERO _save() writes at load ('write only when at least one
+    healing occurred' semantics). H-1 (round-13): the write unit is
+    _save() now (snapshot + seq-guarded commit) instead of
+    _save_locked()."""
     path = str(tmp_path / "state.json")
     data = {"version": 1, "models": {
         "org--clean": {"id": "org--clean", "source": "huggingface",
@@ -259,13 +268,13 @@ def test_state_load_clean_file_performs_no_write(tmp_path, monkeypatch):
         json.dump(data, f)
 
     calls = []
-    original_save = state_mod.StateStore._save_locked
+    original_save = state_mod.StateStore._save
 
     def spy(self):
         calls.append(1)
         original_save(self)
 
-    monkeypatch.setattr(state_mod.StateStore, "_save_locked", spy)
+    monkeypatch.setattr(state_mod.StateStore, "_save", spy)
     state_mod.StateStore(path)
 
     assert calls == [], \
@@ -284,13 +293,13 @@ def test_state_load_missing_id_only_heals_with_single_write(tmp_path, monkeypatc
         json.dump(data, f)
 
     calls = []
-    original_save = state_mod.StateStore._save_locked
+    original_save = state_mod.StateStore._save
 
     def spy(self):
         calls.append(1)
         original_save(self)
 
-    monkeypatch.setattr(state_mod.StateStore, "_save_locked", spy)
+    monkeypatch.setattr(state_mod.StateStore, "_save", spy)
     store = state_mod.StateStore(path)
 
     assert len(calls) == 1

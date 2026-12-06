@@ -9,6 +9,8 @@ with call counters instead of timing (deterministic, no flake).
 import os
 
 from hf_ui import config, stats
+from hf_ui import discovery as discovery_mod
+from hf_ui import sizes as sizes_mod
 from hf_ui import state as state_mod
 from hf_ui.sources.huggingface import hf_head_commit as real_hf_head_commit
 from hf_ui.sources.huggingface import hf_repo_size as real_hf_repo_size
@@ -26,8 +28,10 @@ def test_poll_serves_persisted_sizes_without_disk_walks(client, monkeypatch):
         hot_size_bytes=0))
 
     walks = {"record_size": 0, "hot_size": 0}
-    real_record_size = stats.record_size
-    real_hot_size = stats.hot_size
+    # Round-13 (H-3): the poll paths resolve record_size/hot_size
+    # through the sizes-module names, so the counts ride there.
+    real_record_size = sizes_mod.record_size
+    real_hot_size = sizes_mod.hot_size
 
     def counting_record_size(rec):
         walks["record_size"] += 1
@@ -37,8 +41,8 @@ def test_poll_serves_persisted_sizes_without_disk_walks(client, monkeypatch):
         walks["hot_size"] += 1
         return real_hot_size(rec)
 
-    monkeypatch.setattr(stats, "record_size", counting_record_size)
-    monkeypatch.setattr(stats, "hot_size", counting_hot_size)
+    monkeypatch.setattr(sizes_mod, "record_size", counting_record_size)
+    monkeypatch.setattr(sizes_mod, "hot_size", counting_hot_size)
 
     for _ in range(2):
         r = client.get("/api/models")
@@ -66,7 +70,8 @@ def test_poll_walks_once_for_never_measured_records(client, monkeypatch):
         repo_id="org/cold", status="done", size_bytes=None))
 
     walks = {"n": 0}
-    monkeypatch.setattr(stats, "record_size",
+    # Round-13 (H-3): the count rides the sizes-module name.
+    monkeypatch.setattr(sizes_mod, "record_size",
                         lambda rec: walks.__setitem__("n", walks["n"] + 1)
                         or 42)
 
@@ -92,7 +97,8 @@ def test_poll_walk_is_ttl_cached_within_window(client, monkeypatch):
         repo_id="org/ttl", status="downloading", size_bytes=None))
 
     walks = {"n": 0}
-    monkeypatch.setattr(stats, "record_size",
+    # Round-13 (H-3): the count rides the sizes-module name.
+    monkeypatch.setattr(sizes_mod, "record_size",
                         lambda rec: walks.__setitem__("n", walks["n"] + 1)
                         or 99)
     # fresh TTL cache for determinism (module-global across tests)
@@ -133,10 +139,11 @@ def test_discover_head_commit_read_once_per_ttl_window(client, monkeypatch):
         reads["n"] += 1
         return real_hf_head_commit(repo_id)
 
-    # Count through the stats-module name that discover_head_commit
-    # resolves at call time (module-global import, not from-import
-    # inside the function).
-    monkeypatch.setattr(stats, "hf_head_commit", counting)
+    # Round-13 (H-3): discover_head_commit now lives in discovery.py and
+    # resolves hf_head_commit through the discovery-module name, so the
+    # count rides the discovery-module name (the autouse _clean_ttl_cache
+    # fixture guarantees a cold cache).
+    monkeypatch.setattr(discovery_mod, "hf_head_commit", counting)
 
     r = client.get("/api/models")
     assert r.status_code == 200
@@ -170,14 +177,17 @@ def test_discover_repo_size_serves_second_call_from_ttl_cache(monkeypatch):
 
     walks = {"n": 0}
 
-    def counting(home, repo_id, head_commit):
+    # Round-13 (H-2): hf_repo_size now takes (repo_dir, head_commit) —
+    # the lowercased dir is resolved by the caller, not the function.
+    def counting(repo_dir, head_commit):
         walks["n"] += 1
-        return real_hf_repo_size(home, repo_id, head_commit)
+        return real_hf_repo_size(repo_dir, head_commit)
 
-    # Count through the stats-module name that discover_repo_size
-    # resolves at call time (same pattern as the record_size pins above;
-    # the autouse _clean_ttl_cache fixture guarantees a cold cache).
-    monkeypatch.setattr(stats, "hf_repo_size", counting)
+    # Round-13 (H-3): discover_repo_size now lives in discovery.py and
+    # resolves hf_repo_size through the discovery-module name (same
+    # pattern as the record_size pins above; the autouse _clean_ttl_cache
+    # fixture guarantees a cold cache).
+    monkeypatch.setattr(discovery_mod, "hf_repo_size", counting)
 
     v1 = stats.discover_repo_size(config.HF_HOME_COLD, "org/ttl-repo", sha)
     v2 = stats.discover_repo_size(config.HF_HOME_COLD, "org/ttl-repo", sha)
@@ -204,7 +214,7 @@ def test_discover_dir_size_serves_second_call_from_ttl_cache(monkeypatch):
         walks["n"] += 1
         return real_dir_size(path)
 
-    monkeypatch.setattr(stats, "dir_size", counting)
+    monkeypatch.setattr(discovery_mod, "dir_size", counting)
 
     v1 = stats.discover_dir_size(d)
     v2 = stats.discover_dir_size(d)
@@ -214,3 +224,69 @@ def test_discover_dir_size_serves_second_call_from_ttl_cache(monkeypatch):
     assert walks["n"] == 1, \
         (f"R6-T5: the second call inside DISCOVER_TTL_SECONDS must hit "
          f"the TTL cache, walked {walks['n']}")
+
+
+# ---------------------------------------------------------------------------
+# Perf M-2 (round-12 review): TTL-cached discover listings
+# ---------------------------------------------------------------------------
+
+def test_api_models_listing_cached_across_polls(client, monkeypatch):
+    """Perf M-2 (round-12 review, queued pass): pre-M-2 every 5-15 s
+    poll of GET /api/models re-listed both cold roots (two full
+    readdir sweeps on NFS/SMB $MODEL_ROOT). Two consecutive polls must
+    list each cold root exactly ONCE — the second poll's discovered
+    section is served from stats.discover_listing's TTL cache."""
+    hub = os.path.join(config.HF_HOME_COLD, "hub")
+    civ = config.CIVITAI_DIR_COLD
+    os.makedirs(hub, exist_ok=True)
+    os.makedirs(civ, exist_ok=True)
+
+    hits = {"hub": 0, "civitai": 0}
+    real_listdir = os.listdir
+    hub_real, civ_real = os.path.realpath(hub), os.path.realpath(civ)
+
+    def counting(path):
+        p = os.path.realpath(path)
+        if p == hub_real:
+            hits["hub"] += 1
+        elif p == civ_real:
+            hits["civitai"] += 1
+        return real_listdir(path)
+    monkeypatch.setattr(os, "listdir", counting)
+
+    client.get("/api/models")
+    client.get("/api/models")
+
+    assert hits["hub"] == 1, \
+        (f"Perf M-2: two polls must list the HF cold root once "
+         f"(second poll served from the TTL cache), listed {hits['hub']}")
+    assert hits["civitai"] == 1, \
+        (f"Perf M-2: two polls must list the civitai cold root once, "
+         f"listed {hits['civitai']}")
+
+
+def test_discover_listing_expiry_rereads_and_missing_root_is_empty():
+    """Perf M-2: the listing TTL expiry half — a cached entry aged past
+    DISCOVER_LIST_TTL_SECONDS must be re-listed (a dir copied between
+    polls then shows up once the window expires), and a missing root
+    yields [] without raising (callers dropped their isdir guards)."""
+    root = config.MODEL_ROOT
+    # Round-13 (Perf F-2): the listing carries per-entry is-dir flags for
+    # both roots, so it takes (cold_root, hot_root); the tuple entries are
+    # (name, cold_is_dir, hot_is_dir).
+    stats.discover_listing(root, root)
+    key = ("discover-listing", root)
+    with stats._discover_cache_lock:
+        ts, val = stats._discover_cache[key]
+        stats._discover_cache[key] = (ts - stats.DISCOVER_LIST_TTL_SECONDS - 1,
+                                      val)
+
+    late = os.path.join(root, "models--org--late-arrival")
+    os.makedirs(late, exist_ok=True)
+    listing = stats.discover_listing(root, root)
+    assert "models--org--late-arrival" in [e[0] for e in listing], \
+        ("an expired listing entry must be re-read from disk — a "
+         "dir appearing between polls shows up after the window")
+
+    assert stats.discover_listing("/nonexistent/hf-ui-m2-pin",
+                                  "/nonexistent/hf-ui-m2-pin") == []

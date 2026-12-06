@@ -45,6 +45,24 @@ accepted by design; everything else was hardened.
   interrupted jobs to `error` rather than re-running them (Stuck jobs /
   CRIT-2, under Hardened) — and the operator retries manually (DELETE /
   update / re-add).
+- **Auth without TLS ships Basic credentials in cleartext (round-13
+  Security doc line).** With `HF_UI_USERNAME` / `HF_UI_PASSWORD` set
+  but no TLS in front of port 8080, the `Authorization: Basic
+  base64(user:pass)` header travels unencrypted on the wire — setting
+  credentials does NOT make WAN exposure meaningfully safe (any
+  on-path observer recovers the password from the base64). The
+  LAN-only threat model accepts this; beyond the LAN, terminate TLS
+  at a reverse proxy before enabling auth as the only defense.
+- **Synchronous `unhot` rmtree on the request path (round-13, Perf F-3
+  — documented for consistency with the synchronous `check_one` remote
+  call above).** `POST /api/models/{id}/unhot` deletes the hot copy
+  inline instead of in a background job: the per-record busy-guard
+  means parallel unhots of several records would otherwise pin
+  multiple job workers, and a hot-copy delete is bounded by one
+  directory's worth of `unlink` syscalls on a LAN-adjacent filesystem.
+  A multi-TB hot copy on a slow network mount can hold the request
+  thread for a while; the operator model is "unhot one model at a
+  time".
 
 ## Hardened (previously vulnerable / broken)
 
@@ -116,6 +134,19 @@ accepted by design; everything else was hardened.
   first-party `{base}/api/download/models/{id}` endpoint, and the API
   key is appended only to allowlisted/default URLs. `_stream_to`'s
   HTTPS-only check stays as defense-in-depth.
+  **Security L-3 (round-12 review):** enforcement direction, stated
+  explicitly so a refactor does not assume stronger pre-validation —
+  the host+port allowlist is checked on the URL *BEFORE* any request is
+  made (the first request therefore targets an allowlisted host on
+  port 443 only), while REDIRECT HOPS after the first request are
+  scheme-checked (`https://` only, every hop + final URL) but NOT
+  host-allowlisted (civitai.red's CDN hosts vary — accepted risk, see
+  Known limitations). The guarantee is "the first request goes to an
+  allowlisted Civitai host; bytes arrive over HTTPS" — not "every
+  byte is served from an allowlisted host". (IDN / homograph / suffix
+  tricks were checked against the allowlist in the round-12 review
+  and do not pass: the match is exact-hostname or
+  `*.base`-suffixed, case-folded, against the registry hosts.)
 - **Middleware order (Security L-2).** Registration order is
   load-bearing: last-registered is outermost and runs first, so the
   auth middleware (registered after the body cap) runs BEFORE it — an
@@ -126,6 +157,16 @@ accepted by design; everything else was hardened.
   In-flight checks are bounded by a semaphore
   (`_MAX_CONCURRENT_CHECKS = 4`, same width as the check-all nested
   pool); past the cap the route refuses with 429 instead of blocking.
+  **Security M-1 (round-12 review):** the remote call itself is
+  BOUNDED — `HuggingFaceSource.check_for_updates` passes `timeout=30`
+  to `repo_info()` (huggingface_hub's default is NO timeout). Without
+  that bound a wedged huggingface.co would hold the call in-flight
+  forever, and the semaphore counts it in-flight the whole time: a few
+  parallel hung checks would exhaust `_MAX_CONCURRENT_CHECKS`
+  permanently (every later check-one 429s, forever). The ~30 s bound
+  is what makes the "synchronous ~30 s remote call" accepted-risk model
+  true. The same bound applies to the download job's `repo_info()`
+  lookup (a hung call there pins one of the two job workers forever).
   The same non-blocking cap now also bounds the REMOTE portions of the
   add and import routes (R6-P4): the Civitai `resolve()` call on
   `POST /api/models` (up to 30 s `_search`/`fetch_model`) and the

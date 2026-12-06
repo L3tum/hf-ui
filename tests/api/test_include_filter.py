@@ -49,7 +49,8 @@ def _make_fakes(calls):
         def __init__(self, token=None):
             pass
 
-        def repo_info(self, repo_id):
+        def repo_info(self, repo_id, timeout=None):
+            # timeout kwarg: R12-SecM1 — the sources pass timeout=30.
             return SimpleNamespace(sha=SHA, created_at=None,
                                    last_modified=None)
 
@@ -64,6 +65,28 @@ def _wait_status(mid, want=("done", "error"), timeout=10):
             return rec
         time.sleep(0.05)
     raise AssertionError(f"{mid} never reached {want}; "
+                         f"last state: {state_mod.store().get(mid)}")
+
+
+def _wait_make_hot_ran(mid, timeout=10):
+    """R12-TestsM1 (Tests Major-1): same latent flake as
+    tests/e2e/test_e2e_offline.py's copy — _wait_status() with the
+    default want=('done', 'error') matches the STALE pre-job 'done'
+    before the make-hot worker thread starts. Wait until the job has
+    actually run: transient 'making_hot' status (job in flight),
+    terminal 'error' (job failed — the test's next assert fails fast),
+    or the job's persistent effect hot=True (cannot be missed on a
+    fast machine where the job settles between polls; only the job
+    itself can write it — the route short-circuits with 200, not the
+    202 these tests assert, for already-hot records)."""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        rec = state_mod.store().get(mid)
+        if rec and (rec["status"] in ("making_hot", "error")
+                    or rec.get("hot")):
+            return
+        time.sleep(0.02)
+    raise AssertionError(f"{mid}: make-hot job never ran; "
                          f"last state: {state_mod.store().get(mid)}")
 
 
@@ -105,6 +128,7 @@ def test_include_flows_from_add_route_through_make_hot(client, monkeypatch):
     # 3. MAKE HOT (queued -> job pool -> make_hot -> fake) -----------
     r = client.post(f"/api/models/{mid}/hot")
     assert r.status_code == 202, r.text
+    _wait_make_hot_ran(mid)
     rec = _wait_status(mid)
     assert rec["status"] == "done", f"make-hot failed: {rec['message']}"
     rec = state_mod.store().get(mid)
@@ -137,6 +161,7 @@ def test_add_without_include_passes_no_allow_patterns(client, monkeypatch):
 
     r = client.post(f"/api/models/{mid}/hot")
     assert r.status_code == 202, r.text
+    _wait_make_hot_ran(mid)
     rec = _wait_status(mid)
     assert rec["status"] == "done", f"make-hot failed: {rec['message']}"
 

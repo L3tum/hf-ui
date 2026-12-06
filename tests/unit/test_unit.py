@@ -258,7 +258,8 @@ class _FakeHfApi:
     def __init__(self, sha):
         self._sha = sha
 
-    def repo_info(self, repo_id):
+    def repo_info(self, repo_id, timeout=None):
+        # timeout kwarg: R12-SecM1 — check_for_updates passes timeout=30.
         from datetime import datetime, timezone
         from types import SimpleNamespace
         return SimpleNamespace(
@@ -285,16 +286,14 @@ def test_update_check_flags_new_version(monkeypatch):
 
     path = os.path.join(tempfile.mkdtemp(), "s.json")
     monkeypatch.setattr(config, "STATE_FILE", path)
-    # force a fresh store bound to the temp path
-    state_mod._store = state_mod.StateStore(path)
-    try:
-        state_mod.store().upsert(rec)
-        stats.check_record(rec)
-        db = state_mod.store().get("org--x")
-        assert db["update_available"] is True
-        assert db["last_update_check"], "successful check must stamp the throttle"
-    finally:
-        state_mod._store = None   # Tests P2-1: reset must survive an assertion failure
+    # force a fresh store bound to the temp path — Round-13 (Test M2):
+    # monkeypatch.setattr replaces the manual try/finally reset.
+    monkeypatch.setattr(state_mod, "_store", state_mod.StateStore(path))
+    state_mod.store().upsert(rec)
+    stats.check_record(rec, "org--x")
+    db = state_mod.store().get("org--x")
+    assert db["update_available"] is True
+    assert db["last_update_check"], "successful check must stamp the throttle"
 
 
 def test_update_check_network_failure_marks_unknown(monkeypatch):
@@ -325,11 +324,15 @@ def test_check_all_throttle_and_force(monkeypatch):
     from hf_ui.workflows import _job_check_all
 
     calls = []
-    monkeypatch.setattr(stats, "check_record", lambda rec: calls.append(rec["id"]))
+    # Round-13 (Arch Medium-2): 2-arg call (record + store key).
+    monkeypatch.setattr(stats, "check_record",
+                        lambda rec, mid: calls.append(rec["id"]))
 
     path = os.path.join(tempfile.mkdtemp(), "s.json")
     import hf_ui.state as s_mod
-    s_mod._store = state_mod.StateStore(path)
+    # Round-13 (Test M2): monkeypatch.setattr replaces the manual
+    # try/finally reset.
+    monkeypatch.setattr(s_mod, "_store", state_mod.StateStore(path))
     st = s_mod.store()
     # R6-Arch-1: now_iso() moved to hf_ui.util (leaf clock module).
     recent = now_iso()
@@ -337,14 +340,11 @@ def test_check_all_throttle_and_force(monkeypatch):
                                    repo_id="a/b", last_update_check=recent))
     st.upsert(state_mod.new_record(id="m-old", source="huggingface",
                                    repo_id="c/d", last_update_check=None))
-    try:
-        _job_check_all(force=False)
-        assert calls == ["m-old"], f"throttled model must be skipped: {calls}"
-        _job_check_all(force=True)
-        assert sorted(calls) == ["m-old", "m-old", "m-recent"], \
-            f"force must check everything: {calls}"
-    finally:
-        s_mod._store = None
+    _job_check_all(force=False)
+    assert calls == ["m-old"], f"throttled model must be skipped: {calls}"
+    _job_check_all(force=True)
+    assert sorted(calls) == ["m-old", "m-old", "m-recent"], \
+        f"force must check everything: {calls}"
 
 
 # ---------------------------------------------------------------- CRIT-1 regression
@@ -379,6 +379,31 @@ def test_sanitize_filename_rejects_degenerate_names():
     assert _sanitize_filename("a b") == "a_b"
     assert _sanitize_filename(".hidden") == "hidden"
     assert _sanitize_filename("model-v1.safetensors") == "model-v1.safetensors"
+
+
+def test_sanitize_filename_caps_length_under_fs_limit():
+    """Round-14 review: a remote file name longer than the filesystem's
+    255-byte limit used to fail the download mid-stream with
+    ENAMETOOLONG — the write target is <name>.part (+ a .part.meta
+    sidecar), so even a 253-char name was already illegal. Names are
+    now truncated to _MAX_FILENAME_BYTES (200 UTF-8 bytes), leaving
+    headroom for the .part/.part.meta suffixes and the dedupe -NN.
+    Byte-exact, so a multi-byte name truncates to a LEGAL byte length,
+    not a legal char count."""
+    from hf_ui.sources.civitai import _MAX_FILENAME_BYTES, _sanitize_filename
+
+    ascii_long = "a" * 400 + ".bin"
+    out = _sanitize_filename(ascii_long)
+    assert out is not None
+    # 200 + ".bin" would exceed the cap: the truncation keeps the head.
+    assert len(out.encode("utf-8")) <= _MAX_FILENAME_BYTES
+    assert out.startswith("a" * 50)
+    # Multi-byte name: 300 'ä' chars = 600 UTF-8 bytes -> truncated to
+    # <= 200 BYTES (= 100 chars), not 200 chars (= 400 bytes).
+    out2 = _sanitize_filename("ä" * 300)
+    assert len(out2.encode("utf-8")) <= _MAX_FILENAME_BYTES
+    # A normal short name is untouched.
+    assert _sanitize_filename("model.safetensors") == "model.safetensors"
 
 
 # ---------------------------------------------------------- scrub_error (Security L-4 / Tests B1)
@@ -426,23 +451,22 @@ def test_job_download_drops_result_when_record_removed_mid_job(monkeypatch):
     from hf_ui.sources.huggingface import HuggingFaceSource
 
     path = os.path.join(tempfile.mkdtemp(), "s.json")
-    s_mod._store = state_mod.StateStore(path)
-    try:
-        st = s_mod.store()
-        st.upsert(state_mod.new_record(id="org--gone", source="huggingface",
-                                       name="org/gone", repo_id="org/gone"))
+    # Round-13 (Test M2): monkeypatch.setattr replaces the manual
+    # try/finally reset.
+    monkeypatch.setattr(s_mod, "_store", state_mod.StateStore(path))
+    st = s_mod.store()
+    st.upsert(state_mod.new_record(id="org--gone", source="huggingface",
+                                   name="org/gone", repo_id="org/gone"))
 
-        def fake_start_download(_self, record):
-            st.remove("org--gone")          # deleted mid-job
-            record["status"] = "done"
+    def fake_start_download(_self, record, on_progress=None):
+        st.remove("org--gone")          # deleted mid-job
+        record["status"] = "done"
 
-        monkeypatch.setattr(HuggingFaceSource, "start_download",
-                           fake_start_download)
-        workflows._job_download("org--gone")
-        assert s_mod.store().get("org--gone") is None, \
-            "removed record must not be resurrected by the job's final write"
-    finally:
-        s_mod._store = None
+    monkeypatch.setattr(HuggingFaceSource, "start_download",
+                       fake_start_download)
+    workflows._job_download("org--gone")
+    assert s_mod.store().get("org--gone") is None, \
+        "removed record must not be resurrected by the job's final write"
 
 
 def test_job_download_persists_error_status_on_failure(monkeypatch):
@@ -454,23 +478,22 @@ def test_job_download_persists_error_status_on_failure(monkeypatch):
     from hf_ui.sources.huggingface import HuggingFaceSource
 
     path = os.path.join(tempfile.mkdtemp(), "s.json")
-    s_mod._store = state_mod.StateStore(path)
-    try:
-        s_mod.store().upsert(state_mod.new_record(
-            id="org--fail", source="huggingface", name="org/fail",
-            repo_id="org/fail"))
+    # Round-13 (Test M2): monkeypatch.setattr replaces the manual
+    # try/finally reset.
+    monkeypatch.setattr(s_mod, "_store", state_mod.StateStore(path))
+    s_mod.store().upsert(state_mod.new_record(
+        id="org--fail", source="huggingface", name="org/fail",
+        repo_id="org/fail"))
 
-        def fake_start_download(_self, record):
-            raise RuntimeError("simulated network failure")
+    def fake_start_download(_self, record, on_progress=None):
+        raise RuntimeError("simulated network failure")
 
-        monkeypatch.setattr(HuggingFaceSource, "start_download",
-                           fake_start_download)
-        workflows._job_download("org--fail")
-        rec = s_mod.store().get("org--fail")
-        assert rec["status"] == "error"
-        assert "simulated network failure" in rec["message"]
-    finally:
-        s_mod._store = None
+    monkeypatch.setattr(HuggingFaceSource, "start_download",
+                       fake_start_download)
+    workflows._job_download("org--fail")
+    rec = s_mod.store().get("org--fail")
+    assert rec["status"] == "error"
+    assert "simulated network failure" in rec["message"]
 
 
 # ---------------------------------------------------------------- update check (Tests B2)
@@ -578,8 +601,12 @@ def test_check_civitai_network_failure_marks_unknown(monkeypatch):
 # ---------------------------------------------------------------- hf_repo_size (Tests M2)
 
 def test_hf_repo_size_counts_shared_blobs_once(tmp_path):
-    """Two snapshot files symlinking the same blob are counted once."""
-    from hf_ui import stats
+    """Two snapshot files symlinking the same blob are counted once.
+
+    Round-13 (H-2): resolved-dir signature — the repo dir is derived
+    via hf_repo_cache_dir(home, repo_id), which this test's layout
+    (hub/models--org--shared) matches exactly."""
+    from hf_ui.sources.huggingface import hf_repo_cache_dir
 
     home = str(tmp_path)
     repo_id = "org/shared"
@@ -594,14 +621,21 @@ def test_hf_repo_size_counts_shared_blobs_once(tmp_path):
     (snap / "a.safetensors").symlink_to(blob)
     (snap / "b.safetensors").symlink_to(blob)    # same blob, second reference
     (snap / "c.safetensors").write_bytes(b"1" * 50)
-    assert stats.hf_repo_size(home, repo_id, head) == 150
+    # Round-13 (H-3): hf_repo_size lives in sources/huggingface.py;
+    # the stats façade no longer re-exports it.
+    from hf_ui.sources.huggingface import hf_repo_size
+    assert hf_repo_size(hf_repo_cache_dir(home, repo_id), head) == 150
 
 
 # ---------------------------------------------------------------- _discover (Tests M1)
 
 def test_discover_finds_untracked_models_on_disk():
-    """_discover() reports on-disk models absent from state."""
-    from hf_ui import server
+    """_discover() reports on-disk models absent from state.
+
+    R12-ArchM2: the function moved out of server.py (transport)
+    into hf_ui/discovery.py — behavior unchanged (plus Perf M-2's
+    TTL-cached listings)."""
+    from hf_ui import discovery
 
     # HF side: untracked repo cache dir
     repo_cache = os.path.join(config.HF_HOME_COLD, "hub", "models--org--untrk")
@@ -615,7 +649,7 @@ def test_discover_finds_untracked_models_on_disk():
     with open(os.path.join(civ, "m.safetensors"), "wb") as f:
         f.write(b"y" * 10)
 
-    disc = server._discover(set(), set())
+    disc = discovery.discover_untracked(set(), set())
     hf_ids = {d["repo_id"] for d in disc if d["source"] == "huggingface"}
     civ_dirs = {d.get("model_dir") for d in disc if d["source"] == "civitai.com"}
     assert "org/untrk" in hf_ids
@@ -628,7 +662,9 @@ def test_discover_finds_untracked_models_on_disk():
 # ---------------------------------------------------------------- record_id_for (S3 / m8)
 
 def test_record_id_for_single_owner():
-    from hf_ui.server import record_id_for
+    # R12-ArchM2: record_id_for moved out of server.py into
+    # hf_ui.records (the schema/identity module).
+    from hf_ui.records import record_id_for
 
     assert record_id_for("huggingface", repo_id="org/repo") == "org--repo"
     assert (record_id_for("civitai.com", civitai_model_id=42,

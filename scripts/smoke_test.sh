@@ -15,7 +15,7 @@
 #   4. update check -> update_available=false
 #   5. civitai.red: tiny LORA download + make hot
 #   6. delete both -> dirs + records gone
-#   7. torrent source -> 400 "planned"
+#   7. torrent source -> 400 unknown source
 #   8. fresh server start -> GET /api/models works
 
 set -u
@@ -31,9 +31,16 @@ APP_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 # the test's downloads away from $TEST_ROOT.
 export HF_HOME_COLD="$MODEL_ROOT/huggingface/.cache"
 
-PASS=0; FAIL=0
+PASS=0; FAIL=0; SKIP=0
 pass() { echo "PASS: $1"; PASS=$((PASS+1)); }
 fail() { echo "FAIL: $1"; FAIL=$((FAIL+1)); }
+# Test m4 (round-13 review): SKIP is for KNOWN environmental conditions
+# (civitai.red's anonymous search is region/WAF-blocked in some
+# networks) — an environmental block must not masquerade as a
+# regression, and a skip must not fail the run. Only the civitai
+# search-block case below is skip-eligible; download/delete failures
+# are still hard failures (they can be real regressions).
+skip() { echo "SKIP: $1"; SKIP=$((SKIP+1)); }
 
 # jget <python-expr on d>  : parse JSON on stdin
 jget() { python3 -c "import json,sys; d=json.load(sys.stdin); $1" 2>/dev/null; }
@@ -133,7 +140,10 @@ else
   fail "2. HF download reached status=done (last: $st)"
 fi
 
-CACHE_DIR="$HF_HOME_COLD/hub/models--${HF_REPO//\//--}"
+# R6-B5: the add route lowercases repo_id, so the on-disk cache dir
+# (models--<repo-id>) is lowercase even when the remote repo id is not.
+HF_REPO_LC="${HF_REPO,,}"
+CACHE_DIR="$HF_HOME_COLD/hub/models--${HF_REPO_LC//\//--}"
 [ -d "$CACHE_DIR/refs" ] && [ -d "$CACHE_DIR/blobs" ] && [ -d "$CACHE_DIR/snapshots" ] \
   && pass "2. cache dir exists with refs/blobs/snapshots: $CACHE_DIR" \
   || fail "2. cache dir exists with refs/blobs/snapshots: $CACHE_DIR"
@@ -153,7 +163,7 @@ else
   fail "3. make-hot reached status=done (last: $st)"
 fi
 
-HOT_REPO_DIR="$HOT_MODEL_ROOT/huggingface/.cache/hub/models--${HF_REPO//\//--}"
+HOT_REPO_DIR="$HOT_MODEL_ROOT/huggingface/.cache/hub/models--${HF_REPO_LC//\//--}"
 [ -d "$HOT_REPO_DIR" ] && pass "3. hot repo dir exists: $HOT_REPO_DIR" || fail "3. hot repo dir exists"
 
 curl -s "$BASE_URL/api/models/$HF_ID" | jget "exit(0 if d.get('hot') else 1)" \
@@ -177,8 +187,8 @@ sys.exit(1 if bad else 0)
 EOF
 
 grep -q "verifying hot cache" "$TEST_ROOT/server.log" \
-  && pass "3. verify-subprocess step ran (log evidence)" \
-  || fail "3. verify-subprocess step ran (log evidence)"
+  && pass "3. hot-cache verify step ran (log evidence)" \
+  || fail "3. hot-cache verify step ran (log evidence)"
 
 # ---------------- step 4: update check ----------------
 curl -s -X POST "$BASE_URL/api/models/$HF_ID/check-updates" >/dev/null
@@ -203,10 +213,11 @@ for m in d.get('items', []):
 if [ -n "$CIV_ID" ]; then
   pass "5. picked tiny civitai.red LORA model id=$CIV_ID"
 else
-  # Anonymous download may be blocked by network/region: document that the
-  # API/search path works up to the download step and skip download asserts.
-  echo "WARN: no tiny LORA found via civitai.red search API (anonymous download may be blocked)"
-  fail "5. picked tiny civitai.red LORA"
+  # Anonymous download may be blocked by network/region: document that
+  # the API/search path works up to the download step and skip the
+  # civitai download asserts (Test m4, round-13 review: this is a
+  # known environmental condition — SKIP, not FAIL).
+  skip "5. civitai.red LORA step (anonymous search returned no tiny model — network/region block, not a regression)"
   CIV_ID=""
 fi
 
@@ -252,8 +263,8 @@ for id in "$HF_ID" "$CIV_RECORD_ID"; do
   fi
 done
 
-[ ! -d "$HF_HOME_COLD/hub/models--${HF_REPO//\//--}" ] && pass "6. HF cold cache dir gone" || fail "6. HF cold cache dir gone"
-[ ! -d "$HOT_MODEL_ROOT/huggingface/.cache/hub/models--${HF_REPO//\//--}" ] && pass "6. HF hot cache dir gone" || fail "6. HF hot cache dir gone"
+[ ! -d "$HF_HOME_COLD/hub/models--${HF_REPO_LC//\//--}" ] && pass "6. HF cold cache dir gone" || fail "6. HF cold cache dir gone"
+[ ! -d "$HOT_MODEL_ROOT/huggingface/.cache/hub/models--${HF_REPO_LC//\//--}" ] && pass "6. HF hot cache dir gone" || fail "6. HF hot cache dir gone"
 [ ! -d "$MODEL_ROOT/civitai" ] || [ -z "$(find "$MODEL_ROOT/civitai" -type f 2>/dev/null)" ] \
   && pass "6. civitai cold files gone" || fail "6. civitai cold files gone"
 [ ! -d "$HOT_MODEL_ROOT/civitai" ] || [ -z "$(find "$HOT_MODEL_ROOT/civitai" -type f 2>/dev/null)" ] \
@@ -261,12 +272,17 @@ done
 nrec=$(curl -s "$BASE_URL/api/models" | jget "print(len(d.get('models',[])))")
 [ "$nrec" = "0" ] && pass "6. state.json has 0 records" || fail "6. state.json has 0 records (got $nrec)"
 
-# ---------------- step 7: torrent -> 400 planned ----------------
+# ---------------- step 7: torrent -> 400 unknown source ----------------
+# R12-Smoke1 (round-12 review, Priority #1): step 7 grepped for "planned" —
+# the pre-R11-PonytailD4 special-case body. That case is gone; the server
+# now answers the GENERIC unknown-source 400 (pinned at
+# tests/api/test_api_paths.py::test_add_model_torrent_is_generic_unknown_source_400),
+# so the old grep always FAILed on a healthy app and could mask a real one.
 tcode=$(curl -s -o "$TEST_ROOT/torrent_resp.json" -w "%{http_code}" -X POST "$BASE_URL/api/models" \
   -H 'Content-Type: application/json' -d '{"source":"torrent","name":"anything.torrent"}')
-grep -q "planned" "$TEST_ROOT/torrent_resp.json" && [ "$tcode" = "400" ] \
-  && pass "7. torrent source -> 400 'planned'" \
-  || fail "7. torrent source -> 400 'planned' (got $tcode: $(cat "$TEST_ROOT/torrent_resp.json"))"
+grep -q "unknown source: torrent" "$TEST_ROOT/torrent_resp.json" && [ "$tcode" = "400" ] \
+  && pass "7. torrent source -> 400 'unknown source'" \
+  || fail "7. torrent source -> 400 'unknown source' (got $tcode: $(cat "$TEST_ROOT/torrent_resp.json"))"
 
 # ---------------- step 8: fresh server start ----------------
 stop_server
@@ -279,7 +295,7 @@ mcode=$(curl -s -o "$TEST_ROOT/models_resp.json" -w "%{http_code}" "$BASE_URL/ap
   || fail "8. fresh server: GET /api/models -> 200 valid JSON (got $mcode)"
 
 echo
-echo "=== SUMMARY: $PASS passed, $FAIL failed ==="
+echo "=== SUMMARY: $PASS passed, $FAIL failed, $SKIP skipped ==="
 [ "$FAIL" -eq 0 ] || { echo "(leaving $TEST_ROOT for debugging)"; exit 1; }
 rm -rf "$TEST_ROOT"   # N7: no /tmp leak on success
 echo "ALL PASS"
