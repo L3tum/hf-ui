@@ -214,10 +214,22 @@ jobs:
           docker logs hfui-ci
           exit 1
 
+      # Why not `docker logs | grep -q`: docker logs passes the
+      # container's STDERR through on docker's OWN stderr - and
+      # uvicorn + python logging (basicConfig -> default StreamHandler)
+      # write to stderr. The bare pipe therefore grepped an empty
+      # stdout, never saw the warning (whose text nonetheless showed in
+      # the step output via the stderr bypass - the CI failure paste
+      # proves exactly that), and pipefail failed the step at 0s.
+      # Merge 2>&1 first. And grep WITHOUT -q, redirected: -q exits at
+      # the first match, closing the pipe early; a long-running writer
+      # (docker logs) then dies of SIGPIPE -> exit 141, which pipefail
+      # turns into a false step failure EVEN ON A MATCH. A full-drain
+      # grep keeps the writer alive and reports the match cleanly.
       - name: Functional probe (API serves, open-by-default warning logged)
         run: |
-          curl -sf "${HFUI_BASE_URL:-http://127.0.0.1:18080}/api/models" | grep -q '"models"'
-          docker logs hfui-ci | grep -q "running WITHOUT authentication"
+          curl -sf "${HFUI_BASE_URL:-http://127.0.0.1:18080}/api/models" | grep '"models"' >/dev/null
+          docker logs hfui-ci 2>&1 | grep "running WITHOUT authentication" >/dev/null
 
       - name: Teardown
         if: always()
