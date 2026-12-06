@@ -25,6 +25,7 @@ import huggingface_hub
 import hf_ui.sources.huggingface as hf_src
 from hf_ui import config
 from hf_ui import state as state_mod
+from hf_ui.server import runner
 
 REPO = "org/e2e"
 SHA = "a" * 40
@@ -82,6 +83,29 @@ def _wait_job_started(mid, timeout=10):
         time.sleep(0.02)
     raise AssertionError(f"{mid}: update job never started; "
                          f"last state: {state_mod.store().get(mid)}")
+
+
+def _wait_runner_settled(mid, timeout=10):
+    """Race guard before RE-USING mid as a submit key (CI failure
+    2026-12-06): both the download and the make-hot job are submitted
+    under key=mid (_queue_model_job), and runner.submit() refuses while
+    that key's Future is not done. The job thread persists
+    status=done a few statements BEFORE set_result fires, so a make-hot
+    POST that lands in that window gets 202 {"queued": false, "reason":
+    "job already running"} — the make-hot job silently never runs and
+    _wait_make_hot_ran() times out with done/hot=False. A machine where
+    the 50 ms poll fires early enough (CI under load) hits it; a fast
+    local run may never see it. Waiting for the Future to finish closes
+    the window deterministically; the queued-True asserts at the call
+    sites turn any residual drop into a loud failure instead of a slow
+    timeout."""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if mid not in runner.running_keys():
+            return
+        time.sleep(0.02)
+    raise AssertionError(f"{mid}: runner still holds an in-flight job "
+                         f"({runner.running_keys()})")
 
 
 def _wait_make_hot_ran(mid, timeout=10):
@@ -176,8 +200,10 @@ def _add_download_make_hot_v1(client, mid_want="org--e2e"):
     assert mid == mid_want
     rec = _wait_status(mid)
     assert rec["status"] == "done", f"download failed: {rec['message']}"
+    _wait_runner_settled(mid)
     r = client.post(f"/api/models/{mid}/hot")
     assert r.status_code == 202, r.text
+    assert r.json()["queued"] is True, r.text
     _wait_make_hot_ran(mid)
     rec = _wait_status(mid)
     assert rec["status"] == "done", f"make-hot failed: {rec['message']}"
@@ -217,8 +243,10 @@ def test_full_lifecycle_offline(client, monkeypatch):
         "size must be measured + persisted on success"
 
     # 3. MAKE HOT -----------------------------------------------------
+    _wait_runner_settled(mid)
     r = client.post(f"/api/models/{mid}/hot")
     assert r.status_code == 202, r.text
+    assert r.json()["queued"] is True, r.text
     _wait_make_hot_ran(mid)
     rec = _wait_status(mid)
     assert rec["status"] == "done", f"make-hot failed: {rec['message']}"

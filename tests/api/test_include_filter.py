@@ -20,6 +20,7 @@ import huggingface_hub
 
 from hf_ui import config
 from hf_ui import state as state_mod
+from hf_ui.server import runner
 
 REPO = "org/inc"
 SHA = "c" * 40
@@ -66,6 +67,28 @@ def _wait_status(mid, want=("done", "error"), timeout=10):
         time.sleep(0.05)
     raise AssertionError(f"{mid} never reached {want}; "
                          f"last state: {state_mod.store().get(mid)}")
+
+
+def _wait_runner_settled(mid, timeout=10):
+    """Race guard before RE-USING mid as a submit key (CI failure
+    2026-12-06): both the download and the make-hot job are submitted
+    under key=mid (_queue_model_job), and runner.submit() refuses while
+    that key's Future is not done. The job thread persists
+    status=done a few statements BEFORE set_result fires, so a make-hot
+    POST that lands in that window gets 202 {"queued": false, "reason":
+    "job already running"} — the make-hot job silently never runs and
+    _wait_make_hot_ran() times out with done/hot=False. A machine where
+    the 50 ms poll fires early enough (CI under load) hits it; a fast
+    local run may never see it. Waiting for the Future to finish closes
+    the window deterministically; the queued-True assert below turns
+    any residual drop into a loud failure instead of a slow timeout."""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if mid not in runner.running_keys():
+            return
+        time.sleep(0.02)
+    raise AssertionError(f"{mid}: runner still holds an in-flight job "
+                         f"({runner.running_keys()})")
 
 
 def _wait_make_hot_ran(mid, timeout=10):
@@ -126,8 +149,10 @@ def test_include_flows_from_add_route_through_make_hot(client, monkeypatch):
         "the cold snapshot_download must honor the include filter"
 
     # 3. MAKE HOT (queued -> job pool -> make_hot -> fake) -----------
+    _wait_runner_settled(mid)
     r = client.post(f"/api/models/{mid}/hot")
     assert r.status_code == 202, r.text
+    assert r.json()["queued"] is True, r.text
     _wait_make_hot_ran(mid)
     rec = _wait_status(mid)
     assert rec["status"] == "done", f"make-hot failed: {rec['message']}"
@@ -159,8 +184,10 @@ def test_add_without_include_passes_no_allow_patterns(client, monkeypatch):
     assert rec["status"] == "done", f"download failed: {rec['message']}"
     assert state_mod.store().get(mid)["include"] is None
 
+    _wait_runner_settled(mid)
     r = client.post(f"/api/models/{mid}/hot")
     assert r.status_code == 202, r.text
+    assert r.json()["queued"] is True, r.text
     _wait_make_hot_ran(mid)
     rec = _wait_status(mid)
     assert rec["status"] == "done", f"make-hot failed: {rec['message']}"
