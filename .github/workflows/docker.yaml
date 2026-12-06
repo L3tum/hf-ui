@@ -168,15 +168,34 @@ jobs:
       - name: Build image
         run: docker build -t hf-ui:ci .
 
+      # Topology note (why not `-p 127.0.0.1:...` + curl 127.0.0.1): on a
+      # Forgejo act runner the job's steps execute INSIDE the runner's job
+      # container, while `docker run -p` publishes the port on the docker
+      # HOST's interfaces — a different network namespace. Curling
+      # 127.0.0.1:18080 from the job container then hits its own loopback
+      # (connection refused) even though the app is healthy, which is
+      # exactly the observed failure: the step burned all 30 retries, and
+      # the only `GET /api/health 200 OK` in the logs came from the
+      # image's own HEALTHCHECK inside the container.
+      # Fix: publish on 0.0.0.0 and probe BOTH candidates — 127.0.0.1
+      # (host-executed runner) first, then the job container's default
+      # gateway, which for a docker bridge network IS the docker host.
+      # The winning base URL is exported via GITHUB_ENV for the next
+      # step. (The unauthenticated exposure is momentary: CI app instance,
+      # no mounts, container torn down in the Teardown step.)
       - name: Boot container + health probe
         run: |
-          docker run -d --name hfui-ci -p 127.0.0.1:18080:8080 hf-ui:ci
+          docker run -d --name hfui-ci -p 18080:8080 hf-ui:ci
+          PROBE_HOSTS="127.0.0.1 $(ip -4 route show default 2>/dev/null | awk '{print $3; exit}')"
           for i in $(seq 1 30); do
-            if curl -sf http://127.0.0.1:18080/api/health; then
-              echo ""
-              echo "healthy after ${i}s"
-              exit 0
-            fi
+            for h in $PROBE_HOSTS; do
+              [ -z "$h" ] && continue
+              if curl -sf "http://$h:18080/api/health" >/dev/null; then
+                echo "healthy via $h after ${i}s"
+                echo "HFUI_BASE_URL=http://$h:18080" >> "${GITHUB_ENV:-/dev/null}"
+                exit 0
+              fi
+            done
             sleep 1
           done
           docker logs hfui-ci
@@ -184,7 +203,7 @@ jobs:
 
       - name: Functional probe (API serves, open-by-default warning logged)
         run: |
-          curl -sf http://127.0.0.1:18080/api/models | grep -q '"models"'
+          curl -sf "${HFUI_BASE_URL:-http://127.0.0.1:18080}/api/models" | grep -q '"models"'
           docker logs hfui-ci | grep -q "running WITHOUT authentication"
 
       - name: Teardown
