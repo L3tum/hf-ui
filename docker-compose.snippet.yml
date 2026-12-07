@@ -23,10 +23,13 @@ services:
       - /mnt/cold/models:/models
     environment:
       HF_TOKEN: "${HF_TOKEN}"
-      # Arch m5: hf-ui reads $HF_HOME/hub as the cold cache root — set
-      # HF_HOME to the cache root itself (NOT a .cache suffix, which the
-      # app never uses).
-      HF_HOME: /models/huggingface
+      # Cold-cache root: hf-ui defaults to $MODEL_ROOT/huggingface/.cache
+      # (=/models/huggingface/.cache in-container); downloads land under
+      # <root>/hub/models--<org>--<name>/, matching HF's own layout.
+      # Nothing to set for that layout. If your existing HF cache lives
+      # elsewhere, set HF_HOME_COLD to THAT root - an in-container path
+      # (a host path does not exist inside the container and the app
+      # will scan an empty root).
       # --- required if port 8080 is reachable beyond your LAN -------------
       # HTTP Basic auth for the whole API + UI:
       HF_UI_USERNAME: "${HF_UI_USERNAME}"

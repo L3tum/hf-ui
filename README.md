@@ -80,7 +80,13 @@ still adapt yourself:
 - set `HF_UI_USERNAME`/`HF_UI_PASSWORD` if port 8080 is reachable
   beyond your LAN (see Authentication below).
 
-Set `HF_HOME` to your cold-cache root — hf-ui reads `$HF_HOME/hub`.
+No env var needed for the default layout: the cold-cache root defaults to
+`$MODEL_ROOT/huggingface/.cache` and hf-ui reads `<root>/hub` as the HF
+cache (downloads land at `<root>/hub/models--<org>--<name>/`). If your
+cache lives somewhere else, point `HF_HOME_COLD` (or the legacy
+`HF_HOME`) at that root - always the **in-container** path, not the
+host path (a host path points at a directory that does not exist
+inside the container; the symptom is an empty model list).
 
 Then `docker compose up -d hf-ui` and open `http://<host>:8080`.
 
@@ -96,6 +102,22 @@ same credentials on the first API call — `fetch()` does not replay the
 page-load Basic challenge — and keeps them in page memory only: they are
 never written to `localStorage`/`sessionStorage`, and a page reload
 re-prompts.
+
+### Behind a reverse proxy (Caddy / nginx / Authelia)
+
+hf-ui works behind a TLS-terminating reverse proxy with no extra
+configuration. The origin guard on mutating routes trusts
+`X-Forwarded-Host` / `X-Forwarded-Proto` when present - Caddy sets both
+automatically, and the standard nginx proxy snippet sets them too - so
+the UI's `https://hf-ui.example.com` origin validates against the
+public endpoint even though the app itself only sees the internal
+`http://...:8080` hop (without those headers every UI action would be
+rejected as cross-origin). Requests that carry no `X-Forwarded-Host`
+(direct access, curl) are validated against the raw `Host` header as
+before. If the container's port 8080 is itself reachable from beyond
+your LAN, keep `HF_UI_USERNAME`/`HF_UI_PASSWORD` set (above) - a
+client that bypasses the proxy entirely also bypasses this
+validation.
 
 ## Environment variables
 

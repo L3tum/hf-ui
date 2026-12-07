@@ -271,6 +271,9 @@ async def _csrf_origin_middleware(request, call_next):
     request sends a mismatched Origin — reject exactly that case.
     Registered after _auth_middleware -> outermost (runs first): a
     cross-origin mutating request is refused before auth/body logic.
+    When fronted by a TLS-terminating reverse proxy, the expected
+    host:port comes from X-Forwarded-Host/-Proto (the public endpoint)
+    instead of the internal Host header.
     """
     if request.method in ("POST", "DELETE") \
             and request.url.path.startswith("/api/"):
@@ -308,11 +311,38 @@ async def _csrf_origin_middleware(request, call_next):
                     status_code=403,
                     content={"error": "cross-origin mutating request rejected"},
                 )
-            r_port = request.url.port or (
-                443 if request.url.scheme == "https" else 80)
+            # Behind a TLS-terminating reverse proxy the browser's
+            # Origin reflects the PUBLIC origin (https://site.tld:443)
+            # while request.url only reflects the internal hop
+            # (http://127.0.0.1:8080, or Caddy's default upstream Host
+            # rewrite) - a straight comparison 403s legitimate UI
+            # traffic. Proxies advertise the public endpoint via
+            # X-Forwarded-Host/-Proto (Caddy sets both automatically; so
+            # does the standard nginx snippet): when present, compare
+            # the Origin against THOSE. A browser can never forge these
+            # on the cross-origin requests this guard exists to stop:
+            # X-Forwarded-Host is not a CORS-safelisted request header,
+            # so a cross-origin fetch that sets it triggers a preflight
+            # this server never answers and the request never reaches
+            # us. Unproxied requests carry no X-Forwarded-Host and keep
+            # the plain Host comparison.
+            xfh = request.headers.get("x-forwarded-host", "").strip()
+            if xfh:
+                # Multi-proxy chains may comma-separate the value; the
+                # rightmost entry is the one set by the proxy closest
+                # to us (most trusted under append-style chains).
+                p = urlsplit("//" + xfh.rsplit(",", 1)[-1].strip())
+                proto = request.headers.get(
+                    "x-forwarded-proto", "").strip().lower()
+                expected_host = (p.hostname or "").lower()
+                expected_port = p.port or (443 if proto == "https" else 80)
+            else:
+                expected_host = (request.url.hostname or "").lower()
+                expected_port = request.url.port or (
+                    443 if request.url.scheme == "https" else 80)
             if (not o.hostname
-                    or o.hostname.lower() != (request.url.hostname or "").lower()
-                    or o_port != r_port):
+                    or o.hostname.lower() != expected_host
+                    or o_port != expected_port):
                 return JSONResponse(
                     status_code=403,
                     content={"error": "cross-origin mutating request rejected"},

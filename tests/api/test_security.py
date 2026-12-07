@@ -341,6 +341,97 @@ def test_r11_same_origin_control_still_passes_hardened_guard(client):
     assert r.json()["error"] == "model not found"
 
 
+# ------------- proxy-aware origin check (reverse-proxy deployments) -------
+# Behind a TLS-terminating proxy (Caddy/nginx/Authelia) the browser's
+# Origin is the PUBLIC origin (https://site.tld:443) while the app sees
+# the internal hop (Host: 127.0.0.1:8080); Caddy sets X-Forwarded-Host/-
+# Proto automatically. The guard compares Origin against the forwarded
+# public endpoint when those headers are present.
+def test_origin_matches_x_forwarded_host_passes_guard(client):
+    """The user-facing case: Origin = public https origin, X-Forwarded-
+    Host/Proto say the app is served from exactly there -> NOT 403
+    (route-level 202/409 proves the request reached the route)."""
+    rid = _seed_record(client)
+    r = client.post(f"/api/models/{rid}/hot",
+                    headers={"Origin": "https://hf-ui.example.com",
+                             "X-Forwarded-Host": "hf-ui.example.com",
+                             "X-Forwarded-Proto": "https"})
+    assert r.status_code != 403, r.text
+
+
+def test_origin_mismatching_x_forwarded_host_rejected(client):
+    """The proxy path must not loosen the guard: a browser Origin that
+    does not match the public endpoint the proxy reports is still
+    cross-origin -> 403 before the route runs."""
+    r = client.post("/api/models/anything/hot",
+                    headers={"Origin": "https://evil.example",
+                             "X-Forwarded-Host": "hf-ui.example.com",
+                             "X-Forwarded-Proto": "https"})
+    assert r.status_code == 403
+    assert "cross-origin" in r.json()["error"]
+
+
+def test_x_forwarded_host_with_explicit_port(client):
+    """X-Forwarded-Host may carry an explicit public port; Origin's
+    explicit port must match it."""
+    rid = _seed_record(client)
+    r = client.post(f"/api/models/{rid}/hot",
+                    headers={"Origin": "https://hf-ui.example.com:8443",
+                             "X-Forwarded-Host": "hf-ui.example.com:8443",
+                             "X-Forwarded-Proto": "https"})
+    assert r.status_code != 403, r.text
+
+
+def test_x_forwarded_host_port_mismatch_rejected(client):
+    """Origin says 443 but the proxy reports the app is served from
+    :8443 -> the Origin is not where the app is served from -> 403."""
+    r = client.post("/api/models/anything/hot",
+                    headers={"Origin": "https://hf-ui.example.com",
+                             "X-Forwarded-Host": "hf-ui.example.com:8443",
+                             "X-Forwarded-Proto": "https"})
+    assert r.status_code == 403
+
+
+def test_x_forwarded_host_without_proto_defaults_to_http(client):
+    """X-Forwarded-Proto absent (plain-HTTP proxy): implicit port 80
+    applies on the public side - http:// Origin passes, https:// does
+    not (443 != 80)."""
+    rid = _seed_record(client)
+    r = client.post(f"/api/models/{rid}/hot",
+                    headers={"Origin": "http://hf-ui.example.com",
+                             "X-Forwarded-Host": "hf-ui.example.com"})
+    assert r.status_code != 403, r.text
+    r2 = client.post(f"/api/models/{rid}/hot",
+                     headers={"Origin": "https://hf-ui.example.com",
+                              "X-Forwarded-Host": "hf-ui.example.com"})
+    assert r2.status_code == 403, r2.text
+
+
+def test_comma_separated_x_forwarded_host_uses_rightmost(client):
+    """An append-style proxy chain yields 'client-value,proxy-value';
+    the rightmost entry is the one set by the proxy closest to us and
+    is the trusted one (an attacker-injected leftmost entry must not
+    win)."""
+    rid = _seed_record(client)
+    r = client.post(f"/api/models/{rid}/hot",
+                    headers={"Origin": "https://hf-ui.example.com",
+                             "X-Forwarded-Host":
+                             "evil.example,hf-ui.example.com",
+                             "X-Forwarded-Proto": "https"})
+    assert r.status_code != 403, r.text
+
+
+def test_garbage_x_forwarded_host_fails_closed(client):
+    """X-Forwarded-Host that parses to no host (','-only list) cannot
+    match any Origin -> fail closed to the same 403 even when the
+    Origin is otherwise same-origin."""
+    r = client.post("/api/models/anything/hot",
+                    headers={"Origin": "http://testserver",
+                             "X-Forwarded-Host": ","})
+    assert r.status_code == 403, r.text
+    assert r.json() == {"error": "cross-origin mutating request rejected"}
+
+
 # --------------------- R11-TestsM1-sec: auth '401 never 500' except-branch
 def test_auth_middleware_exception_path_yields_401_never_500(monkeypatch):
     """R11-TestsM1-sec: pin the _auth_middleware `except Exception ->
