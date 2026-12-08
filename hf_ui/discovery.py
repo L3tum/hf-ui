@@ -18,7 +18,8 @@ import re
 import time
 
 from . import config
-from .records import ModelRecord
+from . import state as state_mod
+from .records import ModelRecord, record_id_for
 from .sizes import (
     _TTL_MISS,
     _discover_cache,
@@ -27,9 +28,17 @@ from .sizes import (
     _ttl_store,
     record_size,
 )
-from .sources.base import CIVITAI_BASES
-from .sources.huggingface import hf_head_commit, hf_repo_cache_dir, hf_repo_size
-from .util import dir_size
+from .sources import get_source
+from .sources.base import CIVITAI_BASES, REMOTE_LOOKUP_SEM, slugify
+from .sources.civitai import version_files_as_records, version_meta_stamps
+from .sources.huggingface import (
+    hf_head_commit,
+    hf_head_commit_dir,
+    hf_repo_cache_dir,
+    hf_repo_dir_on_disk,
+    hf_repo_size,
+)
+from .util import dir_size, scrub_error
 
 log = logging.getLogger("hf_ui.discovery")
 
@@ -147,6 +156,142 @@ def settle_imported(st, rec: ModelRecord, log_label: str) -> dict:
     st.upsert(rec)
     log.info("imported discovered %s", log_label)
     return st.get(rec["id"])
+
+
+# ---------------------------------------------------------------------------
+# Per-model import core (round-15 F-6: import-all)
+# ---------------------------------------------------------------------------
+
+def import_one(st, source: str, *, repo_id: str | None = None,
+               model_dir: str | None = None) -> tuple[dict | None, str | None]:
+    """Import (track) ONE unmanaged on-disk model without downloading;
+    never raises for an expected precondition.
+
+    The per-model logic POST /api/discovered/import used to carry
+    inline, extracted so the import-all background job
+    (workflows._job_import_all) reuses it verbatim (F-6: multi-model
+    operations run as tracked background jobs, not synchronously on
+    the request path).
+
+    Returns ``(record, None)`` on success — the same persisted record
+    ``settle_imported()`` returns — or ``(None, reason)`` where reason
+    is the byte-identical error text the old inline route used to
+    return (the route now only maps reason -> status code).
+
+    Civitai best-effort fetch (F4): for a Civitai dir this makes the
+    same best-effort remote metadata fetch the route used to make, so
+    the imported record settles AT IMPORT TIME: recording the
+    ``civitai_version_id`` + ``files`` list now keeps the first update
+    check a true comparison — a record without them settles only on its
+    first successful update check (Bugs HIGH-2:
+    CivitaiSource.check_for_updates adopts the latest version as its
+    baseline), and without a recorded ``files`` list its first check
+    flags a false "new version" until that check records the baseline.
+    The fetch runs under the shared REMOTE_LOOKUP_SEM non-blocking
+    acquire — budget exhausted ->
+    ``(None, "too many concurrent imports in flight; retry shortly")``
+    with no record written (the upsert happens after this block, so a
+    budget-exhausted answer has no side effects). A fetch failure keeps
+    the (unresolved) record; it settles on the first successful update
+    check instead.
+    """
+    if source == "huggingface":
+        if not repo_id or "/" not in repo_id:
+            return None, "repo_id 'org/repo' required"
+        # R6-B5: HF repo ids are case-insensitive — canonicalize after
+        # the format check so a client cannot fabricate a case-variant
+        # twin of a tracked repo (record id + cache dir are
+        # case-sensitive).
+        repo_id = repo_id.lower()
+        # Arch m10: verify the repo actually exists in the local cold
+        # cache before tracking it — otherwise a client could fabricate
+        # status="done" records for repos that are not on disk.
+        cache_dir = hf_repo_cache_dir(config.HF_HOME_COLD, repo_id)
+        if not os.path.isdir(cache_dir):
+            # R8-F4: on a case-sensitive FS the on-disk dir keeps the
+            # ORIGINAL case (a download outside hf-ui) — match it the
+            # way _discover() lists it, then track the canonical
+            # (lowercased) id.
+            cache_dir = hf_repo_dir_on_disk(config.HF_HOME_COLD, repo_id)
+            if cache_dir is None:
+                return (None,
+                        f"repo {repo_id} not found in the local HF cache")
+        mid = record_id_for("huggingface", repo_id=repo_id)
+        if st.get(mid):
+            return None, f"model already tracked: {mid}"
+        rec = state_mod.new_record(
+            id=mid, source="huggingface", name=repo_id, repo_id=repo_id,
+            status="done", message="imported (pre-existing model)",
+            # R8-F4: read the refs head from the ACTUAL on-disk dir (the
+            # lowercased path may not exist on a case-sensitive FS).
+            remote_sha=hf_head_commit_dir(cache_dir),
+        )
+        return settle_imported(st, rec, f"HF model: {repo_id}"), None
+    # R8-ArchM1: registry-derived (same rationale as add_model) — the
+    # fetch branch below runs only for sources the registry knows as
+    # Civitai hosts, bounded by REMOTE_LOOKUP_SEM (R6-P4).
+    if source in CIVITAI_BASES:
+        model_dir = (model_dir or "").strip()
+        # C1: model_dir is caller-supplied and later feeds into rmtree
+        # paths, so it must be a single existing directory name directly
+        # under the cold civitai root — no slashes, no "."/"..", must
+        # exist.
+        bad = (not model_dir or "/" in model_dir
+               or model_dir in (".", "..")
+               or not os.path.isdir(os.path.join(config.CIVITAI_DIR_COLD, model_dir)))
+        if bad:
+            return (None, "model_dir must be an existing directory directly "
+                          "under $MODEL_ROOT/civitai")
+        d = os.path.realpath(os.path.join(config.CIVITAI_DIR_COLD, model_dir))
+        if not d.startswith(os.path.realpath(config.CIVITAI_DIR_COLD) + os.sep):
+            return None, "model_dir escapes the civitai root"
+        m = re.match(r"^(\d+)-(.*)$", model_dir)
+        model_id = int(m.group(1)) if m else None
+        # Review Bugs LOW-5: slugify the suffix so the record-id matches
+        # what the add route derives for the same remote model — an
+        # unslugged suffix would track one model twice under two record
+        # ids.
+        slug = slugify(m.group(2) if m else model_dir)
+        mid = record_id_for(source, civitai_model_id=model_id, slug=slug)
+        if st.get(mid):
+            return None, f"model already tracked: {mid}"
+        rec = state_mod.new_record(
+            id=mid, source=source, name=slug,
+            civitai_model_id=model_id, civitai_dir=model_dir,
+            status="done", message="imported (pre-existing model)",
+        )
+        # F4: settle the record — record the remote version + files so
+        # update checks work and no permanent false "new version"
+        # badge. Best-effort: an import must not fail on a network
+        # blip, so a fetch failure keeps the (unresolved) record and
+        # the first successful update check settles it instead.
+        if model_id is not None:
+            # R6-P4 (Security M-3): the metadata fetch is a synchronous
+            # remote call — same non-blocking acquire + 429-class answer
+            # as the add-route resolve. The record upsert happens AFTER
+            # this block, so a budget-exhausted answer has no side
+            # effects.
+            if not REMOTE_LOOKUP_SEM.acquire(blocking=False):
+                return (None,
+                        "too many concurrent imports in flight; retry shortly")
+            try:
+                src = get_source(source)
+                # R8-S2: fetch_model()/latest_version() are the single
+                # public set (the old delegation shells were deleted).
+                model = src.fetch_model(model_id)
+                version = src.latest_version(model)
+                # R6-S1: shared stamp trio + files-record builder.
+                rec.update(version_meta_stamps(model, version))
+                rec["files"] = version_files_as_records(version)
+            except Exception as e:
+                log.warning("%s: remote metadata fetch failed at import "
+                            "(%s); record settles on the first update check",
+                            model_dir, scrub_error(e))
+            finally:
+                # R6-P4: release only what was acquired.
+                REMOTE_LOOKUP_SEM.release()
+        return settle_imported(st, rec, f"Civitai model dir: {model_dir}"), None
+    return None, f"cannot import source: {source}"
 
 
 # ---------------------------------------------------------------------------

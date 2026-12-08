@@ -131,6 +131,11 @@
   .disc-item .nm { flex: 1; font-weight: 600; }
   .disc-item .nm small { display: block; font-weight: 400; color: var(--muted); font-family: var(--mono); font-size: 11px; }
   .disc-empty { color: var(--muted); font-size: 13px; }
+  /* Discovered panel header: .filter-row idiom (flex row, button
+     right-aligned via the flex:1 spacer) but vertically centered —
+     the h2 and the button have different intrinsic heights */
+  .disc-head { display: flex; align-items: center; gap: 8px; margin-bottom: 12px; }
+  .disc-head h2 { margin: 0; }
 
   /* modal */
   .modal-backdrop {
@@ -231,7 +236,11 @@
   </div>
 
   <div class="panel">
-    <h2>Unmanaged on disk (import to track)</h2>
+    <div class="disc-head">
+      <h2>Unmanaged on disk (import to track)</h2>
+      <span style="flex:1"></span>
+      <button class="small primary" id="import-all-btn" disabled>Import all</button>
+    </div>
     <div id="discovered"><span class="disc-empty">none</span></div>
   </div>
 
@@ -639,6 +648,10 @@ function render() {
   $("discovered").innerHTML = disc.length
     ? disc.map(discItemHtml).join("")
     : '<span class="disc-empty">none — every model on disk is tracked</span>';
+  // F-6 import-all: the button is live exactly when there is something
+  // to import (render() runs on every poll, so it self-enables the
+  // moment the panel first populates and self-disables when it empties).
+  $("import-all-btn").disabled = disc.length === 0;
 }
 
 // --------------------------------------------------------------- add model
@@ -851,6 +864,17 @@ async function importDisc(body) {
   else toast(`Imported: ${rb && rb.id}`);
   refresh();
 }
+async function importAll() {
+  // F-6: bodyless POST — the server snapshots discovery and runs the
+  // whole list as the tracked "import-all" background job (each item
+  // through the same per-model import core as the per-row button).
+  const { status, body } = await post("/api/discovered/import-all");
+  if (status === 0) return;   // R8-Archm4: fetch rejected; api() toasted
+  if (status >= 400) toast((body && (body.error || body.detail)) || "import failed", true);
+  else if (body && body.queued === false) toast(body.reason || "nothing to import", true);
+  else toast(`Import queued (${lastData.discovered.length} models)`);
+  refresh();
+}
 
 // --------------------------------------------------------------- wiring
 // R11-BugsL3-UI (Bugs L-3): hide #add-dir when the selected source is
@@ -877,6 +901,7 @@ $("note-save").onclick = saveNote;
 $("note-clear").onclick = clearNote;
 $("note-cancel").onclick = closeNote;
 $("check-all-btn").onclick = checkAll;
+$("import-all-btn").onclick = importAll;
 // Round-14 (script parity): GGUF stable-name symlinks over $MODEL_ROOT/gguf.
 $("normalize-gguf-btn").onclick = async () => {
   const { status, body } = await post("/api/normalize-gguf");

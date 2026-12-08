@@ -1,9 +1,23 @@
 """ModelSource protocol + shared helpers."""
 import os
 import re
+import threading
 from collections.abc import Callable
 
+from .. import config
 from ..records import ModelRecord
+
+# R6-P4 (Security M-3) SHARED remote-lookup budget: caps the in-flight
+# synchronous remote calls an unauthenticated request burst can pin
+# (config.MAX_CONCURRENT_REMOTE_CALLS slots). The object lives here
+# (not in server.py) because its two callers sit in different import
+# hierarchies: server.py's routes (add-model resolve + the
+# discovered-import route) and discovery.import_one() (the per-model
+# import core). discovery.py cannot import server.py (server.py imports
+# discovery for settle_imported), so the semaphore lives in this shared
+# module and server.py keeps a `_REMOTE_SEM` alias to THIS object
+# (existing tests pin `server._REMOTE_SEM`).
+REMOTE_LOOKUP_SEM = threading.Semaphore(config.MAX_CONCURRENT_REMOTE_CALLS)
 
 
 def _is_strictly_inside(path: str, base_dirs) -> bool:

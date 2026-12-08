@@ -43,7 +43,11 @@ LAN.
 - **Discovered models**: models already on disk (cold/hot HF cache
   `models--*` dirs, civitai dirs) but not tracked are listed under
   *Unmanaged on disk* with **Import** — so models downloaded outside hf-ui can
-  be imported and managed without re-downloading.
+  be imported and managed without re-downloading. **Import all** imports the
+  whole list as one tracked background job ("import-all", sequential — the
+  shared remote-lookup budget already caps remote-call concurrency; each item
+  goes through the same per-model import core as the per-row **Import**
+  button).
 - **Delete**: removes cold + hot copies (guarded to `$MODEL_ROOT` /
   `$HOT_MODEL_ROOT`) and the state record.
 - **Normalize GGUF links**: one button creates the stable-name symlinks
@@ -202,6 +206,7 @@ Civitai files live in `$MODEL_ROOT/civitai/<modelId>-<slug>/` (cold) and
 | POST | `/api/models/{id}/check-updates` | check this model now |
 | POST | `/api/models/check-updates` | check all → 202 background job (`{"queued": true}`) |
 | POST | `/api/discovered/import` | track an existing on-disk model without downloading; for Civitai dirs a best-effort remote metadata fetch records version id + files so the update badge settles |
+| POST | `/api/discovered/import-all` | import every unmanaged on-disk model → 202 background job (`{"queued": true}`, or `{"queued": false, "reason": ...}` when nothing is unmanaged / the job is already running) |
 | POST | `/api/normalize-gguf` | create the `model.gguf` / `mmproj.gguf` / `draft.gguf` symlinks in every dir under `$MODEL_ROOT/gguf`; returns the per-dir summary (`{linked, unchanged, skipped, missing, dirs[]}`) |
 
 Notes on the API:

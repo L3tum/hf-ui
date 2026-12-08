@@ -1,0 +1,242 @@
+"""POST /api/discovered/import-all (round-15 F-6): import EVERY
+unmanaged on-disk model as one tracked background job.
+
+Contract: always 202 — {"queued": true} when the "import-all" job was
+started; {"queued": false, "reason": "nothing to import"} when nothing
+is unmanaged; {"queued": false, "reason": "import already running"} on
+runner refusal (the shape mirrors check-all's refusal exactly). The job
+reuses discovery.import_one() per item: expected preconditions count as
+skipped/failed (never raised), an UNEXPECTED core exception is logged
+(message scrubbed) and the loop continues, and the job ends with the
+"import-all done: N imported, M skipped (already tracked), K failed"
+summary line.
+"""
+import logging
+import os
+import threading
+import time
+
+from hf_ui import config, discovery, server, workflows
+from hf_ui import state as state_mod
+from hf_ui.sources.civitai import CivitaiSource
+from hf_ui.sources.huggingface import hf_repo_cache_dir
+
+
+def _seed_hf_cold_cache(repo_id="org/imp"):
+    """Create a minimal on-disk cold HF cache repo (cache-mode layout):
+    models--<repo>/{refs/main, snapshots/<sha>/m.bin}."""
+    sha = "ab" * 20
+    base = os.path.join(config.HF_HOME_COLD, "hub",
+                        "models--" + repo_id.replace("/", "--"))
+    os.makedirs(os.path.join(base, "snapshots", sha), exist_ok=True)
+    os.makedirs(os.path.join(base, "refs"), exist_ok=True)
+    with open(os.path.join(base, "refs", "main"), "w") as f:
+        f.write(sha + "\n")
+    with open(os.path.join(base, "snapshots", sha, "m.bin"), "wb") as f:
+        f.write(b"x" * 16)
+    return base
+
+
+def _seed_civitai_dir(name, nbytes=64):
+    d = os.path.join(config.CIVITAI_DIR_COLD, name)
+    os.makedirs(d, exist_ok=True)
+    with open(os.path.join(d, "w.bin"), "wb") as f:
+        f.write(b"x" * nbytes)
+    return d
+
+
+def _wait_for(desc, fn, deadline_s=10.0, interval_s=0.05):
+    end = time.time() + deadline_s
+    while time.time() < end:
+        if fn():
+            return
+        time.sleep(interval_s)
+    raise AssertionError(f"timed out waiting for: {desc}")
+
+
+def test_import_all_nothing_on_disk_is_not_queued(client):
+    """No unmanaged models on disk -> the job is never started."""
+    r = client.post("/api/discovered/import-all")
+    assert r.status_code == 202, r.text
+    assert r.json() == {"queued": False, "reason": "nothing to import"}
+
+
+def test_import_all_queues_and_imports_hf_and_civitai(client, monkeypatch):
+    """The happy path: HF + Civitai items on disk -> the job imports
+    BOTH through the same per-model core (record shape byte-identical
+    to a single-import), and a second POST afterwards is refused as
+    'nothing to import' (the route's discovery list uses the same
+    tracked-set inputs as GET /api/models)."""
+    _seed_hf_cold_cache("org/all1")
+    _seed_civitai_dir("12345-fake-model")
+    payload = {
+        "id": 12345,
+        "createdAt": "2024-01-01T00:00:00Z",
+        "modelVersions": [
+            {"id": 900, "index": 1, "updatedAt": "2024-01-01T00:00:00Z",
+             "files": [{"name": "v1.bin", "primary": True, "sizeKB": 1.0,
+                        "hashes": {"SHA256": "ab" * 20}}]},
+        ],
+    }
+    monkeypatch.setattr(CivitaiSource, "fetch_model",
+                        lambda self, mid: payload)
+
+    r = client.post("/api/discovered/import-all")
+    assert r.status_code == 202, r.text
+    assert r.json() == {"queued": True}
+
+    def done():
+        data = client.get("/api/models").json()
+        return len(data["models"]) == 2 and not data["discovered"]
+
+    _wait_for("import-all to settle both models", done)
+
+    data = client.get("/api/models").json()
+    by_id = {m["id"]: m for m in data["models"]}
+    hf = by_id["org--all1"]
+    assert hf["status"] == "done"
+    assert hf["message"] == "imported (pre-existing model)"
+    assert hf["remote_sha"] == "ab" * 20
+    civ = by_id["civitai-12345-fake-model"]
+    assert civ["status"] == "done"
+    assert civ["civitai_version_id"] == 900
+    # The list endpoint strips `files` (strip_files=True) — check the
+    # full record for the stamped file list.
+    civ_full = client.get("/api/models/civitai-12345-fake-model").json()
+    assert civ_full["files"] and civ_full["files"][0]["api_name"] == "v1.bin"
+
+    # Nothing left unmanaged -> the second POST is not queued.
+    r2 = client.post("/api/discovered/import-all")
+    assert r2.status_code == 202, r2.text
+    assert r2.json() == {"queued": False, "reason": "nothing to import"}
+
+
+def test_import_all_refused_while_job_holds_key(client):
+    """Runner refusal: with the "import-all" key held by an in-flight
+    job (a sentinel here), repeated POSTs all answer 202 +
+    {"queued": false, "reason": "import already running"} — the shape
+    mirrors check-all's refusal exactly."""
+    _seed_hf_cold_cache("org/r1")
+
+    release = threading.Event()
+
+    def blocker():
+        release.wait(30)
+
+    assert server.runner.submit("import-all", blocker) is True
+    try:
+        for _ in range(2):
+            r = client.post("/api/discovered/import-all")
+            assert r.status_code == 202, r.text
+            assert r.json() == {"queued": False,
+                                "reason": "import already running"}
+    finally:
+        release.set()
+    _wait_for("sentinel job to finish",
+              lambda: "import-all" not in server.runner.running_keys())
+
+
+def test_import_all_one_item_raises_others_still_import(client, monkeypatch,
+                                                        caplog):
+    """Failure isolation: an UNEXPECTED exception from the import core
+    on one item is logged (message scrubbed) and the loop continues —
+    the remaining items still import, the server keeps serving, and the
+    failing item leaves no record behind (it stays discovered)."""
+    _seed_hf_cold_cache("org/fi1")
+    _seed_hf_cold_cache("org/fi2")
+
+    real = discovery.hf_head_commit_dir
+
+    def boom(repo_dir):
+        if os.path.basename(repo_dir).endswith("--fi1"):
+            raise RuntimeError("unexpected core failure secret=LEAKED")
+        return real(repo_dir)
+
+    monkeypatch.setattr(discovery, "hf_head_commit_dir", boom)
+    caplog.set_level(logging.INFO, logger="hf_ui.workflows")
+
+    r = client.post("/api/discovered/import-all")
+    assert r.status_code == 202, r.text
+    assert r.json() == {"queued": True}
+
+    def done():
+        data = client.get("/api/models").json()
+        return (any(m["id"] == "org--fi2" for m in data["models"])
+                and "import-all" not in server.runner.running_keys())
+
+    _wait_for("job to finish despite the fi1 item raising", done)
+
+    data = client.get("/api/models").json()
+    ids = [m["id"] for m in data["models"]]
+    assert "org--fi2" in ids, "the good item must still import"
+    assert "org--fi1" not in ids, "the raising item must leave no record"
+    # ...so fi1 is still unmanaged on disk -> still listed as discovered.
+    assert any(it.get("repo_id") == "org/fi1" for it in data["discovered"])
+    # The server kept serving through the whole job.
+    assert client.get("/api/models").status_code == 200
+
+    assert ("import-all: org/fi1 raised: "
+            "unexpected core failure secret=LEAKED") in caplog.text
+    assert ("import-all done: 1 imported, 0 skipped (already tracked), "
+            "1 failed") in caplog.text
+
+
+def test_import_all_expected_precondition_reason_counts_as_failed(
+        client, monkeypatch, caplog):
+    """An item whose precondition fails AT RUNTIME (the repo vanished
+    between snapshot and run — e.g. another tool cleaned it up) counts
+    as FAILED with its reason logged — it is an expected reason, not an
+    exception, so the warning path (not log.exception) fires."""
+    st = state_mod.store()
+    items = [
+        {"source": "huggingface",
+         "cache_dir": hf_repo_cache_dir(config.HF_HOME_COLD, "org/vanished"),
+         "repo_id": "org/vanished"},
+    ]
+    monkeypatch.setattr(discovery, "discover_untracked",
+                        lambda *a, **kw: list(items))
+    caplog.set_level(logging.INFO, logger="hf_ui.workflows")
+
+    workflows._job_import_all()   # run the job body synchronously
+
+    assert st.get("org--vanished") is None
+    assert ("import-all: org/vanished not imported: "
+            "repo org/vanished not found in the local HF cache") in caplog.text
+    assert ("import-all done: 0 imported, 0 skipped (already tracked), "
+            "1 failed") in caplog.text
+
+
+def test_import_all_job_counts_skipped_already_tracked(client, monkeypatch,
+                                                       caplog):
+    """The SKIPPED counter path: an item that is on disk but already
+    tracked by the time the job's import_one() runs (the race with a
+    concurrent single-import) counts as skipped — its own log line,
+    never a failure."""
+    _seed_hf_cold_cache("org/skip1")
+    _seed_hf_cold_cache("org/ok1")
+    st = state_mod.store()
+    st.upsert(state_mod.new_record(id="org--skip1", name="org/skip1",
+                                   source="huggingface", repo_id="org/skip1",
+                                   status="done"))
+
+    # Deterministic race simulation: the discovery list still carries
+    # org/skip1 even though the record already exists.
+    items = [
+        {"source": "huggingface",
+         "cache_dir": hf_repo_cache_dir(config.HF_HOME_COLD, "org/skip1"),
+         "repo_id": "org/skip1"},
+        {"source": "huggingface",
+         "cache_dir": hf_repo_cache_dir(config.HF_HOME_COLD, "org/ok1"),
+         "repo_id": "org/ok1"},
+    ]
+    monkeypatch.setattr(discovery, "discover_untracked",
+                        lambda *a, **kw: list(items))
+    caplog.set_level(logging.INFO, logger="hf_ui.workflows")
+
+    workflows._job_import_all()   # run the job body synchronously
+
+    assert st.get("org--ok1") is not None
+    assert st.get("org--ok1")["status"] == "done"
+    assert "import-all: org/skip1 already tracked; skipping" in caplog.text
+    assert ("import-all done: 1 imported, 1 skipped (already tracked), "
+            "0 failed") in caplog.text

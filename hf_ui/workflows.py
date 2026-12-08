@@ -12,7 +12,7 @@ import traceback
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 
-from . import config, stats
+from . import config, discovery, stats
 from . import state as state_mod
 from .records import MUTATING_STATUSES
 from .sources import get_source
@@ -345,3 +345,59 @@ def _job_check_all(force: bool = False):
                     log.exception("check-all: a model check raised")
     log.info("check-all done: %d model(s) checked, %d skipped (busy/throttled)",
              checked, skipped)
+
+
+def _job_import_all():
+    """F-6: import-everything runs as a tracked background job —
+    never synchronously on the request path — because each Civitai
+    item can cost up to ~30 s of remote metadata fetches.
+
+    Sequential by design (no nested pool): the shared remote-lookup
+    semaphore (sources.base.REMOTE_LOOKUP_SEM) already caps global
+    remote-call concurrency, so a parallel loop would not buy remote
+    parallelism the budget allows; at LAN scale (a handful of unmanaged
+    dirs) sequential best-effort import is simply the right thing.
+
+    Each item goes through discovery.import_one() — the same core the
+    single-import route uses: expected preconditions (already tracked,
+    not on disk, budget exhausted) are counters, not exceptions. An
+    UNEXPECTED exception from the import core is logged (message
+    scrubbed — exception text may embed secrets) and the loop
+    continues: one bad item must never abort the rest.
+
+    At job start: snapshot the current tracked sets (repo_ids /
+    civitai_dirs / record ids) and take the discovery list from that
+    snapshot — the same inputs GET /api/models uses.
+    """
+    st = state_mod.store()
+    records = st.models(strip_files=True)
+    tracked_repo_ids = {r["repo_id"] for r in records.values()
+                        if r.get("repo_id")}
+    tracked_civitai_dirs = {r["civitai_dir"] for r in records.values()
+                            if r.get("civitai_dir")}
+    tracked_ids = {r["id"] for r in records.values() if r.get("id")}
+    items = discovery.discover_untracked(tracked_repo_ids,
+                                         tracked_civitai_dirs, tracked_ids)
+    imported = skipped = failed = 0
+    for item in items:
+        label = item.get("repo_id") or item.get("model_dir")
+        try:
+            rec, reason = discovery.import_one(
+                st, item["source"],
+                repo_id=item.get("repo_id"), model_dir=item.get("model_dir"))
+            if rec is not None:
+                imported += 1
+            elif reason.startswith("model already tracked:"):
+                # A concurrent single-import between snapshot and this
+                # item: benign.
+                skipped += 1
+                log.info("import-all: %s already tracked; skipping", label)
+            else:
+                failed += 1
+                log.warning("import-all: %s not imported: %s", label, reason)
+        except Exception as e:
+            # util.scrub_error — exception text may embed secrets.
+            failed += 1
+            log.exception("import-all: %s raised: %s", label, scrub_error(e))
+    log.info("import-all done: %d imported, %d skipped (already tracked), %d failed",
+             imported, skipped, failed)
