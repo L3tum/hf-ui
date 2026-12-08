@@ -171,15 +171,24 @@ def test_import_all_one_item_raises_others_still_import(client, monkeypatch,
     """Failure isolation: an UNEXPECTED exception from the import core
     on one item is logged (message scrubbed) and the loop continues —
     the remaining items still import, the server keeps serving, and the
-    failing item leaves no record behind (it stays discovered)."""
+    failing item leaves no record behind (it stays discovered).
+
+    Themed review (Tests Minor-4): the exception message carries a REAL
+    configured secret value so the scrub is actually exercised —
+    'secret=LEAKED' matched no scrub pattern, so a regression that
+    dropped the scrub (or the now-explicit scrubbed traceback) would
+    have gone green."""
     _seed_hf_cold_cache("org/fi1")
     _seed_hf_cold_cache("org/fi2")
+
+    secret = "sekrit-token-123"   # matches the codebase's scrub-pinned value
+    monkeypatch.setattr(config, "CIVITAI_API_KEY", secret)
 
     real = discovery.hf_head_commit_dir
 
     def boom(repo_dir):
         if os.path.basename(repo_dir).endswith("--fi1"):
-            raise RuntimeError("unexpected core failure secret=LEAKED")
+            raise RuntimeError(f"unexpected core failure token={secret}")
         return real(repo_dir)
 
     monkeypatch.setattr(discovery, "hf_head_commit_dir", boom)
@@ -205,8 +214,14 @@ def test_import_all_one_item_raises_others_still_import(client, monkeypatch,
     # The server kept serving through the whole job.
     assert client.get("/api/models").status_code == 200
 
-    assert ("import-all: org/fi1 raised: "
-            "unexpected core failure secret=LEAKED") in caplog.text
+    # The raw traceback tail is what log.exception() used to append
+    # UNSCRUBBED (themed review, Arch Medium-5): the secret value must
+    # be redacted in the logged traceback text, not just the message.
+    assert secret not in caplog.text, "secret leaked into the job log"
+    assert "[REDACTED]" in caplog.text
+    assert "RuntimeError: unexpected core failure token=[REDACTED]" \
+        in caplog.text
+    assert ("import-all: org/fi1 raised:") in caplog.text
     assert ("import-all done: 1 imported, 0 skipped (already tracked), "
             "1 failed") in caplog.text
 

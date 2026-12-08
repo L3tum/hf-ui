@@ -410,8 +410,13 @@ def _job_import_all():
                             label, refusal.reason)
         except Exception as e:
             # util.scrub_error — exception text may embed secrets.
+            # Themed review (Arch Medium-5): log.exception() appends the
+            # RAW traceback (unscrubbed str(e)) after the formatted
+            # message — defeating the scrub. Log the scrubbed traceback
+            # text explicitly instead.
             failed += 1
-            log.exception("import-all: %s raised: %s", label, scrub_error(e))
+            tb = "".join(traceback.format_exception(e))
+            log.error("import-all: %s raised:\n%s", label, scrub_error(tb))
     log.info("import-all done: %d imported, %d skipped (already tracked), "
              "%d failed%s",
              imported, skipped, failed,
