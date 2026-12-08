@@ -25,6 +25,13 @@ log = logging.getLogger("hf_ui.workflows")
 # in server.py — Arch Major 2).
 ERR_MESSAGE_MAX = 500   # state.json `message`/`error` fields
 
+# Themed review (Arch M2 + Tests m2): sleep between the import-all
+# job's in-place retries of a 429 budget-exhausted item. The shared
+# REMOTE_LOOKUP_SEM contention is usually transient (concurrent UI
+# traffic drains its slots within seconds), so one short fixed delay
+# between attempts is enough; tests monkeypatch this to 0.
+IMPORT_RETRY_DELAY_SECONDS = 2
+
 # R8-LintM6: error scrubbing moved to util.scrub_error (was workflows' own
 # underscore-private that server.py imported across the package).
 
@@ -369,7 +376,14 @@ def _job_import_all():
     not on disk, budget exhausted) arrive as ImportRefusal, not
     exceptions, and the refusal's STATUS CODE classifies the counter
     (409 already-tracked = skipped; anything else = failed — themed
-    review, Arch Medium-4: not the reason text). An UNEXPECTED
+    review, Arch Medium-4: not the reason text). A 429 refusal is the
+    one counter-classification exception: the shared REMOTE_LOOKUP_SEM
+    budget saturated by CONCURRENT UI traffic is transient contention,
+    not a permanent failure of the item, so the job retries the same
+    import_one() call in place — up to 2 retries (3 attempts total),
+    sleeping IMPORT_RETRY_DELAY_SECONDS between attempts — and only a
+    429 that PERSISTS through the retries counts as failed (themed
+    review, Arch M2 + Tests m2). An UNEXPECTED
     exception from the import core is logged (message scrubbed —
     exception text may embed secrets) and the loop continues: one bad
     item must never abort the rest.
@@ -392,11 +406,38 @@ def _job_import_all():
                                          sets["ids"])
     imported = skipped = failed = 0
     for item in items:
-        label = item.get("repo_id") or item.get("model_dir")
+        # Themed review (Lint): both .get()s can be absent/None (a
+        # hand-built discovery item) — fall back to "?" so log lines
+        # never read "import-all: None raised".
+        label = item.get("repo_id") or item.get("model_dir") or "?"
         try:
             rec, refusal = discovery.import_one(
                 st, item["source"],
                 repo_id=item.get("repo_id"), model_dir=item.get("model_dir"))
+            # Themed review (Arch M2 + Tests m2 + Perf F1 nuance): a
+            # 429 refusal is the shared REMOTE_LOOKUP_SEM budget
+            # saturated by CONCURRENT UI traffic — transient
+            # contention, not a permanent failure of THIS item — so
+            # the old "everything else = failed" counter labeled
+            # contention permanent. Retry the same import_one() call
+            # in place: up to 2 retries (3 attempts total), sleeping
+            # IMPORT_RETRY_DELAY_SECONDS between attempts so the
+            # concurrent callers can drain their budget slots.
+            # Contention that PERSISTS through the retries is
+            # genuinely worth surfacing -> counts failed below
+            # (the warning-log path, unchanged).
+            retries = 0
+            while rec is None and refusal.status_code == 429 \
+                    and retries < 2:
+                retries += 1
+                log.info("import-all: %s: remote-lookup budget "
+                         "exhausted (429); retry %d/2 in %d s",
+                         label, retries, IMPORT_RETRY_DELAY_SECONDS)
+                time.sleep(IMPORT_RETRY_DELAY_SECONDS)
+                rec, refusal = discovery.import_one(
+                    st, item["source"],
+                    repo_id=item.get("repo_id"),
+                    model_dir=item.get("model_dir"))
             if rec is not None:
                 imported += 1
             elif refusal.status_code == 409:

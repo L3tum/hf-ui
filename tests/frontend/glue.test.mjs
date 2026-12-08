@@ -10,14 +10,23 @@
 // ------------
 // index.html marks the glue layer with the hf-ui:begin-glue /
 // hf-ui:end-glue markers (from `function toast` through the end of
-// `refresh()`). This harness extracts that block together with the
+// `probeAuthStatus()` — the mode probe is glue because it owns the
+// _authMode state). This harness extracts that block together with the
 // pure-helpers block it depends on and evaluates both in ONE
 // `new Function(...)` scope, supplying shims for everything the glue
 // touches at run time:
 //   fetch(path, opts)      -> test-configurable: return a fake
 //                             Response or THROW (the rejection path)
-//   prompt()               -> queued answers (null = cancelled)
-//   document               -> { hidden: false, getElementById }
+//   prompt()               -> queued answers (null = cancelled);
+//                             every call increments state.promptCalls
+//   document               -> { hidden: false, getElementById,
+//                             createElement } (createElement serves
+//                             renderAuthArea()'s Sign in / identity
+//                             elements when a probe resolves)
+//   window                 -> { location: { href } } — the OIDC
+//                             401 branch sets window.location.href;
+//                             the harness reads it back through
+//                             state.windowLocationHref
 //   render()               -> records calls
 //   $(id)                  -> fake element bag (toast text capture)
 //   setTimeout/clearTimeout-> record only (no real timers: refresh's
@@ -51,10 +60,20 @@ assert.ok(
 // parameter, so the harness returns closure getters over the
 // bindings (reading the original object from the test would keep
 // seeing the pre-commit reference).
-// Returns { api, post, refresh, lastData(), lastRenderKey() } plus
-// `state` (observability).
+// Returns { api, post, refresh, probeAuthStatus, lastData(),
+// lastRenderKey() } plus `state` (observability: fetchCalls, toasts,
+// renderCalls, timersScheduled, promptCalls, windowLocationHref).
 function buildHarness({ fetchImpl, promptAnswers = [], lastData, lastRenderKey = null } = {}) {
-  const state = { fetchCalls: [], toasts: [], renderCalls: 0, timersScheduled: [] };
+  const state = { fetchCalls: [], toasts: [], renderCalls: 0,
+                  timersScheduled: [], promptCalls: 0 };
+  // Themed review (Tests M1): the OIDC 401 branch of api() sets
+  // window.location.href = "/api/auth/login" — the harness supplies a
+  // window shim so that branch is executable AND observable instead
+  // of throwing ReferenceError: window is not defined.
+  const windowShim = { location: { href: "" } };
+  Object.defineProperty(state, "windowLocationHref", {
+    get: () => windowShim.location.href,
+  });
   const $ = (id) => {
     if (id === "toast") {
       return {
@@ -63,24 +82,34 @@ function buildHarness({ fetchImpl, promptAnswers = [], lastData, lastRenderKey =
         style: {},
       };
     }
-    return { innerHTML: "", style: {} };
+    // appendChild: renderAuthArea() attaches the Sign in / identity
+    // elements to #auth-area when a probe resolves to oidc mode.
+    return { innerHTML: "", style: {}, appendChild: () => {} };
   };
   const fetch = async (path, opts) => {
     state.fetchCalls.push({ path, opts });
     return fetchImpl(path, opts);
   };
-  const prompt = () => (promptAnswers.length ? promptAnswers.shift() : null);
+  // state.promptCalls counts EVERY prompt() call (username + password
+  // are separate calls) so a pin can assert "the prompt never fired".
+  const prompt = () => {
+    state.promptCalls++;
+    return promptAnswers.length ? promptAnswers.shift() : null;
+  };
   const api = new Function(
-    "fetch", "prompt", "document", "render", "$",
+    "fetch", "prompt", "document", "window", "render", "$",
     "setTimeout", "clearTimeout", "lastData", "lastRenderKey",
     pureBlock + "\n" + glueBlock +
-    "\nreturn { api, post, refresh, "
+    "\nreturn { api, post, refresh, probeAuthStatus, "
     + "get lastData() { return lastData; }, "
     + "get lastRenderKey() { return lastRenderKey; } };",
   )(
     fetch,
     prompt,
-    { hidden: false, getElementById: (id) => $(id) },
+    { hidden: false,
+      getElementById: (id) => $(id),
+      createElement: () => ({ style: {}, appendChild: () => {} }) },
+    windowShim,
     () => { state.renderCalls++; },
     $,
     (fn, ms) => { state.timersScheduled.push(ms); return state.timersScheduled.length; },
@@ -137,9 +166,10 @@ test("glue: healthy 200 poll with models array commits lastData and renders", as
 });
 
 test("glue: 401 auth-required envelope is never committed (R11-M1 through the glue)", async () => {
-  // prompt() cancelled (no answers queued) -> _authGivenUp, no retry;
-  // the 401 envelope {"error": ...} is truthy but must NOT land in
-  // lastData (pre-R11-M1 it did, freezing the UI).
+  // Mode still "pending" (no probe call) -> onUnauthorizedAction
+  // yields "none": no prompt, no retry; the 401 envelope {"error":
+  // ...} is truthy but must NOT land in lastData (pre-R11-M1 it did,
+  // freezing the UI).
   const h = buildHarness({
     lastData: { models: [{ id: "m1" }], discovered: [] },
     fetchImpl: async () => ({ status: 401, json: async () => ({ error: "authentication required" }) }),
@@ -148,7 +178,8 @@ test("glue: 401 auth-required envelope is never committed (R11-M1 through the gl
   assert.deepEqual(h.lastData, { models: [{ id: "m1" }], discovered: [] },
     "the 401 envelope must not be committed to lastData");
   assert.equal(h.state.renderCalls, 0);
-  assert.equal(h.state.fetchCalls.length, 1, "cancelled prompt -> no retry");
+  assert.equal(h.state.fetchCalls.length, 1, "action 'none' -> no retry");
+  assert.equal(h.state.promptCalls, 0, "pending mode -> no prompt either");
 });
 
 test("glue: 200 with non-JSON body -> body null -> never committed", async () => {
@@ -165,13 +196,21 @@ test("glue: 200 with non-JSON body -> body null -> never committed", async () =>
   assert.equal(h.state.renderCalls, 0);
 });
 
-test("glue: 401 -> prompted credentials -> single retry carries Authorization header", async () => {
+test("glue: basic mode 401 -> prompted credentials -> single retry carries Authorization header", async () => {
+  // The probe resolves to mode "basic" FIRST (page load does this in
+  // parallel with the first poll) — only once the mode is known is
+  // the R8-SecF3 Basic prompt flow active for a 401.
   const after = { models: [{ id: "m2" }], discovered: [] };
   let calls = 0;
   const h = buildHarness({
     lastData: { models: [], discovered: [] },
     promptAnswers: ["alice", "s3cret"],
-    fetchImpl: async () => {
+    fetchImpl: async (path) => {
+      if (path === "/api/auth/status") {
+        return { ok: true, status: 200,
+                 json: async () => ({ mode: "basic", authenticated: false,
+                                     user: null }) };
+      }
       calls++;
       if (calls === 1) {
         return { status: 401, json: async () => ({ error: "authentication required" }) };
@@ -179,6 +218,7 @@ test("glue: 401 -> prompted credentials -> single retry carries Authorization he
       return { status: 200, json: async () => after };
     },
   });
+  await h.probeAuthStatus();
   await h.refresh();
   assert.equal(calls, 2, "the failed call must be retried exactly once");
   assert.equal(
@@ -186,4 +226,78 @@ test("glue: 401 -> prompted credentials -> single retry carries Authorization he
     "Basic " + Buffer.from("alice:s3cret").toString("base64"),
     "the retry must carry the in-memory Basic header (R8-SecF3)");
   assert.equal(h.lastData, after, "the retried 200 payload is committed");
+});
+
+// Themed review (Tests M1): the OIDC 401 -> /api/auth/login navigation
+// branch of api() was structurally untestable before the harness had a
+// window shim + an exposed probeAuthStatus() (the branch threw
+// ReferenceError: window is not defined, and _authMode had no way to
+// be set). The documented contract ("OIDC mode NEVER falls back to
+// the Basic prompt") is now pinned end to end: probe -> oidc, then a
+// 401 navigates the full page to the IdP login and NEVER fires
+// window.prompt().
+test("glue: OIDC mode 401 -> full-page navigation to /api/auth/login, prompt NEVER fires", async () => {
+  const h = buildHarness({
+    lastData: { models: [], discovered: [] },
+    fetchImpl: async (path) => {
+      if (path === "/api/auth/status") {
+        return { ok: true, status: 200,
+                 json: async () => ({ mode: "oidc", authenticated: false,
+                                     user: null }) };
+      }
+      return { status: 401, json: async () => ({ error: "authentication required" }) };
+    },
+  });
+  await h.probeAuthStatus();
+  const r = await h.api("/api/models");
+  assert.equal(r.status, 401);
+  assert.equal(r.body, null, "the login branch returns { status, body: null }");
+  assert.equal(h.state.windowLocationHref, "/api/auth/login");
+  assert.equal(h.state.promptCalls, 0,
+    "OIDC mode NEVER falls back to the Basic prompt (documented contract)");
+});
+
+// Themed review (Bugs LOW-2): while the mode probe is unresolved
+// (_authMode === "pending" — the initial value), a 401 must fire
+// NEITHER the Basic prompt NOR the OIDC navigation: in a pure-OIDC
+// deployment the prompt can never succeed (the page-load race runs
+// probeAuthStatus() and refresh() in parallel), and in a basic
+// deployment the prompt simply fires on the next action once the
+// probe resolves milliseconds later. Action "none" returns the
+// response normally, so the 401 envelope IS the body.
+test("glue: pending mode 401 -> no prompt, no navigation, envelope returned normally", async () => {
+  const h = buildHarness({
+    lastData: { models: [], discovered: [] },
+    fetchImpl: async () => ({ status: 401, json: async () => ({ error: "authentication required" }) }),
+  });
+  const r = await h.api("/api/models");   // no probe call: mode stays "pending"
+  assert.equal(r.status, 401);
+  assert.deepEqual(r.body, { error: "authentication required" },
+    "action 'none' falls through to the normal json() path");
+  assert.equal(h.state.promptCalls, 0,
+    "no Basic prompt while the probe is unresolved");
+  assert.equal(h.state.windowLocationHref, "", "no OIDC navigation either");
+});
+
+// Themed review (Bugs LOW-2, fallback half): a probe FAILURE (here:
+// fetch throws) explicitly sets _authMode back to "open" — the
+// documented pre-OIDC fallback — so the Basic prompt flow still works
+// on a Basic-auth deployment whose /api/auth/status probe is broken.
+// "open" is reachable ONLY through those explicit fallbacks now; the
+// initial value is the "pending" sentinel.
+test("glue: probe failure falls back to open mode -> Basic prompt still fires on 401", async () => {
+  const h = buildHarness({
+    lastData: { models: [], discovered: [] },
+    promptAnswers: ["alice", "s3cret"],
+    fetchImpl: async (path) => {
+      if (path === "/api/auth/status") throw new Error("probe down");
+      return { status: 401, json: async () => ({ error: "authentication required" }) };
+    },
+  });
+  await h.probeAuthStatus();   // throws internally -> caught -> "open"
+  const r = await h.api("/api/models");
+  assert.equal(h.state.promptCalls, 2,
+    "open mode (pre-OIDC behavior): username + password prompts fire");
+  assert.equal(r.status, 401, "the single retry (fresh header) is still 401");
+  assert.equal(h.state.windowLocationHref, "", "no navigation in open mode");
 });

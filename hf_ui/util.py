@@ -6,13 +6,25 @@ nothing internal, so this stays import-safe from anywhere (stats,
 sources/...) without circular-import risk. This is why the formerly
 byte-identical `_dir_size` copies and the cross-module private
 reach-ins (`stats._dir_size`, `stats._iso`) live here now (Linting M1
-+ Ponytail D1/N5).
++ Ponytail D1/N5). Leaf-import safety stays true with `public_origin`
+too: its `Request` annotation is imported under TYPE_CHECKING only
+(the function duck-types `request.headers`/`request.url` at runtime),
+so the runtime dependencies remain os/re/datetime/logging + the leaf
+config module.
 """
+import logging
 import os
 import re
 from datetime import datetime, timezone
+from typing import TYPE_CHECKING
+from urllib.parse import urlsplit
 
 from . import config
+
+if TYPE_CHECKING:
+    from starlette.requests import Request
+
+log = logging.getLogger("hf_ui.util")
 
 # S2: canonical "is this a 40-char lowercase git sha" validator. Pre-fix
 # it was defined twice (stats.py + sources/huggingface.py) as
@@ -145,6 +157,68 @@ def scrub_secrets(s: str, secret_values) -> str:
         if secret:
             s = s.replace(secret, "[REDACTED]")
     return s
+
+
+def public_origin(request: "Request") -> tuple[str, str, int | None]:
+    """The request's PUBLIC origin as `(scheme, host, port)` — the
+    single owner (themed review, Arch M1 / Bugs LOW-1) of the
+    X-Forwarded-Proto/Host derivation that `oidc._public_origin`
+    (the login redirect_uri), `oidc._cookie_secure` (the session
+    cookie's Secure flag) and `server._csrf_origin_middleware` (the
+    origin guard's expected side) used to each reimplement — and
+    that had ALREADY DRIFTED (the oidc copies took the rightmost
+    comma entry of a multi-value X-Forwarded-Proto chain while the
+    CSRF middleware read the WHOLE string, so an "http, https"
+    chain normalized to different default ports and 403ed
+    legitimate UI traffic; and an out-of-range X-Forwarded-Host
+    port made urlsplit().port raise ValueError outside any guard ->
+    a 500 on the auth-exempt login route, violating oidc.py's
+    never-a-500-class-crash contract).
+
+    Semantics:
+    - scheme: the RIGHTMOST (proxy-closest) comma entry of
+      X-Forwarded-Proto, lowercased; falls back to request.url.scheme
+      when the header is absent/blank.
+    - host + port: the rightmost comma entry of X-Forwarded-Host,
+      parsed via urlsplit("//" + entry); falls back to
+      request.url.hostname / request.url.port when the header is
+      absent/blank.
+    - A malformed forwarded PORT (out-of-range "evil.com:99999" or
+      non-numeric ":abc") makes urlsplit().port raise ValueError —
+      the forwarded header is UNTRUSTED input, so it is IGNORED with
+      a warning and host+port fall back to the direct request origin
+      instead of crashing (login keeps working; worst case the
+      derived redirect_uri differs from the IdP's registered URI and
+      the IdP rejects it on the normal OIDC error path). The scheme
+      still comes from X-Forwarded-Proto (an independent header).
+
+    `request` is duck-typed (only request.headers.get() and
+    request.url.{scheme,hostname,port} are read), so callers pass a
+    Starlette Request without this leaf importing starlette at
+    runtime."""
+    scheme = ((request.headers.get("x-forwarded-proto") or "")
+              .rsplit(",", 1)[-1].strip().lower()) \
+        or request.url.scheme
+    xfh = (request.headers.get("x-forwarded-host") or "").strip()
+    if xfh:
+        entry = xfh.rsplit(",", 1)[-1].strip()
+        try:
+            p = urlsplit("//" + entry)
+            port = p.port
+        except ValueError:
+            # Malformed forwarded port (untrusted header): ignore the
+            # whole X-Forwarded-Host value and degrade to the direct
+            # request origin rather than crashing (see docstring).
+            log.warning("ignoring malformed X-Forwarded-Host port: %r",
+                        xfh)
+            host = (request.url.hostname or "").lower()
+            port = request.url.port
+        else:
+            host = (p.hostname or "").lower()
+    else:
+        host = (request.url.hostname or "").lower()
+        port = request.url.port
+    return scheme, host, port
 
 
 def scrub_error(msg) -> str:

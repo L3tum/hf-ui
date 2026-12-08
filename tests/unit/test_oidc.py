@@ -558,6 +558,37 @@ class TestRouterLogin:
         assert qs["redirect_uri"] == \
             "https://hf-ui.example.com:8443/api/auth/callback"
 
+    def test_malformed_forwarded_host_port_is_not_a_500(self, net,
+                                                        monkeypatch):
+        # Bugs LOW-1 (themed review): `urlsplit("//evil.com:99999")
+        # .port` raised ValueError OUTSIDE any guard -> a 500 on the
+        # auth-exempt login route (the module's never-a-500-class-
+        # crash contract). The forwarded header is untrusted input:
+        # the malformed port is now ignored with a warning and the
+        # origin falls back to the direct request origin
+        # (TestClient = http://testserver), so login keeps working.
+        _set_oidc_env(monkeypatch)
+        r = _router_client().get(
+            "/api/auth/login",
+            headers={"X-Forwarded-Host": "evil.com:99999"})
+        assert r.status_code == 302, r.text
+        qs = dict(parse_qsl(urlsplit(r.headers["location"]).query))
+        assert qs["redirect_uri"] == \
+            "http://testserver/api/auth/callback"
+
+    def test_non_numeric_forwarded_host_port_is_not_a_500(self, net,
+                                                          monkeypatch):
+        # Same contract for the OTHER urlsplit().port ValueError
+        # class (non-numeric port ":abc").
+        _set_oidc_env(monkeypatch)
+        r = _router_client().get(
+            "/api/auth/login",
+            headers={"X-Forwarded-Host": ":abc"})
+        assert r.status_code == 302, r.text
+        qs = dict(parse_qsl(urlsplit(r.headers["location"]).query))
+        assert qs["redirect_uri"] == \
+            "http://testserver/api/auth/callback"
+
     def test_metadata_failure_502_envelope(self, net, monkeypatch):
         _set_oidc_env(monkeypatch)
 
@@ -848,6 +879,18 @@ class TestMalformedInputs:
     def test_jwk_ec_missing_x_raises_oidcerror(self):
         with pytest.raises(OIDCError, match="malformed"):
             oidc._jwk_to_public_key({"kty": "EC", "kid": "k1", "y": "abc"})
+
+    def test_jwk_ec_missing_crv_raises_oidcerror(self, ec_key):
+        # PyJWT's from_jwk validates the EC entry's `crv` where the old
+        # hand-rolled code silently assumed P-256: a JWK WITHOUT `crv`
+        # is now a clean OIDCError (the InvalidKeyError wrapped at the
+        # source), never a raw exception (themed review). Real EC
+        # keypair coordinates, `crv` field simply absent.
+        ecpub = ec_key.public_key().public_numbers()
+        entry = {"kty": "EC", "kid": "k1",
+                 "x": _b64url(ecpub.x, 32), "y": _b64url(ecpub.y, 32)}
+        with pytest.raises(OIDCError, match="malformed"):
+            oidc._jwk_to_public_key(entry)
 
     def test_jwk_non_dict_entry_raises_oidcerror(self):
         with pytest.raises(OIDCError, match="malformed"):

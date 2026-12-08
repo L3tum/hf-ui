@@ -74,6 +74,11 @@ class JobRunner:
         self._queue.put((fut, fn, args, kwargs))
         return True
 
+    @property
+    def closed(self) -> bool:
+        """Whether shutdown() has run (submit() refuses while True)."""
+        return self._closed
+
     def running_keys(self) -> list[str]:
         """Keys of jobs that have not finished yet (shutdown logging)."""
         with self._lock:

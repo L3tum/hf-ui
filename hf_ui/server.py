@@ -23,7 +23,7 @@ from .sources.base import (
     is_safe_model_path,
     slugify,
 )
-from .util import scrub_error
+from .util import public_origin, scrub_error
 from .workflows import _job_check_all, _job_delete, _job_download, _job_import_all, _job_make_hot
 
 logging.basicConfig(level=logging.INFO,
@@ -95,6 +95,20 @@ if not (config.HF_UI_USERNAME and config.HF_UI_PASSWORD) \
         "HF_UI_PASSWORD (HTTP Basic auth) or HF_UI_OIDC_ISSUER / "
         "HF_UI_OIDC_CLIENT_ID / HF_UI_OIDC_CLIENT_SECRET (OIDC login) in "
         "production. Do not expose the port to untrusted networks."
+    )
+# Security L3 (themed review): a non-https:// OIDC issuer makes the
+# issuer metadata/JWKS fetches — the OIDC TRUST ANCHOR (whoever serves
+# the JWKS decides whose signatures are accepted) — travel over
+# plaintext and MITM-able on the path. Warning, not refusal:
+# consistent with the warning-not-refusal startup style above (a local
+# dev IdP over http may be deliberate).
+if config.oidc_configured() \
+        and not config.HF_UI_OIDC_ISSUER.startswith("https://"):
+    log.warning(
+        "hf-ui OIDC issuer %r is not https://: the issuer metadata/JWKS "
+        "fetches (the OIDC trust anchor) are MITM-able over plaintext. "
+        "Set HF_UI_OIDC_ISSUER to an https:// URL.",
+        config.HF_UI_OIDC_ISSUER,
     )
 
 
@@ -335,20 +349,23 @@ async def _csrf_origin_middleware(request, call_next):
             # this server never answers and the request never reaches
             # us. Unproxied requests carry no X-Forwarded-Host and keep
             # the plain Host comparison.
-            xfh = request.headers.get("x-forwarded-host", "").strip()
-            if xfh:
-                # Multi-proxy chains may comma-separate the value; the
-                # rightmost entry is the one set by the proxy closest
-                # to us (most trusted under append-style chains).
-                p = urlsplit("//" + xfh.rsplit(",", 1)[-1].strip())
-                proto = request.headers.get(
-                    "x-forwarded-proto", "").strip().lower()
-                expected_host = (p.hostname or "").lower()
-                expected_port = p.port or (443 if proto == "https" else 80)
-            else:
-                expected_host = (request.url.hostname or "").lower()
-                expected_port = request.url.port or (
-                    443 if request.url.scheme == "https" else 80)
+            # The expected side is the request's PUBLIC origin via
+            # util.public_origin — the single owner of the
+            # X-Forwarded-Proto/-Host derivation (themed review,
+            # Arch M1 / Bugs LOW-1: the middleware's former copy read
+            # X-Forwarded-Proto WITHOUT the comma-split the oidc
+            # helpers applied, so an "http, https" chain with a
+            # portless X-Forwarded-Host normalized to different ports
+            # (80 vs 443) and 403ed legitimate UI traffic; and an
+            # out-of-range X-Forwarded-Host port raised ValueError
+            # outside any guard -> 500 on a mutating route). A
+            # malformed forwarded port degrades to the direct request
+            # origin inside the helper (warning logged there); the
+            # Origin side above keeps its own fail-closed 403
+            # (R10-S1 / R11-SecL1).
+            scheme, expected_host, forwarded_port = public_origin(request)
+            expected_port = forwarded_port or (
+                443 if scheme == "https" else 80)
             if (not o.hostname
                     or o.hostname.lower() != expected_host
                     or o_port != expected_port):
@@ -912,8 +929,14 @@ def import_all_discovered():
     up to ~30 s of remote fetches each).
 
     202 + ``{"queued": true}`` ALWAYS when the runner accepts the job;
-    the only refusal is the runner's (same shape as check-all's):
-    202 + ``{"queued": false, "reason": "import already running"}``.
+    the only refusal is the runner's (same shape as check-all's), and
+    its reason distinguishes the two refusal causes (themed review,
+    Bugs LOW-3 + Tests m4 — the old single "import already running"
+    string was misleading in the shutdown case, where nothing is
+    running): ``{"queued": false, "reason": "import already running"}``
+    while a previous import-all job still holds the key, or
+    ``{"queued": false, "reason": "server is shutting down"}`` when
+    the runner has been shut down.
 
     Themed review, Perf #2: the route used to compute the FULL
     discovered list on the request path just to answer "nothing to
@@ -928,7 +951,14 @@ def import_all_discovered():
     no-op.
     """
     if not runner.submit("import-all", _job_import_all):
+        # Themed review (Bugs LOW-3 + Tests m4): submit() refuses for
+        # TWO distinct reasons — the "import-all" key held by an
+        # in-flight job, or the runner shut down (server exiting).
+        # Distinct client-facing messages: the old single
+        # "import already running" was misleading in the shutdown case
+        # (nothing is running).
+        reason = ("server is shutting down" if runner.closed
+                  else "import already running")
         return JSONResponse(status_code=202,
-                            content={"queued": False,
-                                     "reason": "import already running"})
+                            content={"queued": False, "reason": reason})
     return {"queued": True}

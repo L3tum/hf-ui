@@ -16,6 +16,7 @@ import logging
 import os
 import re
 import time
+from dataclasses import dataclass
 
 from . import config
 from . import state as state_mod
@@ -43,7 +44,7 @@ from .util import dir_size, scrub_error
 log = logging.getLogger("hf_ui.discovery")
 
 
-def tracked_sets(records: dict) -> dict[str, set]:
+def tracked_sets(records: dict[str, ModelRecord]) -> dict[str, set]:
     """The three tracked-set derivations (record ids, HF repo_ids,
     Civitai model dirs) every discover_untracked() call site feeds
     from the st.models(strip_files=True) view (themed review, Arch
@@ -185,6 +186,7 @@ def settle_imported(st, rec: ModelRecord, log_label: str) -> dict:
 # Per-model import core (round-15 F-6: import-all)
 # ---------------------------------------------------------------------------
 
+@dataclass(frozen=True, slots=True)
 class ImportRefusal:
     """An expected import precondition failure: the human-readable
     reason (byte-identical to the old route error text) + the HTTP
@@ -196,12 +198,16 @@ class ImportRefusal:
     control flow. The code now rides with the reason AT THE SOURCE,
     so renaming a message can never change a status code (and the
     import-all job classifies its skipped/failed counters on the
-    code, not the text)."""
-    __slots__ = ("reason", "status_code")
+    code, not the text).
 
-    def __init__(self, reason: str, status_code: int) -> None:
-        self.reason = reason
-        self.status_code = status_code
+    Themed review (Ponytail S-1): frozen slots dataclass — the hand-rolled
+    __slots__ + __init__ it used to carry is exactly what
+    @dataclass(frozen=True, slots=True) generates for free, and field
+    access (refusal.reason / refusal.status_code) stays byte-identical
+    for the consumers in server.py / workflows.py / tests."""
+
+    reason: str
+    status_code: int
 
 
 def _refuse(reason: str, status_code: int) -> tuple[None, ImportRefusal]:

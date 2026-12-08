@@ -484,11 +484,20 @@ function authNextAction(status, promptsUsed, givenUp) {
 // browser; the callback sets the cookie and 302s back to /). OIDC mode
 // NEVER falls back to the Basic prompt, even when the Basic vars are
 // also configured server-side (the Basic header escape-hatch is for
-// curl/API clients, not the browser). Basic/open modes delegate to
-// authNextAction() — byte-identical "prompt"/"giveup"/"none" behavior.
+// curl/API clients, not the browser). The "pending" sentinel (the
+// initial _authMode value while the probe is still unresolved) also
+// yields "none" — a 401 in that window (page load runs the probe and
+// the first poll IN PARALLEL) must fire neither the prompt NOR the
+// navigation until the mode is actually known (themed review, Bugs
+// LOW-2: in a pure-OIDC deployment the prompt can never succeed;
+// in a basic deployment it simply fires on the next action,
+// milliseconds later, once the probe resolves). Basic/open modes
+// delegate to authNextAction() — byte-identical "prompt"/
+// "giveup"/"none" behavior.
 // Returns one of "none" | "login" | "prompt" | "giveup".
 function onUnauthorizedAction(authMode, status, promptsUsed, givenUp) {
   if (authMode === "oidc" && status === 401) return "login";
+  if (authMode === "pending") return "none";
   return authNextAction(status, promptsUsed, givenUp);
 }
 // What the header's auth area shows, from a /api/auth/status body
@@ -530,14 +539,15 @@ function pollAccepts(resp) {
 /* hf-ui:end-pure-helpers */
 /* hf-ui:begin-glue */
 // The glue layer (api()/refresh()/scheduleRefresh()/toast + the auth
-// state they carry) is marked like the pure-helpers block so the
+// state they carry — incl. probeAuthStatus(), the mode probe that
+// owns _authMode) is marked like the pure-helpers block so the
 // node --test suite can execute it against fetch/window shims
 // (round-13 review, Test M1 / Arch Minor-1: the glue was previously
 // linted but NEVER run — a regression that stopped calling
 // pollAccepts(), or passed the wrong status, kept the suite green).
-// The harness supplies fetch/prompt/document/render/$/timers and
-// passes lastData/lastRenderKey as parameter bindings so the tests
-// can observe the commits.
+// The harness supplies fetch/prompt/document/window/render/$/timers
+// and passes lastData/lastRenderKey as parameter bindings so the
+// tests can observe the commits.
 function toast(msg, isErr) {
   const t = $("toast");
   t.textContent = msg;
@@ -557,9 +567,15 @@ let _authPrompts = 0;
 let _authGivenUp = false;
 let _authBannerShown = false;
 // OIDC wave 2: the auth mode from /api/auth/status ("oidc" | "basic" |
-// "open"); defaults to "open" until the probe answers — open-mode
-// behavior is exactly the pre-OIDC UX, so a failed probe is invisible.
-let _authMode = "open";
+// "open"); starts at the "pending" SENTINEL while the probe is still
+// unresolved — a 401 in that window (page load fires probeAuthStatus()
+// and refresh() in parallel) suppresses BOTH the Basic prompt and the
+// OIDC login navigation (themed review, Bugs LOW-2: the prompt can
+// never succeed in a pure-OIDC deployment, and docs/SECURITY.md says
+// OIDC mode never falls back to it). A probe FAILURE explicitly sets
+// "open" (the documented pre-OIDC fallback — open-mode behavior is
+// exactly the pre-OIDC UX), so a failed probe is still invisible.
+let _authMode = "pending";
 
 async function api(path, opts) {
   // R8-SecF3: merge the in-memory Basic header into a copy of the
@@ -688,7 +704,6 @@ async function refresh() {
     scheduleRefresh();          // L-1: self-rescheduling, adaptive delay
   }
 }
-/* hf-ui:end-glue */
 
 // --------------------------------------------------------------- auth status probe
 // OIDC login UX (wave 2): /api/auth/status is auth-exempt, so the page
@@ -696,9 +711,12 @@ async function refresh() {
 // header's #auth-area gets a Sign in link (anonymous) or the user's
 // identity + a Sign out button (session cookie set); basic/open modes
 // get nothing (basic keeps today's page-load browser prompt, open has
-// no auth UI). Best-effort: a probe failure leaves _authMode at
-// "open", which is exactly the pre-OIDC behavior. Memory-only —
-// nothing auth-related is persisted.
+// no auth UI). Best-effort: _authMode starts at the "pending"
+// sentinel, and a probe failure EXPLICITLY falls back to "open" (the
+// documented pre-OIDC behavior — open-mode UX is exactly the pre-OIDC
+// UX), so a failed probe is still invisible. "open" is reachable only
+// through those explicit fallbacks now, never by default. Memory-only
+// — nothing auth-related is persisted.
 function renderAuthArea(st) {
   const area = $("auth-area");
   const view = authHeaderState(st);
@@ -728,13 +746,21 @@ function renderAuthArea(st) {
 async function probeAuthStatus() {
   try {
     const r = await fetch("/api/auth/status");
-    if (!r.ok) return;
+    if (!r.ok) { _authMode = "open"; return; }
     const st = await r.json();
-    if (!st || typeof st.mode !== "string") return;
+    if (!st || typeof st.mode !== "string") { _authMode = "open"; return; }
     _authMode = st.mode;   // "oidc" | "basic" | "open"
     renderAuthArea(st);
-  } catch { /* best-effort: open-mode behavior stands */ }
+  } catch {
+    // Best-effort: a probe failure (network down, HTTP error, malformed
+    // body) explicitly falls back to open-mode behavior — the
+    // documented pre-OIDC fallback. "open" is reachable ONLY through
+    // these fallback paths now; the initial value is the "pending"
+    // sentinel, which suppresses prompting until the mode is known.
+    _authMode = "open";
+  }
 }
+/* hf-ui:end-glue */
 
 // --------------------------------------------------------------- render
 // R6-T2: srcBadge/nameLink/rowHtml/discItemHtml moved into the
@@ -972,7 +998,11 @@ async function importAll() {
   const { status, body } = await post("/api/discovered/import-all");
   if (status === 0) return;   // R8-Archm4: fetch rejected; api() toasted
   if (status >= 400) toast((body && (body.error || body.detail)) || "import failed", true);
-  else if (body && body.queued === false) toast(body.reason || "nothing to import", true);
+  // Themed review (Ponytail D-1): the old "nothing to import" fallback
+  // is dead — the route queues unconditionally now (an empty list is
+  // the job's business), so the ONLY queued:false reason is a runner
+  // refusal; fall back to something honest if the reason is missing.
+  else if (body && body.queued === false) toast(body.reason || "import rejected", true);
   else toast(`Import queued (${lastData.discovered.length} models)`);
   refresh();
 }

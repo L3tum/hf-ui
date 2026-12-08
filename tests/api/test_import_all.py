@@ -6,13 +6,19 @@ started, which is ALWAYS when the runner accepts it (themed review,
 Perf #2: the route no longer pre-scans the discovered list on the
 request path — an empty list simply queues and the job itself logs
 the no-op summary with the "nothing to import" wording); {"queued":
-false, "reason": "import already running"} on runner refusal (the
-shape mirrors check-all's refusal exactly). The job reuses
+false, "reason": ...} on runner refusal — themed review (Bugs LOW-3 +
+Tests m4): the reason distinguishes the two refusal causes ("import
+already running" while a previous job holds the key; "server is
+shutting down" when the runner has been shut down). The job reuses
 discovery.import_one() per item: expected preconditions arrive as
 ImportRefusal and count as skipped (status 409) / failed (any other
 status code — themed review, Arch Medium-4: the code, not the reason
-text, classifies), an UNEXPECTED core exception is logged (message
-scrubbed) and the loop continues, and the job ends with the
+text, classifies), EXCEPT a 429 (the shared remote-lookup budget
+exhausted by concurrent traffic), which is transient contention and
+gets retried in place up to 2 times (3 attempts total) before it
+counts as failed (themed review, Arch M2 + Tests m2); an UNEXPECTED
+core exception is logged (message scrubbed) and the loop continues,
+and the job ends with the
 "import-all done: N imported, M skipped (already tracked), K failed"
 summary line — suffixed " (nothing to import)" when the discovery
 list was empty.
@@ -287,17 +293,96 @@ def test_import_all_job_counts_skipped_already_tracked(client, monkeypatch,
             "0 failed") in caplog.text
 
 
-def test_import_all_runner_shutdown_refusal_returns_running_message(
+def test_import_all_429_retries_in_place_then_succeeds(client, monkeypatch,
+                                                       caplog):
+    """Themed review (Arch M2 + Tests m2): a 429 refusal is transient
+    contention on the shared REMOTE_LOOKUP_SEM budget (concurrent UI
+    traffic), NOT a permanent failure of the item — the job retries
+    the same import_one() call in place (up to 2 retries / 3 attempts
+    total, sleeping IMPORT_RETRY_DELAY_SECONDS between attempts). Two
+    429s then a success -> the item IS imported and the summary
+    counts it as imported, never failed."""
+    items = [
+        {"source": "huggingface", "cache_dir": "models--org--r429",
+         "repo_id": "org/r429"},
+    ]
+    monkeypatch.setattr(discovery, "discover_untracked",
+                        lambda *a, **kw: list(items))
+    monkeypatch.setattr(workflows, "IMPORT_RETRY_DELAY_SECONDS", 0)
+
+    calls = {"n": 0}
+
+    def flaky_import(st_, source, *, repo_id=None, model_dir=None):
+        calls["n"] += 1
+        if calls["n"] <= 2:
+            return None, discovery.ImportRefusal(
+                "too many concurrent imports in flight; retry shortly",
+                429)
+        return {"id": "org--r429"}, None
+
+    monkeypatch.setattr(discovery, "import_one", flaky_import)
+    caplog.set_level(logging.INFO, logger="hf_ui.workflows")
+
+    workflows._job_import_all()   # run the job body synchronously
+
+    assert calls["n"] == 3, "first attempt + 2 retries, then stop"
+    assert ("import-all: org/r429: remote-lookup budget exhausted "
+            "(429); retry 1/2 in 0 s") in caplog.text
+    assert ("import-all: org/r429: remote-lookup budget exhausted "
+            "(429); retry 2/2 in 0 s") in caplog.text
+    assert ("import-all done: 1 imported, 0 skipped (already tracked), "
+            "0 failed") in caplog.text
+    assert "not imported" not in caplog.text, \
+        "a retried-into-success item leaves no refusal warning"
+
+
+def test_import_all_persistent_429_counts_failed_with_retry_lines(
+        client, monkeypatch, caplog):
+    """The retry budget is BOUNDED: a 429 that persists through all 3
+    attempts (contention that genuinely does not drain) counts as
+    failed — with the two INFO retry lines in between and the
+    existing warning for the final refusal."""
+    items = [
+        {"source": "huggingface", "cache_dir": "models--org--r429p",
+         "repo_id": "org/r429p"},
+    ]
+    monkeypatch.setattr(discovery, "discover_untracked",
+                        lambda *a, **kw: list(items))
+    monkeypatch.setattr(workflows, "IMPORT_RETRY_DELAY_SECONDS", 0)
+
+    calls = {"n": 0}
+
+    def always_429(st_, source, *, repo_id=None, model_dir=None):
+        calls["n"] += 1
+        return None, discovery.ImportRefusal(
+            "too many concurrent imports in flight; retry shortly", 429)
+
+    monkeypatch.setattr(discovery, "import_one", always_429)
+    caplog.set_level(logging.INFO, logger="hf_ui.workflows")
+
+    workflows._job_import_all()   # run the job body synchronously
+
+    assert calls["n"] == 3, "3 attempts total, no further retries"
+    assert caplog.text.count("remote-lookup budget exhausted (429)") == 2
+    assert ("import-all: org/r429p not imported: too many concurrent "
+            "imports in flight; retry shortly") in caplog.text
+    assert ("import-all done: 0 imported, 0 skipped (already tracked), "
+            "1 failed") in caplog.text
+
+
+def test_import_all_runner_shutdown_refusal_returns_shutdown_message(
         client, caplog):
-    """Themed review (test-gap pin): jobs.py's JobRunner.submit() refuses
+    """Themed review (Bugs LOW-3 + Tests m4): JobRunner.submit() refuses
     for TWO distinct reasons — the "import-all" key held by an in-flight
     job, OR the runner being shut down (self._closed -> log line
-    'runner is shut down, rejecting job'). The endpoint maps BOTH to
-    202 + {"queued": false, "reason": "import already running"}; this
-    pin records what POST actually returns in the SHUT-DOWN case —
-    including that the reason string is MISLEADING there (nothing is
-    running). The misleading message is reported in the review batch,
-    not fixed here (server code is off-limits for this test batch)."""
+    'runner is shut down, rejecting job'). The endpoint now answers the
+    SHUT-DOWN case with its own distinct message — "server is shutting
+    down" — instead of the old misleading "import already running"
+    (nothing is running when the runner is closed). The already-running
+    message is pinned by test_import_all_refused_while_job_holds_key.
+    (Supersedes the old pin
+    test_import_all_runner_shutdown_refusal_returns_running_message,
+    which recorded the misleading shared message as behavior.)"""
     _seed_hf_cold_cache("org/shutdown1")
     caplog.set_level(logging.INFO, logger="hf_ui.jobs")
     server.runner.shutdown(wait=False)
@@ -305,7 +390,7 @@ def test_import_all_runner_shutdown_refusal_returns_running_message(
         r = client.post("/api/discovered/import-all")
         assert r.status_code == 202, r.text
         assert r.json() == {"queued": False,
-                            "reason": "import already running"}
+                            "reason": "server is shutting down"}
     finally:
         # Re-open the global runner for the rest of the suite: the next
         # TestClient lifespan cycle would do this anyway (the server's
@@ -313,6 +398,5 @@ def test_import_all_runner_shutdown_refusal_returns_running_message(
         # this test's teardown never leaves the runner shut down.
         server.runner.reset()
     # The refusal came from the _closed branch, not the key-held branch:
-    # the jobs.py log line names it, and the endpoint's "import already
-    # running" reason is what the client actually saw.
+    # the jobs.py log line names it.
     assert "runner is shut down, rejecting job: import-all" in caplog.text

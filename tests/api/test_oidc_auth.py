@@ -266,6 +266,21 @@ class TestOidcAuthGate:
     def test_health_stays_exempt_in_oidc_mode(self, client, oidc_configured):
         assert client.get("/api/health").status_code == 200
 
+    def test_basic_header_does_not_authenticate_in_pure_oidc_mode(
+            self, client, oidc_configured):
+        # Tests m1 (themed review): the Basic escape hatch exists
+        # ONLY when the Basic vars are configured (HF_UI_USERNAME +
+        # HF_UI_PASSWORD both set). In pure-OIDC mode (only the three
+        # HF_UI_OIDC_* vars) a well-formed Authorization: Basic
+        # header — any base64 of anything — must NOT authenticate.
+        # Guards against a future unconditional-header
+        # "improvement".
+        creds = base64.b64encode(b"whatever:it-is").decode()
+        r = client.get("/api/models",
+                       headers={"Authorization": f"Basic {creds}"})
+        assert r.status_code == 401
+        assert r.json() == {"error": "authentication required"}
+
     def test_basic_escape_hatch_when_both_mechanisms_configured(
             self, client, oidc_configured, monkeypatch):
         # curl/API clients keep working alongside OIDC: with BOTH
@@ -533,3 +548,18 @@ class TestStartupWarning:
         proc = self._import_stderr({"HF_UI_OIDC_ISSUER": ISSUER,
                                     "HF_UI_OIDC_CLIENT_ID": CLIENT_ID})
         assert "WITHOUT authentication" in proc.stderr
+
+    def test_non_https_oidc_issuer_warns_at_startup(self):
+        """Security L3 (themed review): a non-https:// OIDC issuer
+        makes the issuer metadata/JWKS fetches — the OIDC trust
+        anchor — MITM-able over plaintext, so startup names that
+        risk (subprocess-import pin, same technique as the siblings).
+        The mechanism IS configured -> the no-auth warning stays
+        suppressed; the issuer warning fires instead."""
+        proc = self._import_stderr({
+            "HF_UI_OIDC_ISSUER": "http://idp.example.com",
+            "HF_UI_OIDC_CLIENT_ID": CLIENT_ID,
+            "HF_UI_OIDC_CLIENT_SECRET": CLIENT_SECRET})
+        assert "WITHOUT authentication" not in proc.stderr
+        assert "not https://" in proc.stderr
+        assert "trust anchor" in proc.stderr

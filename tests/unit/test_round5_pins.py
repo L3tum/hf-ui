@@ -107,9 +107,10 @@ def _main_with_env_and_argv(monkeypatch, env_updates, argv):
 def test_username_only_does_not_lift_open_bind_refusal(monkeypatch,
                                                        capsys):
     """R6-Sec-M1: with ONLY HF_UI_USERNAME set (auth HALF-configured),
-    `--host 0.0.0.0` must still refuse — server.py's _auth_middleware
-    engages Basic auth only when BOTH HF_UI_USERNAME and
-    HF_UI_PASSWORD are set, so a USERNAME-only env serves
+    `--host 0.0.0.0` must still refuse — the auth gate (oidc.
+    auth_middleware; the old server._auth_middleware was deleted when
+    OIDC wired in) engages Basic auth only when BOTH HF_UI_USERNAME
+    and HF_UI_PASSWORD are set, so a USERNAME-only env serves
     UNAUTHENTICATED on all interfaces, exactly the exposure the H-1
     refusal exists to prevent. Pins the real env-read path in
     main() (monkeypatched argv + env + recorder uvicorn.run, which

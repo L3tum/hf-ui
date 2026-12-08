@@ -537,6 +537,21 @@ test("OIDC wave 2: onUnauthorizedAction — basic/open modes delegate to authNex
   assert.equal(onUnauthorizedAction("basic", 401, 2, true), "giveup");
 });
 
+// Themed review (Bugs LOW-2): the "pending" sentinel (the initial
+// _authMode value while the /api/auth/status probe is unresolved —
+// page load runs the probe and the first poll IN PARALLEL) suppresses
+// the 401 action entirely: neither prompt nor navigation, in every
+// prompt/giveup state, until the mode is actually known.
+test("Bugs LOW-2: onUnauthorizedAction — pending sentinel 401 -> 'none' (no prompt, no giveup, no navigation)", () => {
+  assert.equal(onUnauthorizedAction("pending", 401, 0, false), "none");
+  assert.equal(onUnauthorizedAction("pending", 401, 3, false), "none");
+  assert.equal(onUnauthorizedAction("pending", 401, 0, true), "none");
+  assert.equal(onUnauthorizedAction("pending", 401, 2, true), "none");
+  // Non-401s are "none" in pending too (authNextAction's own rule).
+  assert.equal(onUnauthorizedAction("pending", 200, 0, false), "none");
+  assert.equal(onUnauthorizedAction("pending", 0, 0, false), "none");
+});
+
 test("OIDC wave 2: authHeaderState — OIDC authenticated -> identity chip with display name user.name || user.sub", () => {
   assert.deepEqual(
     authHeaderState({ mode: "oidc", authenticated: true,

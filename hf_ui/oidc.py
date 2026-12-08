@@ -39,7 +39,7 @@ import logging
 import secrets
 import threading
 import time
-from urllib.parse import urlencode, urlsplit
+from urllib.parse import urlencode
 
 import anyio
 import jwt
@@ -48,7 +48,7 @@ from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, RedirectResponse
 
 from . import config
-from .util import scrub_error, scrub_secrets
+from .util import public_origin, scrub_error, scrub_secrets
 
 log = logging.getLogger("hf_ui.oidc")
 
@@ -364,32 +364,16 @@ def _consume_state(state: str) -> None:
 # ---------------------------------------------------------------------------
 
 def _public_origin(request: Request) -> str:
-    """The request's PUBLIC origin (scheme://host[:port]) — the same
-    idiom as server._csrf_origin_middleware's proxy path: when
-    X-Forwarded-Host/-Proto are present (TLS-terminating reverse proxy),
-    they name the public endpoint; the internal Host header only names
-    the proxied hop. An implicit default port (80 http / 443 https) is
-    omitted, the way urlsplit reports it."""
-    # Multi-proxy chains comma-separate the value ("https, http" =
-    # outermost ... innermost hops); the rightmost/last entry is the
-    # proxy closest to us — the SAME idiom the X-Forwarded-Host split
-    # below applies. Without it a double-proxied request uses the whole
-    # "https, http" string as the scheme and yields a garbage
-    # redirect_uri (themed review).
-    proto = ((request.headers.get("x-forwarded-proto") or "")
-             .rsplit(",", 1)[-1].strip().lower())
-    xfh = (request.headers.get("x-forwarded-host") or "").strip()
-    if xfh:
-        # Multi-proxy chains comma-separate; the rightmost entry is the
-        # proxy closest to us (server.py's origin guard uses the same
-        # rule).
-        p = urlsplit("//" + xfh.rsplit(",", 1)[-1].strip())
-        host = (p.hostname or "").lower()
-        port = p.port
-    else:
-        host = (request.url.hostname or "").lower()
-        port = request.url.port
-    scheme = proto or request.url.scheme
+    """The request's PUBLIC origin (scheme://host[:port]) — string form
+    of util.public_origin, the single owner of the
+    X-Forwarded-Proto/-Host derivation (themed review, Arch M1 / Bugs
+    LOW-1: the derivation used to live here, in _cookie_secure, and in
+    server._csrf_origin_middleware as three DRIFTED copies). When
+    X-Forwarded-Host/-Proto are present (TLS-terminating reverse
+    proxy) they name the public endpoint; the internal Host header
+    only names the proxied hop. An implicit default port (80 http /
+    443 https) is omitted, the way urlsplit reports it."""
+    scheme, host, port = public_origin(request)
     default_port = 443 if scheme == "https" else 80
     if port is None or port == default_port:
         return f"{scheme}://{host}"
@@ -418,14 +402,14 @@ def _cookie_secure(request: Request) -> bool:
     """True when the request is actually HTTPS — directly
     (request.url.scheme) or via a TLS-terminating proxy advertising
     X-Forwarded-Proto. Setting Secure on a plain-HTTP dev deployment
-    would make the session cookie unsendable. Multi-value
-    comma-separated X-Forwarded-Proto takes the rightmost entry — the
-    same idiom _public_origin applies to that header. (Themed review:
-    the expression was duplicated verbatim in callback() + logout();
-    this helper is now the single owner.)"""
-    proto = (request.headers.get("x-forwarded-proto") or "")
-    return (request.url.scheme == "https"
-            or proto.rsplit(",", 1)[-1].strip().lower() == "https")
+    would make the session cookie unsendable. Consumes util.
+    public_origin's scheme (rightmost comma entry of
+    X-Forwarded-Proto, the same idiom _public_origin applies) —
+    semantics unchanged from the former inline expression. (Themed
+    review: the expression was duplicated verbatim in callback() +
+    logout(); this helper is now the single owner.)"""
+    scheme, _host, _port = public_origin(request)
+    return scheme == "https"
 
 
 # ---------------------------------------------------------------------------
