@@ -61,11 +61,13 @@ const {
   pickPollIntervalMs, filterModels, buildDeleteItems,
   POLL_ACTIVE_MS, POLL_IDLE_MS,
   AUTH_MAX_PROMPTS, authNextAction, buildBasicAuthHeader,
+  onUnauthorizedAction, authHeaderState,
   pollAccepts,
 } = new Function(
   block + "\nreturn { esc, humanSize, fmtDate, srcBadge, nameLink, rowHtml, discItemHtml, noteHtml, "
         + "pickPollIntervalMs, filterModels, buildDeleteItems, POLL_ACTIVE_MS, POLL_IDLE_MS, "
-        + "AUTH_MAX_PROMPTS, authNextAction, buildBasicAuthHeader, pollAccepts };",
+        + "AUTH_MAX_PROMPTS, authNextAction, buildBasicAuthHeader, "
+        + "onUnauthorizedAction, authHeaderState, pollAccepts };",
 )();
 
 // ---------------------------------------------------------------- esc()
@@ -502,6 +504,85 @@ test("R8-SecF3: buildBasicAuthHeader('', '') === 'Basic ' + btoa(':') (degenerat
 
 test("R8-SecF3: buildBasicAuthHeader('bad', 'pw€') === null (€ is U+20AC, outside Latin-1 -> btoa throws)", () => {
   assert.equal(buildBasicAuthHeader("bad", "pw€"), null);
+});
+
+// --------------------------------------------------------------- OIDC wave 2
+// OIDC login UX (wave 2): the server gains /api/auth/status (the
+// auth-exempt mode probe), a full-page IdP login flow, and a session
+// cookie. The two new pure decision points live in the marked block:
+// onUnauthorizedAction() decides what the page does with a response
+// given the probed auth mode (OIDC -> full-page login navigation,
+// never a Basic prompt; basic/open -> the R8-SecF3 prompt/giveup flow
+// delegated to authNextAction()); authHeaderState() decides what the
+// header's auth area shows (identity chip / Sign in link / nothing).
+
+test("OIDC wave 2: onUnauthorizedAction — non-401 is 'none' in every mode", () => {
+  assert.equal(onUnauthorizedAction("oidc", 200, 0, false), "none");
+  assert.equal(onUnauthorizedAction("oidc", 0, 0, false), "none");
+  assert.equal(onUnauthorizedAction("basic", 200, 0, false), "none");
+  assert.equal(onUnauthorizedAction("open", 500, 0, false), "none");
+});
+
+test("OIDC wave 2: onUnauthorizedAction — OIDC mode 401 -> 'login' (never the Basic prompt, even when given up or budget exhausted)", () => {
+  assert.equal(onUnauthorizedAction("oidc", 401, 0, false), "login");
+  assert.equal(onUnauthorizedAction("oidc", 401, 3, false), "login");
+  assert.equal(onUnauthorizedAction("oidc", 401, 0, true), "login");
+});
+
+test("OIDC wave 2: onUnauthorizedAction — basic/open modes delegate to authNextAction byte-for-byte", () => {
+  assert.equal(onUnauthorizedAction("basic", 401, 0, false), "prompt");
+  assert.equal(onUnauthorizedAction("open", 401, 0, false), "prompt");
+  assert.equal(onUnauthorizedAction("basic", 401, 3, false), "giveup");
+  assert.equal(onUnauthorizedAction("open", 401, 0, true), "giveup");
+  assert.equal(onUnauthorizedAction("basic", 401, 2, true), "giveup");
+});
+
+test("OIDC wave 2: authHeaderState — OIDC authenticated -> identity chip with display name user.name || user.sub", () => {
+  assert.deepEqual(
+    authHeaderState({ mode: "oidc", authenticated: true,
+                     user: { sub: "u-1", name: "Alice", email: "a@b" } }),
+    { kind: "identity", name: "Alice" },
+  );
+  // name missing/empty -> fall back to sub.
+  assert.deepEqual(
+    authHeaderState({ mode: "oidc", authenticated: true,
+                     user: { sub: "u-1", name: "", email: "a@b" } }),
+    { kind: "identity", name: "u-1" },
+  );
+  assert.deepEqual(
+    authHeaderState({ mode: "oidc", authenticated: true,
+                     user: { sub: "u-1", email: "a@b" } }),
+    { kind: "identity", name: "u-1" },
+  );
+});
+
+test("OIDC wave 2: authHeaderState — OIDC anonymous -> 'signin' (the header's Sign in link)", () => {
+  assert.deepEqual(
+    authHeaderState({ mode: "oidc", authenticated: false, user: null }),
+    { kind: "signin" },
+  );
+});
+
+test("OIDC wave 2: authHeaderState — authenticated but no usable user -> defensive 'signin' (never a blank identity chip)", () => {
+  assert.deepEqual(
+    authHeaderState({ mode: "oidc", authenticated: true, user: null }),
+    { kind: "signin" },
+  );
+  assert.deepEqual(
+    authHeaderState({ mode: "oidc", authenticated: true,
+                     user: { sub: "", name: "" } }),
+    { kind: "signin" },
+  );
+});
+
+test("OIDC wave 2: authHeaderState — basic/open modes -> 'none' (no auth UI at all)", () => {
+  assert.deepEqual(authHeaderState({ mode: "basic", authenticated: false, user: null }), { kind: "none" });
+  assert.deepEqual(authHeaderState({ mode: "open", authenticated: false, user: null }), { kind: "none" });
+});
+
+test("OIDC wave 2: authHeaderState — null/missing status body -> 'none' (probe never answered)", () => {
+  assert.deepEqual(authHeaderState(null), { kind: "none" });
+  assert.deepEqual(authHeaderState({}), { kind: "none" });
 });
 
 // --------------------------------------------------------------- R11-M1

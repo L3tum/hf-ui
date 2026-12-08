@@ -83,13 +83,18 @@ def test_middleware_registration_order_is_pinned():
     order.) A future middleware registered between auth and body-size
     — or a re-ordering of these three — would silently change which
     error an unauthenticated oversized cross-origin request sees
-    (401-vs-413 vs 403). Pin the order."""
+    (401-vs-413 vs 403). Pin the order.
+
+    OIDC wave 2: the auth gate moved to hf_ui/oidc.py (single owner;
+    server.py now registers oidc.auth_middleware in the same slot —
+    the dispatch function's __name__ is therefore "auth_middleware",
+    ununderscored, since it lives in the oidc module now)."""
     from hf_ui.server import app
 
     names = [m.kwargs.get("dispatch").__name__
              for m in app.user_middleware
              if m.kwargs.get("dispatch") is not None]
-    assert names == ["_csrf_origin_middleware", "_auth_middleware",
+    assert names == ["_csrf_origin_middleware", "auth_middleware",
                      "_body_size_middleware"], \
         f"middleware execution order changed: {names}"
 

@@ -6,12 +6,18 @@ accepted by design; everything else was hardened.
 ## Accepted by design
 
 - **Unauthenticated API + host port 8080 + no TLS (M-4).** With
-  `HF_UI_USERNAME` / `HF_UI_PASSWORD` unset the app runs **open by
-  default** — documented policy. Set both before exposing 8080 beyond the
-  LAN. Basic-auth comparison is constant-time and the middleware covers
-  every route except `/api/health` (auth-exempt on purpose: it exposes
-  nothing sensitive, so credential-less probes — Dockerfile
-  `HEALTHCHECK`, orchestrators — read a healthy app as up).
+  neither `HF_UI_USERNAME` / `HF_UI_PASSWORD` set **nor** the OIDC
+  triple (`HF_UI_OIDC_ISSUER` + `HF_UI_OIDC_CLIENT_ID` +
+  `HF_UI_OIDC_CLIENT_SECRET`) configured, the app runs **open by
+  default** — documented policy. Configure Basic auth or OIDC before
+  exposing 8080 beyond the LAN. In Basic mode the auth comparison is
+  constant-time and the middleware covers every route except
+  `/api/health` (auth-exempt on purpose: it exposes nothing
+  sensitive, so credential-less probes — Dockerfile `HEALTHCHECK`,
+  orchestrators — read a healthy app as up). In OIDC mode the
+  `/api/auth/*` routes are exempt by design (the mode probe / the
+  pre-authentication login flow / the deliberate no-auth logout —
+  see “OIDC login” below).
 - **No rate limiting / unbounded job queue (L-5).** In open mode a hostile
   client can queue downloads until the disk fills. LAN-only use
   mitigates this; do not publish 8080 without auth.
@@ -179,12 +185,12 @@ accepted by design; everything else was hardened.
 - **Non-loopback bind refusal in open mode (Security H-1).** A direct
   run (`python -m hf_ui --host ...`) refuses a non-loopback bind
   (anything other than `127.0.0.1` / `localhost` / `::1`) with exit
-  code 2 when `HF_UI_USERNAME` / `HF_UI_PASSWORD` are unset — open
-  mode on a LAN interface would serve unauthenticated model downloads
-  on the network — unless `HF_UI_ALLOW_OPEN_BIND=1` is set explicitly.
-  The Docker entrypoint is unaffected: the container binds `0.0.0.0`
-  internally, and host-side port mapping is the exposure control (see
-  README).
+  code 2 when NEITHER mechanism is configured (no Basic vars AND no
+  OIDC vars) — open mode on a LAN interface would serve
+  unauthenticated model downloads on the network — unless
+  `HF_UI_ALLOW_OPEN_BIND=1` is set explicitly. The Docker entrypoint
+  is unaffected: the container binds `0.0.0.0` internally, and
+  host-side port mapping is the exposure control (see README).
 
 - **Cross-origin mutation (CSRF) in open mode (R8-SecF1).** Body-less
   POSTs to the mutating routes (`/hot`, `/unhot`, `/update`,
@@ -199,7 +205,85 @@ accepted by design; everything else was hardened.
   body POSTs (add/import) and `DELETE` additionally require a
   preflight the server never answers (no `Access-Control-Allow-*`
   headers), so the guard is the decisive layer only for the body-less
-  routes — but it covers them all. Auth mode was already immune
+  routes — but it covers them all, including `POST /api/auth/logout`.
+
+## OIDC login (session security)
+
+When `HF_UI_OIDC_ISSUER` + `HF_UI_OIDC_CLIENT_ID` +
+`HF_UI_OIDC_CLIENT_SECRET` are ALL set (all-or-nothing), the auth gate
+switches from HTTP Basic to the OIDC session cookie. The design is in
+`hf_ui/oidc.py` (unit-pinned by `tests/unit/test_oidc.py`; the
+wiring-level mode matrix by `tests/api/test_oidc_auth.py`).
+
+- **Session cookie.** `hfui_oidc_token` carries the RAW id_token — the
+  IdP's signature is the trust anchor, so there is no second session
+  secret to manage or rotate, and session lifetime == token lifetime.
+  Attributes: `HttpOnly=True` (page JS cannot read it — the
+  client-side esc() XSS model above stays effective), `SameSite=Lax`
+  (the cookie is not sent on cross-site sub-requests — the standard
+  first line against cookie-based CSRF), `Path=/`, `Max-Age` = the
+  token's remaining lifetime at set time (the cookie dies with the
+  token), and `Secure` set ONLY when the request actually arrives over
+  HTTPS (direct, or via a TLS-terminating proxy advertising
+  `X-Forwarded-Proto`) — deliberately absent on a plain-HTTP LAN
+  deployment, where a `Secure` cookie would never be sent back.
+- **Per-request verification.** Every non-exempt request verifies the
+  cookie's id_token against the issuer's JWKS (RS256/ES256; signature
+  + `exp` + `aud` == client_id + `iss` == issuer). The issuer metadata
+  (1 h) and JWKS (15 min) are TTL-cached in-process, so key rotation
+  is picked up within the quarter-hour without per-request network
+  calls. An invalid/expired/unknown-kid token is a clean 401, never a
+  500-class crash, and the user object surfaced by
+  `GET /api/auth/status` is built exclusively from a VERIFIED
+  id_token (missing claims -> null fields).
+- **Authorization-code flow.** `GET /api/auth/login` mints a
+  256-bit cryptographically random `state` (`secrets.token_urlsafe`),
+  stored single-use for 10 minutes; the callback validates + consumes
+  it BEFORE the code exchange (an un-minted or replayed `state` is a
+  400 that never reaches the token endpoint — the standard
+  CSRF protection of the authorization-code flow). The code exchange
+  sends `client_secret` server-side to the IdP only; the secret never
+  appears in any response or header, and it is added to the
+  secret-scrub pass (HP-1) alongside `CIVITAI_API_KEY` / `HF_TOKEN`.
+- **Logout.** `POST /api/auth/logout` deletes the cookie (Max-Age=0)
+  and is deliberately unauthenticated: logging out a session that is
+  already invalid is harmless, and the worst case of a cross-origin
+  forced logout is making the victim log in again (no data access). The
+  CSRF origin guard covers the route as defense in depth. Accepted
+  trade-off (single-process LAN model): logout does not revoke the
+  id_token at the IdP — a stolen cookie stays valid until the token's
+  `exp`. Configure the IdP's ID-token lifetime accordingly (that is
+  the whole session lifetime; short-lived tokens are the stronger
+  posture). hf-ui deliberately holds no other session state.
+- **Basic escape hatch.** When the Basic vars are ALSO set, a matching
+  `Authorization: Basic` header authenticates requests alongside the
+  cookie (curl/API clients keep working). The browser UI never uses
+  this path in OIDC mode — a 401 sends it to the IdP flow, not a
+  Basic prompt. The comparison is constant-time
+  (`hmac.compare_digest`) and any malformed / non-ASCII Authorization
+  value yields a clean 401, never a 500 (Security L-3, the
+  exception-path branch is pinned by
+  `tests/api/test_security.py::test_auth_middleware_exception_path_yields_401_never_500`).
+- **Known limitations (accepted).** Any authenticated user is
+  treated as **admin** — hf-ui performs no role/claim checking on the
+  id_token, so anyone the IdP lets through has full control; restrict
+  the IdP realm/application accordingly. The OIDC `nonce` parameter is
+  **not** verified (there is no client-side expectation to bind) —
+  the authorization-flow CSRF protection is the single-use 10-minute
+  `state` plus the `aud` == client_id / `iss` == issuer checks on the
+  exchanged id_token, which is the standard mitigation when the
+  relying party has no persistent per-user session state to bind a
+  nonce to.
+- **`GET /` entry redirect.** In OIDC mode an unauthenticated browser
+  hitting `/` gets a 302 to `/api/auth/login` (the middleware passes
+  exactly that path through to the route, which performs the same
+  verification); every other unauthenticated API path gets 401 +
+  `WWW-Authenticate: Bearer realm="hf-ui"`.
+- **Single-process assumption.** The `state` store and the
+  metadata/JWKS caches are in-process (module-level dict + lock, the
+  same treatment as every other hf-ui cache — no file locks), so the
+  documented one-instance-per-`STATE_FILE` assumption applies to them
+  as well. Auth mode was already immune
   (cross-origin JS cannot attach `Authorization: Basic`). Behind a
   TLS-terminating or port-translating reverse proxy the guard compares
   the `Origin` header's host:port against the request's `Host` header —

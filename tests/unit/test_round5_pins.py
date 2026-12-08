@@ -154,6 +154,48 @@ def test_both_auth_vars_set_lets_open_bind_through(monkeypatch):
     assert call["host"] == "0.0.0.0"
 
 
+def test_oidc_configured_lifts_open_bind_refusal(monkeypatch):
+    """OIDC wave 2 (Security H-1 update): the refusal now applies only
+    when NEITHER mechanism is configured. With all three HF_UI_OIDC_*
+    vars set (config.oidc_configured() reads config's module
+    constants — captured at import time, so they are monkeypatched
+    here, not the process env), `--host 0.0.0.0` must NOT refuse:
+    auth is configured (via OIDC), so uvicorn.run IS called."""
+    from hf_ui import config as cfg
+    monkeypatch.setattr(cfg, "HF_UI_OIDC_ISSUER",
+                        "https://idp.example.com")
+    monkeypatch.setattr(cfg, "HF_UI_OIDC_CLIENT_ID", "hf-ui")
+    monkeypatch.setattr(cfg, "HF_UI_OIDC_CLIENT_SECRET", "shh")
+    code, call = _main_with_env_and_argv(
+        monkeypatch,
+        {"HF_UI_USERNAME": None, "HF_UI_PASSWORD": None,
+         "HF_UI_ALLOW_OPEN_BIND": None},
+        ["--host", "0.0.0.0"])
+    assert code is None, "OIDC configured -> no refusal"
+    assert call is not None, "uvicorn.run must be called"
+    assert call["host"] == "0.0.0.0"
+
+
+def test_half_configured_oidc_does_not_lift_refusal(monkeypatch, capsys):
+    """OIDC wave 2 (mirror pin): TWO of the three HF_UI_OIDC_* vars is
+    the same half-configured state as USERNAME-only Basic — the
+    all-or-nothing convention means auth is NOT configured, so
+    `--host 0.0.0.0` must still refuse (exit 2)."""
+    from hf_ui import config as cfg
+    monkeypatch.setattr(cfg, "HF_UI_OIDC_ISSUER",
+                        "https://idp.example.com")
+    monkeypatch.setattr(cfg, "HF_UI_OIDC_CLIENT_ID", "hf-ui")
+    # CLIENT_SECRET stays unset ("" in the test-process default).
+    code, call = _main_with_env_and_argv(
+        monkeypatch,
+        {"HF_UI_USERNAME": None, "HF_UI_PASSWORD": None,
+         "HF_UI_ALLOW_OPEN_BIND": None},
+        ["--host", "0.0.0.0"])
+    assert code == 2, "OIDC secret missing must still be refused"
+    assert call is None, "uvicorn.run must never be reached"
+    assert "Security H-1" in capsys.readouterr().err
+
+
 def test_empty_hf_ui_port_env_falls_back_to_8080(monkeypatch):
     """R6-Lint-2: HF_UI_PORT="" (set-but-empty, classic compose
     footgun) must resolve to the default 8080 instead of crashing

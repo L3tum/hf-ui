@@ -37,6 +37,18 @@
   }
   header h1 .dot { color: var(--accent); }
   header .sub { color: var(--muted); font-size: 13px; }
+  /* OIDC login UX (wave 2): the auth area at the right end of the
+     header — a Sign in link when anonymous, identity + Sign out when
+     the session cookie verifies. Empty in basic/open modes. */
+  header .spacer { flex: 1; }
+  #auth-area { display: inline-flex; align-items: center; gap: 8px; }
+  .auth-user { color: var(--muted); font-size: 12px; }
+  .auth-signin {
+    color: var(--blue); font-size: 12px; font-weight: 600;
+    padding: 3px 10px; border: 1px solid var(--border); border-radius: 6px;
+    text-decoration: none;
+  }
+  .auth-signin:hover { background: var(--panel2); }
   main { max-width: 1280px; margin: 0 auto; padding: 20px 24px 60px; }
 
   .panel {
@@ -185,6 +197,8 @@
 <header>
   <h1>hf<span class="dot">-</span>ui</h1>
   <span class="sub">model download manager &mdash; Hugging Face + Civitai</span>
+  <span class="spacer"></span>
+  <span id="auth-area"></span>
 </header>
 
 <!-- R8-SecF3: persistent banner, shown exactly once when the auth-mode
@@ -463,6 +477,34 @@ function authNextAction(status, promptsUsed, givenUp) {
   if (givenUp || promptsUsed >= AUTH_MAX_PROMPTS) return "giveup";
   return "prompt";
 }
+// OIDC login UX (wave 2): what the page does with an API response when
+// the /api/auth/status probe said mode === "oidc". A 401 in OIDC mode
+// means the session cookie is missing/expired -> navigate to
+// /api/auth/login (the full-page IdP flow — the server 302s the
+// browser; the callback sets the cookie and 302s back to /). OIDC mode
+// NEVER falls back to the Basic prompt, even when the Basic vars are
+// also configured server-side (the Basic header escape-hatch is for
+// curl/API clients, not the browser). Basic/open modes delegate to
+// authNextAction() — byte-identical "prompt"/"giveup"/"none" behavior.
+// Returns one of "none" | "login" | "prompt" | "giveup".
+function onUnauthorizedAction(authMode, status, promptsUsed, givenUp) {
+  if (authMode === "oidc" && status === 401) return "login";
+  return authNextAction(status, promptsUsed, givenUp);
+}
+// What the header's auth area shows, from a /api/auth/status body
+// ({mode, authenticated, user}): OIDC authenticated -> identity chip
+// (display name = user.name || user.sub); OIDC anonymous -> a Sign in
+// link; basic/open modes -> nothing (basic keeps the page-load browser
+// prompt, open has no auth UI at all). Returns {kind} with kind in
+// "none" | "identity" (with .name) | "signin".
+function authHeaderState(status) {
+  if (!status || status.mode !== "oidc") return { kind: "none" };
+  const u = status.user;
+  if (status.authenticated && u && (u.name || u.sub)) {
+    return { kind: "identity", name: u.name || u.sub };
+  }
+  return { kind: "signin" };
+}
 // HTTP Basic header from credentials; null when btoa() rejects the
 // characters (btoa throws on non-Latin1, e.g. emoji).
 function buildBasicAuthHeader(user, pass) {
@@ -514,6 +556,10 @@ let _authHeader = null;
 let _authPrompts = 0;
 let _authGivenUp = false;
 let _authBannerShown = false;
+// OIDC wave 2: the auth mode from /api/auth/status ("oidc" | "basic" |
+// "open"); defaults to "open" until the probe answers — open-mode
+// behavior is exactly the pre-OIDC UX, so a failed probe is invisible.
+let _authMode = "open";
 
 async function api(path, opts) {
   // R8-SecF3: merge the in-memory Basic header into a copy of the
@@ -537,7 +583,16 @@ async function api(path, opts) {
   // R8-SecF3: first HTTP 401 -> prompt once, retry this call once with
   // the fresh header; budget exhausted / cancelled -> persistent banner.
   // Unreachable in open mode (no 401s), so open mode never prompts.
-  const action = authNextAction(r.status, _authPrompts, _authGivenUp);
+  // OIDC wave 2: the decision is mode-aware (onUnauthorizedAction) —
+  // OIDC -> full-page navigation to the IdP login (never a Basic
+  // prompt); basic/open -> the flow above, byte-identical.
+  const action = onUnauthorizedAction(_authMode, r.status, _authPrompts, _authGivenUp);
+  if (action === "login") {
+    // The session cookie is missing/expired. /api/auth/login 302s to
+    // the IdP; its callback sets the cookie and 302s back to /.
+    window.location.href = "/api/auth/login";
+    return { status: r.status, body: null };
+  }
   if (action === "prompt") {
     _authPrompts++;
     const u = prompt("hf-ui username:");
@@ -634,6 +689,52 @@ async function refresh() {
   }
 }
 /* hf-ui:end-glue */
+
+// --------------------------------------------------------------- auth status probe
+// OIDC login UX (wave 2): /api/auth/status is auth-exempt, so the page
+// learns the auth mode even while anonymous. In OIDC mode the
+// header's #auth-area gets a Sign in link (anonymous) or the user's
+// identity + a Sign out button (session cookie set); basic/open modes
+// get nothing (basic keeps today's page-load browser prompt, open has
+// no auth UI). Best-effort: a probe failure leaves _authMode at
+// "open", which is exactly the pre-OIDC behavior. Memory-only —
+// nothing auth-related is persisted.
+function renderAuthArea(st) {
+  const area = $("auth-area");
+  const view = authHeaderState(st);
+  area.innerHTML = "";
+  if (view.kind === "identity") {
+    const who = document.createElement("span");
+    who.className = "auth-user";
+    who.textContent = view.name;   // textContent: DOM-safe as-is
+    const out = document.createElement("button");
+    out.className = "small";
+    out.textContent = "Sign out";
+    out.onclick = async () => {
+      await fetch("/api/auth/logout", { method: "POST" });
+      window.location.reload();
+    };
+    area.appendChild(who);
+    area.appendChild(out);
+  } else if (view.kind === "signin") {
+    const link = document.createElement("a");
+    link.className = "auth-signin";
+    link.href = "/api/auth/login";
+    link.textContent = "Sign in";
+    area.appendChild(link);
+  }
+}
+
+async function probeAuthStatus() {
+  try {
+    const r = await fetch("/api/auth/status");
+    if (!r.ok) return;
+    const st = await r.json();
+    if (!st || typeof st.mode !== "string") return;
+    _authMode = st.mode;   // "oidc" | "basic" | "open"
+    renderAuthArea(st);
+  } catch { /* best-effort: open-mode behavior stands */ }
+}
 
 // --------------------------------------------------------------- render
 // R6-T2: srcBadge/nameLink/rowHtml/discItemHtml moved into the
@@ -923,6 +1024,7 @@ document.querySelectorAll(".filter-row button[data-filter]").forEach((b) => {
     render();
   };
 });
+probeAuthStatus();   // OIDC wave 2: mode probe, in parallel with refresh()
 refresh();
 </script>
 </body>

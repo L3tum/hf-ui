@@ -489,20 +489,52 @@ def _is_exempt(path: str) -> bool:
     return path == "/api/health" or path.startswith("/api/auth/")
 
 
+def is_authenticated(request: Request) -> bool:
+    """The middleware's own acceptance check, exported so
+    server.index() can decide whether an unauthenticated browser gets
+    302'd to /api/auth/login (OIDC mode) or the page as usual.
+
+    In OIDC mode: True when the hfui_oidc_token cookie VERIFIES
+    (verify_id_token against the issuer's JWKS — TTL-cached, so no
+    per-request network call), or, when the Basic vars are ALSO set,
+    when the `Authorization: Basic` header matches (the same
+    escape-hatch path auth_middleware accepts). Non-OIDC modes return
+    True unconditionally: there is no OIDC session to check, and the
+    only caller (server.index) consults this exclusively in OIDC mode.
+    """
+    if not config.oidc_configured():
+        return True
+    token = request.cookies.get(COOKIE_NAME)
+    if token:
+        try:
+            verify_id_token(token,
+                            client_id=config.HF_UI_OIDC_CLIENT_ID,
+                            issuer=config.HF_UI_OIDC_ISSUER)
+            return True
+        except OIDCError:
+            pass   # invalid/expired cookie -> Basic fallback below
+    return bool(config.HF_UI_USERNAME and config.HF_UI_PASSWORD
+                and _basic_header_ok(request))
+
+
 async def auth_middleware(request, call_next):
-    """The complete auth gate for wave 2 (register it in server.py the
-    same way as today's @app.middleware("http") _auth_middleware).
+    """The complete auth gate (registered in server.py in the slot the
+    old _auth_middleware used to occupy; last-registered = outermost
+    order is pinned by tests/unit/test_round13_pins.py).
 
     Semantics:
     - Exempt paths (/api/health, /api/auth/*) pass through unchanged.
-    - OIDC configured (config.oidc_configured()): authenticated when
-      EITHER the hfui_oidc_token cookie verifies (verify_id_token OK —
-      JWKS-cached, so no per-request network call) OR, when the Basic
-      vars are ALSO set, the `Authorization: Basic` header matches
-      (the Basic escape hatch keeps existing Basic-auth users and
-      curl/API clients working alongside OIDC). Otherwise 401
-      {"error": "authentication required"} with
-      WWW-Authenticate: Bearer realm="hf-ui".
+    - OIDC configured (config.oidc_configured()): accepted exactly
+      when is_authenticated(request) says so — a verifying
+      hfui_oidc_token cookie OR (Basic vars also set) a matching
+      `Authorization: Basic` header (the escape hatch keeps existing
+      Basic-auth users and curl/API clients working alongside OIDC).
+      Otherwise 401 {"error": "authentication required"} with
+      WWW-Authenticate: Bearer realm="hf-ui". EXCEPTION: an
+      unauthenticated `GET /` is passed through to the route —
+      server.index() turns it into the 302 to /api/auth/login (the
+      browser's entry point gets the login flow, not a raw JSON
+      401 page).
     - OIDC NOT configured: EXACTLY today's server.py Basic behavior —
       open mode passes through; Basic mode compares the header with
       hmac.compare_digest; a malformed / non-ASCII Authorization value
@@ -513,24 +545,23 @@ async def auth_middleware(request, call_next):
       code in server.py).
 
     Note: server.py's CSRF origin-guard middleware stays separate and
-    OUTERMOST (registered last -> runs first); it already protects the
-    POST/DELETE routes including /api/auth/logout — no change needed
-    there."""
+    OUTERMOST (registered last -> runs first); it protects the
+    POST/PUT/DELETE routes including /api/auth/logout — no change
+    needed there."""
     if _is_exempt(request.url.path):
         return await call_next(request)
 
     if config.oidc_configured():
-        token = request.cookies.get(COOKIE_NAME)
-        if token:
-            try:
-                verify_id_token(token,
-                                client_id=config.HF_UI_OIDC_CLIENT_ID,
-                                issuer=config.HF_UI_OIDC_ISSUER)
-                return await call_next(request)
-            except OIDCError:
-                pass   # invalid/expired cookie -> Basic fallback / 401
-        if config.HF_UI_USERNAME and config.HF_UI_PASSWORD \
-                and _basic_header_ok(request):
+        if is_authenticated(request):
+            return await call_next(request)
+        # Unauthenticated `GET /`: let the ROUTE handle it —
+        # server.index() 302s to /api/auth/login (the IdP flow entry
+        # point) using the very same verification (is_authenticated).
+        # A raw 401 JSON envelope at the browser's entry point would
+        # just render as an error page; the redirect IS the UX here.
+        # Only "/" is special: every other unauthenticated path gets
+        # the 401 Bearer challenge below.
+        if request.url.path == "/":
             return await call_next(request)
         return JSONResponse(status_code=401,
                             content={"error": "authentication required"},

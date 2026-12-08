@@ -1,6 +1,4 @@
 """FastAPI app: all routes + static UI."""
-import base64
-import hmac
 import logging
 import os
 import threading
@@ -8,12 +6,12 @@ import traceback
 from contextlib import asynccontextmanager
 from urllib.parse import urlsplit
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from pydantic import BaseModel, ConfigDict, Field
 
-from . import config, discovery, gguf, jobs, stats
+from . import config, discovery, gguf, jobs, oidc, stats
 from . import state as state_mod
 from .reconcile import run_startup_reconciliation
 from .records import BUSY_STATUSES, MUTATING_STATUSES, ModelRecord, record_id_for
@@ -86,10 +84,17 @@ _MAX_CONCURRENT_REMOTE_LOOKUPS = config.MAX_CONCURRENT_REMOTE_CALLS
 # pin `server._REMOTE_SEM`.
 _REMOTE_SEM = REMOTE_LOOKUP_SEM
 
-if not (config.HF_UI_USERNAME and config.HF_UI_PASSWORD):
+# The app is open to unauthenticated use when NEITHER mechanism is
+# configured: Basic auth needs BOTH HF_UI_USERNAME and HF_UI_PASSWORD
+# set, OIDC login needs ALL THREE HF_UI_OIDC_* vars (config.
+# oidc_configured()); a half-configured env of either kind is OFF.
+if not (config.HF_UI_USERNAME and config.HF_UI_PASSWORD) \
+        and not config.oidc_configured():
     log.warning(
         "hf-ui is running WITHOUT authentication. Set HF_UI_USERNAME and "
-        "HF_UI_PASSWORD in production. Do not expose the port to untrusted networks."
+        "HF_UI_PASSWORD (HTTP Basic auth) or HF_UI_OIDC_ISSUER / "
+        "HF_UI_OIDC_CLIENT_ID / HF_UI_OIDC_CLIENT_SECRET (OIDC login) in "
+        "production. Do not expose the port to untrusted networks."
     )
 
 
@@ -118,6 +123,13 @@ app = FastAPI(title="hf-ui", lifespan=_lifespan,
               # a click-playground for the destructive endpoints in open
               # mode; the README documents the API.
               docs_url=None, redoc_url=None, openapi_url=None)
+# OIDC auth routes (/api/auth/status|login|callback|logout) — the
+# router carries its own prefix (oidc.router = APIRouter(prefix=
+# "/api/auth")). Included unconditionally: the routes self-refuse
+# (400 envelope) when OIDC is not configured, so open/Basic-mode
+# deployments keep their route table minus nothing and gain only the
+# mode probe.
+app.include_router(oidc.router)
 runner = jobs.JobRunner(max_workers=2)
 
 
@@ -229,38 +241,18 @@ async def _body_size_middleware(request, call_next):
 
 # Security L-2: registration order is load-bearing: last-registered is
 # outermost (runs first) — auth must run before the body cap so
-# unauthenticated oversized requests get 401, not 413.
-@app.middleware("http")
-async def _auth_middleware(request, call_next):
-    """HTTP Basic auth when HF_UI_USERNAME/HF_UI_PASSWORD are configured.
-    When unset the app runs open (LAN tool) — see startup warning.
-
-    Any malformed / non-ASCII Authorization value yields a clean 401,
-    never a 500 (Security L-3). The expected header is computed per
-    request so config changes (tests) take effect immediately; the cost
-    is a base64 encode of a short string.
-    """
-    # Arch Minor 8: /api/health is exempt from auth — it exposes nothing
-    # sensitive ({"ok": true}) and credential-less probes (Dockerfile
-    # HEALTHCHECK, orchestrators) must read a healthy app as up.
-    if request.url.path == "/api/health":
-        return await call_next(request)
-    if config.HF_UI_USERNAME and config.HF_UI_PASSWORD:
-        try:
-            expected = "Basic " + base64.b64encode(
-                f"{config.HF_UI_USERNAME}:{config.HF_UI_PASSWORD}".encode()
-            ).decode()
-            provided = request.headers.get("Authorization", "")
-            ok = hmac.compare_digest(provided, expected)
-        except Exception:
-            ok = False
-        if not ok:
-            return JSONResponse(
-                status_code=401,
-                content={"error": "authentication required"},
-                headers={"WWW-Authenticate": 'Basic realm="hf-ui"'},
-            )
-    return await call_next(request)
+# unauthenticated oversized requests get 401, not 413, and the CSRF
+# origin guard below (registered last) stays outermost so a
+# cross-origin mutating request is refused before any auth logic.
+# The gate itself is oidc.auth_middleware (single owner = hf_ui/oidc.py;
+# the old Basic-only _auth_middleware was deleted here when the OIDC
+# core was wired in): three modes — open (nothing configured: pass
+# through), Basic (both HF_UI_USERNAME/HF_UI_PASSWORD set: header
+# compare), OIDC (all three HF_UI_OIDC_* vars set: verified id_token
+# cookie, plus the Basic header as an escape hatch when both
+# mechanisms are configured). The exemption set is its own:
+# /api/health + /api/auth/*.
+app.middleware("http")(oidc.auth_middleware)
 
 
 @app.middleware("http")
@@ -274,17 +266,25 @@ async def _csrf_origin_middleware(request, call_next):
     DELETEs already require a preflight the server never answers, so
     the exploitable surface is exactly the body-less routes.
 
+    Guarded methods: POST, DELETE, and PUT. The PUT addition covers
+    PUT /api/models/{id}/note — a JSON-body PUT can never be
+    CORS-simple (the browser preflight blocks it), so the guard covers
+    it explicitly as belt-and-suspenders, keeping "every mutating
+    method under /api/ is origin-guarded" true for the next mutating
+    method that appears.
+
     Same-origin requests (the bundled UI) carry an Origin whose
     host:port matches the Host header; non-browser API clients (curl)
     send no Origin at all. Only a browser issuing a CROSS-origin
     request sends a mismatched Origin — reject exactly that case.
-    Registered after _auth_middleware -> outermost (runs first): a
-    cross-origin mutating request is refused before auth/body logic.
+    Registered last -> outermost (runs first): a cross-origin
+    mutating request is refused before auth/body logic (this also
+    covers POST /api/auth/logout as defense in depth).
     When fronted by a TLS-terminating reverse proxy, the expected
     host:port comes from X-Forwarded-Host/-Proto (the public endpoint)
     instead of the internal Host header.
     """
-    if request.method in ("POST", "DELETE") \
+    if request.method in ("POST", "PUT", "DELETE") \
             and request.url.path.startswith("/api/"):
         origin = request.headers.get("origin")
         if origin:
@@ -426,7 +426,18 @@ def _enrich(record: ModelRecord) -> ModelRecord:
 
 
 @app.get("/")
-def index():
+def index(request: Request):
+    # OIDC mode: an unauthenticated request gets the IdP login flow
+    # instead of the page — the SAME verification oidc.auth_middleware
+    # uses (a verifying hfui_oidc_token cookie, or a Basic header when
+    # both mechanisms are configured, keeps getting the page). The
+    # browser's own load of / is the most common unauthenticated entry
+    # point, so redirecting here starts the flow without any UI
+    # round-trip. Non-OIDC modes are unchanged (open mode serves the
+    # page; Basic mode's middleware 401s unauthenticated requests
+    # before this route runs).
+    if config.oidc_configured() and not oidc.is_authenticated(request):
+        return RedirectResponse("/api/auth/login", status_code=302)
     # L-NEW-7: clickjacking overlay on the static UI (open mode); the UI
     # has no external assets, so the CSP only whitelists self + inline.
     # R6-Sec-L3: object-src 'none' blocks <object>/<embed> plugin

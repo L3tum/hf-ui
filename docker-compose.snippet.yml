@@ -10,7 +10,7 @@ services:
     image: registry.mortimer.website/l3tum/hf-ui:1.1.0   # image with the UI baked in (build from this repo, or a CI-published release tag)
     container_name: hf-ui
     ports:
-      - "127.0.0.1:8080:8080"   # LAN-wide exposure: change to "8080:8080" only with HF_UI_USERNAME/HF_UI_PASSWORD set (L-NEW-8)
+      - "127.0.0.1:8080:8080"   # LAN-wide exposure: change to "8080:8080" only with HF_UI_USERNAME/HF_UI_PASSWORD or OIDC configured (L-NEW-8)
     deploy:
       resources:
         limits:
@@ -34,6 +34,19 @@ services:
       # HTTP Basic auth for the whole API + UI:
       HF_UI_USERNAME: "${HF_UI_USERNAME}"
       HF_UI_PASSWORD: "${HF_UI_PASSWORD}"
+      # --- OR: OIDC login against your own identity provider (Keycloak /
+      #     Authentik / Authelia, ...). Set ALL THREE (a partially set
+      #     triple is treated as unset). Register an OIDC/OAuth2 client
+      #     whose redirect URI is <your-hf-ui-origin>/api/auth/callback,
+      #     e.g. https://hf-ui.example.com/api/auth/callback.
+      #     With a TLS-terminating proxy in front, the session cookie
+      #     picks up Secure automatically (X-Forwarded-Proto).
+      # ---------------------------------------------------------------------
+      # HF_UI_OIDC_ISSUER: "https://idp.example.com/realms/hfui"
+      # HF_UI_OIDC_CLIENT_ID: "hf-ui"
+      # HF_UI_OIDC_CLIENT_SECRET: "${HF_UI_OIDC_CLIENT_SECRET}"
+      # HF_UI_OIDC_REDIRECT_URI: ""   # empty = derived from the request's
+      #                               # public origin + /api/auth/callback
       # ---------------------------------------------------------------------
       # CIVITAI_API_KEY: "..."   # optional, needed only for gated Civitai downloads
     restart: unless-stopped

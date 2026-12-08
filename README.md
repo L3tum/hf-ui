@@ -5,9 +5,11 @@ A small web UI + FastAPI backend for managing model downloads from
 
 Plain and small on purpose: FastAPI + a JSON state file + one static
 `index.html` (vanilla JS, no frameworks, no build step). No database, no
-over-engineering. Optional HTTP Basic auth (`HF_UI_USERNAME` /
-`HF_UI_PASSWORD`) — required whenever port 8080 is reachable beyond your
-LAN.
+over-engineering. Optional auth: HTTP Basic (`HF_UI_USERNAME` /
+`HF_UI_PASSWORD`) or OIDC single sign-on against your own identity
+provider (Keycloak / Authentik / Authelia — `HF_UI_OIDC_ISSUER` +
+`HF_UI_OIDC_CLIENT_ID` + `HF_UI_OIDC_CLIENT_SECRET`) — required whenever
+port 8080 is reachable beyond your LAN.
 
 ## Features
 
@@ -81,8 +83,9 @@ still adapt yourself:
 
 - point `volumes:` at **your** model roots (the snippet's are
   examples from its author's machine), and
-- set `HF_UI_USERNAME`/`HF_UI_PASSWORD` if port 8080 is reachable
-  beyond your LAN (see Authentication below).
+- set `HF_UI_USERNAME`/`HF_UI_PASSWORD` (see Authentication below)
+  **or** OIDC login (see OIDC login below) if port 8080 is reachable
+  beyond your LAN.
 
 No env var needed for the default layout: the cold-cache root defaults to
 `$MODEL_ROOT/huggingface/.cache` and hf-ui reads `<root>/hub` as the HF
@@ -106,6 +109,53 @@ same credentials on the first API call — `fetch()` does not replay the
 page-load Basic challenge — and keeps them in page memory only: they are
 never written to `localStorage`/`sessionStorage`, and a page reload
 re-prompts.
+
+### OIDC login (single sign-on)
+
+Instead of — or alongside — Basic auth, hf-ui can log users in through
+your own identity provider (Keycloak / Authentik / Authelia, or any
+standard OpenID Connect IdP) using the authorization-code flow:
+
+- set **all three** of `HF_UI_OIDC_ISSUER`, `HF_UI_OIDC_CLIENT_ID`,
+  `HF_UI_OIDC_CLIENT_SECRET` (all-or-nothing: a partially set OIDC
+  config is treated as unset);
+- register an OIDC/OAuth2 client at the IdP whose **redirect URI** is
+  `<your-hf-ui-origin>/api/auth/callback` (e.g.
+  `https://hf-ui.example.com/api/auth/callback` behind a proxy);
+- the app discovers everything else from the issuer's
+  `/.well-known/openid-configuration` (TTL-cached for 1 h).
+
+Flow: an unauthenticated browser hitting `/` is redirected to
+`/api/auth/login`, which 302s to the IdP's authorization endpoint; after
+the IdP authenticates the user, the browser is sent back to
+`/api/auth/callback`, which exchanges the one-time code, verifies the
+returned `id_token` against the IdP's JWKS, sets the `HttpOnly` session
+cookie (`hfui_oidc_token`, `SameSite=Lax`, `Max-Age` = the token's
+remaining lifetime), and 302s back to `/`. The UI shows a **Sign in**
+link in the header when signed out and a signed-in identity chip with a
+**Sign out** button when logged in; while the session cookie is missing
+or expired, API calls answer 401 with
+`WWW-Authenticate: Bearer realm="hf-ui"` and the UI sends the browser
+back into the IdP login flow. `POST /api/auth/logout` deletes the
+cookie.
+
+`HF_UI_OIDC_REDIRECT_URI` overrides the callback URL (empty = derived
+from each request's public origin, honoring `X-Forwarded-Proto` /
+`X-Forwarded-Host` behind a TLS-terminating proxy). The session cookie
+is marked `Secure` only when the request actually arrives over HTTPS —
+on a plain-HTTP LAN deployment it is intentionally **not** `Secure`,
+or the browser would never send it back.
+
+If you ALSO set `HF_UI_USERNAME`/`HF_UI_PASSWORD`, a matching
+`Authorization: Basic` header authenticates requests even without the
+session cookie — the escape hatch that keeps curl/API clients working
+alongside OIDC (the browser UI always uses the cookie flow). See
+docs/SECURITY.md (“OIDC login”) for the session-security details.
+
+Note: **any authenticated user is treated as admin** — hf-ui
+deliberately performs no role/claim checking yet, so anyone your IdP
+lets through gets full control of the app. Use a dedicated IdP
+realm/application restricted to the people who should have hf-ui.
 
 ### Behind a reverse proxy (Caddy / nginx / Authelia)
 
@@ -140,6 +190,10 @@ All paths are env-overridable (defaults match the container setup):
 | `HF_UI_PORT` | `8080` | UI port |
 | `HF_UI_USERNAME` | `""` | HTTP Basic auth user (auth is OFF when unset) |
 | `HF_UI_PASSWORD` | `""` | HTTP Basic auth password |
+| `HF_UI_OIDC_ISSUER` | `""` | OIDC issuer URL (auth switches to OIDC only when issuer + client id + client secret are ALL set) |
+| `HF_UI_OIDC_CLIENT_ID` | `""` | OIDC client id |
+| `HF_UI_OIDC_CLIENT_SECRET` | `""` | OIDC client secret (sent to the IdP only; scrubbed from all errors/logs) |
+| `HF_UI_OIDC_REDIRECT_URI` | `""` | OIDC callback URL override (empty = derived per request from the public origin + `/api/auth/callback`) |
 | `HF_UI_CHECK_INTERVAL` | `21600` | seconds before `check-updates` (all) re-checks a model again |
 | `HF_UI_ALLOW_OPEN_BIND` | `""` | set to `1` to allow a non-loopback bind in open mode (direct runs only; see Security H-1 in `docs/SECURITY.md`) |
 
@@ -205,6 +259,10 @@ Civitai files live in `$MODEL_ROOT/civitai/<modelId>-<slug>/` (cold) and
 | DELETE | `/api/models/{id}` | queue delete → 202 |
 | POST | `/api/models/{id}/check-updates` | check this model now |
 | POST | `/api/models/check-updates` | check all → 202 background job (`{"queued": true}`) |
+| GET | `/api/auth/status` | auth-mode probe: `{"mode": "oidc"\|"basic"\|"open", "authenticated": bool, "user": {sub,name,email}\|null}` — auth-exempt (the UI calls it on load) |
+| GET | `/api/auth/login` | OIDC mode only: 302 to the IdP's authorization endpoint (400 envelope when OIDC is not configured) |
+| GET | `/api/auth/callback?code=&state=` | OIDC mode only: ends the flow — sets the session cookie + 302 to `/` (unknown/expired `state` → 400 envelope) |
+| POST | `/api/auth/logout` | deletes the session cookie → `{"ok": true}`; no auth required by design |
 | POST | `/api/discovered/import` | track an existing on-disk model without downloading; for Civitai dirs a best-effort remote metadata fetch records version id + files so the update badge settles |
 | POST | `/api/discovered/import-all` | import every unmanaged on-disk model → 202 background job (`{"queued": true}`, or `{"queued": false, "reason": ...}` when nothing is unmanaged / the job is already running) |
 | POST | `/api/normalize-gguf` | create the `model.gguf` / `mmproj.gguf` / `draft.gguf` symlinks in every dir under `$MODEL_ROOT/gguf`; returns the per-dir summary (`{linked, unchanged, skipped, missing, dirs[]}`) |
@@ -214,7 +272,10 @@ Notes on the API:
 - **Health is auth-exempt.** `/api/health` is reachable without
   credentials even when `HF_UI_USERNAME`/`HF_UI_PASSWORD` are set — it
   exposes nothing sensitive, so credential-less probes (the Dockerfile
-  `HEALTHCHECK`, orchestrators) read a healthy app as up.
+  `HEALTHCHECK`, orchestrators) read a healthy app as up. In OIDC mode
+  the `/api/auth/*` routes are likewise exempt by design (status is
+  the pre-auth mode probe; login/callback are pre-authentication by
+  nature; logout documents why it needs no auth).
 - **Interactive docs are off.** `/docs`, `/redoc` and `/openapi.json`
   return 404: in open mode Swagger would be a click-playground for the
   destructive endpoints. This README documents the API instead.
@@ -264,12 +325,13 @@ by hand; records carry `source`, `repo_id` / `civitai_model_id`,
   files need `CIVITAI_API_KEY`. (If your network/region blocks anonymous
   Civitai downloads entirely, search/metadata still work and the download
   step will report the error in the model's `message`.)
-- Without `HF_UI_USERNAME`/`HF_UI_PASSWORD` the API is unauthenticated —
-  only expose the port to a trusted LAN. A direct `python -m hf_ui
-  --host <non-loopback>` in open mode is refused with exit code 2 unless
-  `HF_UI_ALLOW_OPEN_BIND=1` is set explicitly (Security H-1); the Docker
-  entrypoint is unaffected (host-side port mapping is the exposure
-  control).
+- Without `HF_UI_USERNAME`/`HF_UI_PASSWORD` **and** without OIDC
+  configured the API is unauthenticated — only expose the port to a
+  trusted LAN. A direct `python -m hf_ui --host <non-loopback>` in open
+  mode (neither mechanism configured) is refused with exit code 2
+  unless `HF_UI_ALLOW_OPEN_BIND=1` is set explicitly (Security H-1);
+  the Docker entrypoint is unaffected (host-side port mapping is the
+  exposure control).
 - The container runs as unprivileged user `hfui` (uid 1000 by default).
   Bind-mounted model dirs must be writable by that uid; build with
   `--build-arg HFUI_UID=<your uid>` if yours differs.

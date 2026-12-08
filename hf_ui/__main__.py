@@ -6,10 +6,13 @@ interface means no-auth model downloads on the network. The Docker
 entrypoint is unaffected: it binds 0.0.0.0 INSIDE the container where
 host-side port mapping is the exposure control.
 
-R6-Sec-M1: "auth configured" means BOTH HF_UI_USERNAME and
-HF_UI_PASSWORD are set — server.py's _auth_middleware engages Basic
-auth only when both are set, so a half-configured env (one var only)
-is still open mode and does NOT lift the open-bind refusal.
+R6-Sec-M1 (updated for the OIDC wave): "auth configured" means EITHER
+HTTP Basic auth (BOTH HF_UI_USERNAME and HF_UI_PASSWORD set —
+server.py's auth gate engages Basic auth only when both are set, so a
+half-configured env is still open mode) OR OIDC login
+(config.oidc_configured() — all three HF_UI_OIDC_* vars set, the
+same "all must be set" convention). The refusal applies only when
+NEITHER mechanism is configured.
 R6-Lint-2: HF_UI_PORT follows the same footgun handling as
 HF_UI_CHECK_INTERVAL (stats.py F7): set-but-empty -> default 8080,
 malformed -> stderr warning + 8080, no crash."""
@@ -19,6 +22,7 @@ import sys
 
 import uvicorn
 
+from . import config
 from .util import env_int
 
 _LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1")
@@ -27,15 +31,19 @@ _LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1")
 def bind_refusal_reason(host: str, auth_configured: bool,
                         allow_open: bool) -> str | None:
     """Security H-1: None when startup is allowed, otherwise a loud
-    one-line reason. Allowed when the bind is loopback (exactly
-    "127.0.0.1", "localhost", "::1"), auth is configured, or the open
-    bind is explicitly accepted."""
+    one-line reason. `auth_configured` is True when EITHER mechanism
+    is fully configured (Basic: both user+password vars; OIDC: all
+    three HF_UI_OIDC_* vars). Allowed when the bind is loopback
+    (exactly "127.0.0.1", "localhost", "::1"), auth is configured, or
+    the open bind is explicitly accepted."""
     if host in _LOOPBACK_HOSTS or auth_configured or allow_open:
         return None
     return (f"Security H-1: refusing to bind {host}: hf-ui has no "
-            "authentication configured (open mode) and the bind is not "
-            "loopback — this would serve unauthenticated model downloads "
-            "on the network")
+            "authentication configured (neither HTTP Basic auth "
+            "HF_UI_USERNAME/HF_UI_PASSWORD nor OIDC login "
+            "HF_UI_OIDC_ISSUER/HF_UI_OIDC_CLIENT_ID/HF_UI_OIDC_CLIENT_SECRET "
+            "is set) and the bind is not loopback — this would serve "
+            "unauthenticated model downloads on the network")
 
 
 def _port_default() -> int:
@@ -65,17 +73,23 @@ def main() -> None:
 
     # Security H-1: env read at call time so tests / wrappers can set
     # it after process start.
-    # R6-Sec-M1: BOTH vars must be set — _auth_middleware engages
-    # Basic auth only when both are set, so a half-configured env
-    # (e.g. USERNAME only) is open mode and must not pass the
-    # non-loopback bind refusal.
-    auth_configured = bool(os.environ.get("HF_UI_USERNAME")
-                           and os.environ.get("HF_UI_PASSWORD"))
+    # R6-Sec-M1: Basic auth needs BOTH vars set (the auth gate engages
+    # Basic only when both are set, so a half-configured env — e.g.
+    # USERNAME only — is open mode and must not pass the non-loopback
+    # bind refusal). OIDC login lifts the refusal equally: all three
+    # HF_UI_OIDC_* vars set (config.oidc_configured() reads the
+    # module constants captured at import, matching the real process
+    # env the server sees).
+    basic_configured = bool(os.environ.get("HF_UI_USERNAME")
+                            and os.environ.get("HF_UI_PASSWORD"))
+    auth_configured = basic_configured or config.oidc_configured()
     allow_open = os.environ.get("HF_UI_ALLOW_OPEN_BIND") == "1"
     reason = bind_refusal_reason(args.host, auth_configured, allow_open)
     if reason is not None:
         print(reason, file=sys.stderr)
-        print("remediation: set HF_UI_USERNAME/HF_UI_PASSWORD, use "
+        print("remediation: set HF_UI_USERNAME/HF_UI_PASSWORD (HTTP "
+              "Basic auth) or HF_UI_OIDC_ISSUER/HF_UI_OIDC_CLIENT_ID/"
+              "HF_UI_OIDC_CLIENT_SECRET (OIDC login), use "
               "--host 127.0.0.1, or set HF_UI_ALLOW_OPEN_BIND=1 "
               "explicitly", file=sys.stderr)
         sys.exit(2)

@@ -434,7 +434,7 @@ def test_garbage_x_forwarded_host_fails_closed(client):
 
 # --------------------- R11-TestsM1-sec: auth '401 never 500' except-branch
 def test_auth_middleware_exception_path_yields_401_never_500(monkeypatch):
-    """R11-TestsM1-sec: pin the _auth_middleware `except Exception ->
+    """R11-TestsM1-sec: pin the auth gate's `except Exception ->
     ok=False` branch (the '401 never 500' guarantee) DIRECTLY. With
     Basic-auth configured, the try-block computes the expected digest
     (base64 of 'user:password'); a lone surrogate in HF_UI_USERNAME
@@ -442,17 +442,26 @@ def test_auth_middleware_exception_path_yields_401_never_500(monkeypatch):
     stays False -> 401, and call_next is never invoked. No header-
     driven test can reach this branch (httpx refuses to send
     non-ASCII Authorization values), so the middleware is called
-    directly with a hand-built ASGI scope."""
+    directly with a hand-built ASGI scope.
+
+    OIDC wave 2: the gate's single owner is hf_ui/oidc.py (server.
+    _auth_middleware was deleted and oidc.auth_middleware registered
+    in its slot), so this test now calls oidc.auth_middleware with
+    the OIDC vars explicitly cleared — the Basic-mode path is the
+    one under test."""
     import asyncio
     import json
 
     from starlette.requests import Request
     from starlette.responses import JSONResponse, PlainTextResponse
 
-    import hf_ui.server as server_mod
+    import hf_ui.oidc as oidc_mod
 
     monkeypatch.setattr(config, "HF_UI_USERNAME", "bad\ud800name")
     monkeypatch.setattr(config, "HF_UI_PASSWORD", "s3cret")
+    monkeypatch.setattr(config, "HF_UI_OIDC_ISSUER", "")
+    monkeypatch.setattr(config, "HF_UI_OIDC_CLIENT_ID", "")
+    monkeypatch.setattr(config, "HF_UI_OIDC_CLIENT_SECRET", "")
 
     called = []
 
@@ -470,7 +479,7 @@ def test_auth_middleware_exception_path_yields_401_never_500(monkeypatch):
         "headers": [(b"host", b"testserver")],
     }
     request = Request(scope)
-    resp = asyncio.run(server_mod._auth_middleware(request, call_next))
+    resp = asyncio.run(oidc_mod.auth_middleware(request, call_next))
 
     assert isinstance(resp, JSONResponse)
     assert resp.status_code == 401, \
