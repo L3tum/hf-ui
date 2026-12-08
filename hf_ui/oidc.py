@@ -222,52 +222,49 @@ def fetch_jwks(jwks_uri: str) -> dict:
 # Token verification
 # ---------------------------------------------------------------------------
 
-def _jwk_to_public_key(entry: dict):
+def _jwk_to_public_key(entry):
     """RFC 7517 JWK -> cryptography public key object (RS256 or ES256
     only — the only two algorithms this module verifies).
 
-    Malformed entry shapes (missing `n`/`e`/`x`/`y`, non-string values,
-    non-dict entry) raise OIDCError AT THE SOURCE instead of escaping
-    as KeyError/TypeError from verify_id_token's catch tuple
-    (PyJWTError/ValueError/TypeError) — IdP-served JWKS entries are
-    untrusted input (themed review: never a 500-class crash). The
-    hand-rolled conversion stays (a PyJWT from_jwk replacement is
-    scheduled for a later pass after the dependency bump)."""
-    # Deferred on purpose (themed review polish): cryptography is only
-    # needed at token-verification time — importing it here keeps the
-    # module import light for the routes that never verify (status
-    # probe, login, logout).
-    from cryptography.hazmat.primitives.asymmetric import ec, rsa
+    Themed review polish (Ponytail S1): the ~25 hand-rolled lines
+    (base64url-decode n/e/x/y + cryptography number construction) are
+    PyJWT's own from_jwk (pyjwt >= 2.15.1), dispatched on `kty`:
+    RSAAlgorithm.from_jwk for RSA, ECAlgorithm.from_jwk for EC. The
+    Wave-A malformed-input contract is EXACTLY preserved: PyJWT's
+    from_jwk validates kty + required fields (empirically verified on
+    2.15.1 — it raises InvalidKeyError / ValueError / TypeError for
+    missing `n`/`e`/`x`/`y`, non-string components, and wrong kty),
+    and EVERYTHING that escapes is wrapped into OIDCError AT THE
+    SOURCE instead of leaking into verify_id_token's catch tuple —
+    IdP-served JWKS entries are untrusted input (never a 500-class
+    crash). The non-dict-entry check stays OURS: from_jwk treats a
+    STRING entry as a JSON document (it would json.loads "not-a-dict"
+    and answer InvalidKeyError("Key is not valid JSON")), so the
+    entry-SHAPE rejection keeps its own message + semantics.
+
+    Note (behavior nuance, still contract-compatible): from_jwk
+    validates the EC entry's `crv` field (P-256/P-384/P-521/
+    secp256k1 + coordinate length) where the hand-rolled version
+    ignored it and always built a P-256 key — an EC JWK without `crv`
+    is now a clean OIDCError instead of a silently P-256-interpreted
+    key. Real IdP JWKS documents always carry crv, and the accepted
+    algorithm set (RS256/ES256) is unchanged.
+    """
     if not isinstance(entry, dict):
         raise OIDCError(f"malformed JWK entry: expected an object, "
                         f"got {type(entry).__name__}")
     kty = entry.get("kty")
-    if kty == "RSA":
-        for field in ("n", "e"):
-            if not isinstance(entry.get(field), str):
-                raise OIDCError(f"malformed JWK entry: {field!r} missing "
-                                "or not a string")
-        n = int.from_bytes(base64.urlsafe_b64decode(entry["n"] + "="
-                                                    * (-len(entry["n"]) % 4)),
-                           "big")
-        e = int.from_bytes(base64.urlsafe_b64decode(entry["e"] + "="
-                                                    * (-len(entry["e"]) % 4)),
-                           "big")
-        return rsa.RSAPublicNumbers(e=e, n=n).public_key()
-    if kty == "EC":
-        # ES256 == ECDSA over P-256 (the only EC curve we support).
-        for field in ("x", "y"):
-            if not isinstance(entry.get(field), str):
-                raise OIDCError(f"malformed JWK entry: {field!r} missing "
-                                "or not a string")
-        x = int.from_bytes(base64.urlsafe_b64decode(entry["x"] + "="
-                                                    * (-len(entry["x"]) % 4)),
-                           "big")
-        y = int.from_bytes(base64.urlsafe_b64decode(entry["y"] + "="
-                                                    * (-len(entry["y"]) % 4)),
-                           "big")
-        return ec.EllipticCurvePublicNumbers(x=x, y=y,
-                                             curve=ec.SECP256R1()).public_key()
+    try:
+        if kty == "RSA":
+            return jwt.algorithms.RSAAlgorithm.from_jwk(entry)
+        if kty == "EC":
+            return jwt.algorithms.ECAlgorithm.from_jwk(entry)
+    except Exception as e:
+        # Broad on purpose: from_jwk's raise set (InvalidKeyError,
+        # ValueError, TypeError, ...) is PyJWT's to evolve; the
+        # contract here is "malformed entry -> OIDCError at the
+        # source" (themed review: never a 500-class crash).
+        raise OIDCError(f"malformed JWK entry: {e}") from e
     raise OIDCError(f"unsupported JWK kty: {kty!r}")
 
 

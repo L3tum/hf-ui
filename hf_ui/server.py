@@ -14,7 +14,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from . import config, discovery, gguf, jobs, oidc, stats
 from . import state as state_mod
 from .reconcile import run_startup_reconciliation
-from .records import BUSY_STATUSES, MUTATING_STATUSES, ModelRecord, record_id_for
+from .records import BUSY_STATUSES, MUTATING_STATUSES, NOTE_MAX_LENGTH, ModelRecord, record_id_for
 from .sources import CIVITAI_BASES, get_source
 from .sources.base import (
     REMOTE_LOOKUP_SEM,
@@ -481,8 +481,9 @@ class AddModelRequest(BaseModel):
     # User's free-form note about the model (what it's for / what makes
     # it special). Source-agnostic: works for HF and Civitai alike, so
     # unlike local_dir/include/revision there is no per-source refusal
-    # logic. None = no note.
-    note: str | None = Field(default=None, max_length=1024)
+    # logic. None = no note. The cap is records.NOTE_MAX_LENGTH (one
+    # constant shared with SetNoteRequest — Ponytail N3).
+    note: str | None = Field(default=None, max_length=NOTE_MAX_LENGTH)
 
 
 @app.post("/api/models", status_code=202)
@@ -674,25 +675,19 @@ def normalize_gguf():
 def list_models():
     st = state_mod.store()
     models = []
-    tracked_repo_ids = set()
-    tracked_civitai_dirs = set()
     # Perf H1: st.models() does a full copy.deepcopy of every record on
-    # each call — fetch ONCE and reuse for both the tracked_ids set and
-    # the loop below (the dict is only read, so this is a pure win).
+    # each call — fetch ONCE and reuse for both the tracked-set
+    # derivation (discovery.tracked_sets) and the loop below (the dict
+    # is only read, so this is a pure win).
     # Perf P1: files[] is now stripped by the store view; GET /api/models/{id} is full.
     records = st.models(strip_files=True)
-    tracked_ids = {rec["id"] for rec in records.values() if rec.get("id")}
+    sets = discovery.tracked_sets(records)
     for rec in records.values():
-        model = _enrich(rec)
-        models.append(model)
-        if rec.get("repo_id"):
-            tracked_repo_ids.add(rec["repo_id"])
-        if rec.get("civitai_dir"):
-            tracked_civitai_dirs.add(rec["civitai_dir"])
+        models.append(_enrich(rec))
     return {"models": models,
-            "discovered": discovery.discover_untracked(tracked_repo_ids,
-                                                      tracked_civitai_dirs,
-                                                      tracked_ids)}
+            "discovered": discovery.discover_untracked(sets["repo_ids"],
+                                                      sets["civitai_dirs"],
+                                                      sets["ids"])}
 
 
 @app.get("/api/models/{mid}")
@@ -701,9 +696,10 @@ def get_model(mid: str):
 
 
 class SetNoteRequest(BaseModel):
-    # max_length matches AddModelRequest.note (one cap, one contract for
-    # the same field).
-    note: str | None = Field(default=None, max_length=1024)
+    # NOTE_MAX_LENGTH matches AddModelRequest.note (one constant, one
+    # contract for the same field — records.py owns the cap, Ponytail
+    # N3).
+    note: str | None = Field(default=None, max_length=NOTE_MAX_LENGTH)
 
 
 @app.put("/api/models/{mid}/note")
@@ -864,17 +860,6 @@ class ImportRequest(BaseModel):
     model_dir: str | None = Field(default=None, max_length=256)
 
 
-def _import_reason_status(reason: str) -> int:
-    """Map import_one()'s reason back to the status code the old inline
-    route returned for it (the reason IS the old byte-identical error
-    text; only its leading prefix selects the class)."""
-    if reason.startswith("model already tracked:"):
-        return 409
-    if reason.startswith("too many concurrent imports"):
-        return 429
-    return 400
-
-
 @app.post("/api/discovered/import")
 def import_discovered(req: ImportRequest):
     """Track an existing on-disk model without downloading.
@@ -882,8 +867,11 @@ def import_discovered(req: ImportRequest):
     Thin HTTP layer over ``discovery.import_one()`` — the per-model
     core (round-15 F-6: extracted so the import-all background job
     reuses it verbatim). The route only translates the core's
-    ``(record, reason)`` pair into the HTTP envelope; the contract
-    below is unchanged by the extraction.
+    ``(record, refusal)`` pair into the HTTP envelope —
+    ``ImportRefusal.status_code`` + ``ImportRefusal.reason`` (themed
+    review, Arch Medium-4: the route no longer recovers the status
+    from the reason's wording prefix); the contract below is
+    unchanged by the extraction.
 
     Contract: 400 ``{"error": ...}`` malformed / not-on-disk / unknown
     source; 409 ``{"error": "model already tracked: <id>"}``
@@ -908,12 +896,12 @@ def import_discovered(req: ImportRequest):
     (pre-existing model)").
     """
     st = state_mod.store()
-    rec, reason = discovery.import_one(st, req.source, repo_id=req.repo_id,
-                                       model_dir=req.model_dir)
+    rec, refusal = discovery.import_one(st, req.source, repo_id=req.repo_id,
+                                        model_dir=req.model_dir)
     if rec is not None:
         return rec
-    return JSONResponse(status_code=_import_reason_status(reason),
-                        content={"error": reason})
+    return JSONResponse(status_code=refusal.status_code,
+                        content={"error": refusal.reason})
 
 
 @app.post("/api/discovered/import-all", status_code=202)
@@ -923,26 +911,22 @@ def import_all_discovered():
     not synchronously on the request path — a Civitai import can cost
     up to ~30 s of remote fetches each).
 
-    Always 202 (like check-all): ``{"queued": true}`` when the
-    "import-all" job started; ``{"queued": false, "reason": ...}`` when
-    nothing is unmanaged ("nothing to import") or the job is already
-    running ("import already running" — the runner-refusal shape
-    mirrors check-all's refusal exactly).
+    202 + ``{"queued": true}`` ALWAYS when the runner accepts the job;
+    the only refusal is the runner's (same shape as check-all's):
+    202 + ``{"queued": false, "reason": "import already running"}``.
+
+    Themed review, Perf #2: the route used to compute the FULL
+    discovered list on the request path just to answer "nothing to
+    import?" — an O(library-size) stat walk on cold caches (NFS/SMB
+    $MODEL_ROOT) that the background job then re-ran IDENTICALLY,
+    contradicting F-6 itself. The pre-check is gone: the job now
+    handles the empty list itself (it logs the no-op summary —
+    "import-all done: 0 imported, 0 skipped (already tracked), 0
+    failed (nothing to import)" — and exits). The UI disables the
+    button when the discovered list is empty, so this API-only empty
+    path is for curl users, who simply get queued:true and a logged
+    no-op.
     """
-    st = state_mod.store()
-    # Same inputs GET /api/models uses (list_models, above).
-    records = st.models(strip_files=True)
-    tracked_ids = {rec["id"] for rec in records.values() if rec.get("id")}
-    tracked_repo_ids = {rec["repo_id"] for rec in records.values()
-                        if rec.get("repo_id")}
-    tracked_civitai_dirs = {rec["civitai_dir"] for rec in records.values()
-                            if rec.get("civitai_dir")}
-    if not discovery.discover_untracked(tracked_repo_ids,
-                                        tracked_civitai_dirs,
-                                        tracked_ids):
-        return JSONResponse(status_code=202,
-                            content={"queued": False,
-                                     "reason": "nothing to import"})
     if not runner.submit("import-all", _job_import_all):
         return JSONResponse(status_code=202,
                             content={"queued": False,

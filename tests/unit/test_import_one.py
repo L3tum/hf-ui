@@ -2,11 +2,13 @@
 single-import route and the import-all background job (round-15 F-6).
 
 Covers the core's contract: HF success (record stamped + settled via
-settle_imported), every precondition reason byte-identical to the old
+settle_imported), every precondition refusal byte-identical to the old
 inline route's error texts (missing repo, bad repo_id shape,
 already-tracked HF + Civitai, model_dir validation rejections incl. the
-civitai-root escape, unknown source), the 429-class budget-exhausted
-answer (no record written), and the Civitai best-effort remote fetch
+civitai-root escape, unknown source) — now carried as
+ImportRefusal(reason + status_code) instead of bare reason strings
+(themed review, Arch Medium-4) — the 429-class budget-exhausted answer
+(no record written), and the Civitai best-effort remote fetch
 (stamped success + failure-keeps-the-record + non-numeric dir makes no
 remote call at all).
 """
@@ -49,8 +51,8 @@ def test_import_one_hf_success_settles_record():
     measured size, upserted into the store."""
     _seed_hf_cold_cache("org/u1")
     st = state_mod.store()
-    rec, reason = discovery.import_one(st, "huggingface", repo_id="org/u1")
-    assert reason is None
+    rec, refusal = discovery.import_one(st, "huggingface", repo_id="org/u1")
+    assert refusal is None
     assert rec["id"] == "org--u1"
     assert rec["status"] == "done"
     assert rec["message"] == "imported (pre-existing model)"
@@ -62,43 +64,47 @@ def test_import_one_hf_success_settles_record():
 
 
 def test_import_one_hf_repo_not_in_cache():
-    """Arch m10 reason: a repo that is not on disk is not importable."""
-    rec, reason = discovery.import_one(state_mod.store(), "huggingface",
-                                       repo_id="org/ghost")
+    """Arch m10 refusal: a repo that is not on disk is not importable."""
+    rec, refusal = discovery.import_one(state_mod.store(), "huggingface",
+                                        repo_id="org/ghost")
     assert rec is None
-    assert reason == "repo org/ghost not found in the local HF cache"
+    assert refusal.reason == "repo org/ghost not found in the local HF cache"
+    assert refusal.status_code == 400
 
 
 def test_import_one_hf_bad_repo_id_shape():
-    rec, reason = discovery.import_one(state_mod.store(), "huggingface",
-                                       repo_id="noslash")
+    rec, refusal = discovery.import_one(state_mod.store(), "huggingface",
+                                        repo_id="noslash")
     assert rec is None
-    assert reason == "repo_id 'org/repo' required"
+    assert refusal.reason == "repo_id 'org/repo' required"
+    assert refusal.status_code == 400
 
 
 def test_import_one_hf_already_tracked():
-    """Idempotency reason (409 class): a second import of the same repo
+    """Idempotency refusal (409): a second import of the same repo
     must not double-track it."""
     _seed_hf_cold_cache("org/dup")
     st = state_mod.store()
     st.upsert(state_mod.new_record(id="org--dup", name="org/dup",
                                    source="huggingface", repo_id="org/dup",
                                    status="done"))
-    rec, reason = discovery.import_one(st, "huggingface", repo_id="org/dup")
+    rec, refusal = discovery.import_one(st, "huggingface", repo_id="org/dup")
     assert rec is None
-    assert reason == "model already tracked: org--dup"
+    assert refusal.reason == "model already tracked: org--dup"
+    assert refusal.status_code == 409
 
 
 @pytest.mark.parametrize("bad_dir",
                          ["/abs/path", "sub/dir", "..", ".", "4040-ghost"])
 def test_import_one_civitai_model_dir_rejections(bad_dir):
-    """C1 validation reasons: model_dir must be a single existing
+    """C1 validation refusals: model_dir must be a single existing
     directory name directly under $MODEL_ROOT/civitai."""
-    rec, reason = discovery.import_one(state_mod.store(), "civitai.com",
-                                       model_dir=bad_dir)
+    rec, refusal = discovery.import_one(state_mod.store(), "civitai.com",
+                                        model_dir=bad_dir)
     assert rec is None
-    assert reason == ("model_dir must be an existing directory directly "
-                      "under $MODEL_ROOT/civitai")
+    assert refusal.reason == ("model_dir must be an existing directory directly "
+                              "under $MODEL_ROOT/civitai")
+    assert refusal.status_code == 400
 
 
 def test_import_one_civitai_escape_rejected(tmp_path):
@@ -109,16 +115,18 @@ def test_import_one_civitai_escape_rejected(tmp_path):
     os.makedirs(config.CIVITAI_DIR_COLD, exist_ok=True)
     os.symlink(str(outside),
                os.path.join(config.CIVITAI_DIR_COLD, "9999-escape"))
-    rec, reason = discovery.import_one(state_mod.store(), "civitai.com",
-                                       model_dir="9999-escape")
+    rec, refusal = discovery.import_one(state_mod.store(), "civitai.com",
+                                        model_dir="9999-escape")
     assert rec is None
-    assert reason == "model_dir escapes the civitai root"
+    assert refusal.reason == "model_dir escapes the civitai root"
+    assert refusal.status_code == 400
 
 
 def test_import_one_unknown_source():
-    rec, reason = discovery.import_one(state_mod.store(), "torrent.example")
+    rec, refusal = discovery.import_one(state_mod.store(), "torrent.example")
     assert rec is None
-    assert reason == "cannot import source: torrent.example"
+    assert refusal.reason == "cannot import source: torrent.example"
+    assert refusal.status_code == 400
 
 
 def test_import_one_civitai_success_stamps_record(monkeypatch):
@@ -139,9 +147,9 @@ def test_import_one_civitai_success_stamps_record(monkeypatch):
     monkeypatch.setattr(CivitaiSource, "fetch_model",
                         lambda self, mid: payload)
     st = state_mod.store()
-    rec, reason = discovery.import_one(st, "civitai.com",
-                                       model_dir="4242-test-model")
-    assert reason is None
+    rec, refusal = discovery.import_one(st, "civitai.com",
+                                        model_dir="4242-test-model")
+    assert refusal is None
     assert rec["id"] == "civitai-4242-test-model"
     assert rec["status"] == "done"
     assert rec["civitai_version_id"] == 77
@@ -162,9 +170,9 @@ def test_import_one_civitai_fetch_failure_keeps_unresolved_record(monkeypatch):
 
     monkeypatch.setattr(CivitaiSource, "fetch_model", boom)
     st = state_mod.store()
-    rec, reason = discovery.import_one(st, "civitai.com",
-                                       model_dir="5555-flaky")
-    assert reason is None
+    rec, refusal = discovery.import_one(st, "civitai.com",
+                                        model_dir="5555-flaky")
+    assert refusal is None
     assert rec["id"] == "civitai-5555-flaky"
     assert rec["status"] == "done"
     assert not rec.get("civitai_version_id")
@@ -174,7 +182,7 @@ def test_import_one_civitai_fetch_failure_keeps_unresolved_record(monkeypatch):
 
 def test_import_one_civitai_budget_exhausted_is_429_class():
     """R6-P4 (Security M-3): with the shared remote-lookup budget
-    exhausted, the core answers the 429-class reason and writes NO
+    exhausted, the core answers the 429-class refusal and writes NO
     record (the upsert happens after the fetch block)."""
     _seed_civitai_dir("6060-busy")
     held = 0
@@ -182,10 +190,12 @@ def test_import_one_civitai_budget_exhausted_is_429_class():
         held += 1
     try:
         st = state_mod.store()
-        rec, reason = discovery.import_one(st, "civitai.com",
-                                           model_dir="6060-busy")
+        rec, refusal = discovery.import_one(st, "civitai.com",
+                                            model_dir="6060-busy")
         assert rec is None
-        assert reason == "too many concurrent imports in flight; retry shortly"
+        assert refusal.reason == ("too many concurrent imports in flight; "
+                                  "retry shortly")
+        assert refusal.status_code == 429
         assert st.get("civitai-6060-busy") is None
     finally:
         for _ in range(held):
@@ -201,22 +211,23 @@ def test_import_one_civitai_non_numeric_dir_makes_no_remote_call(monkeypatch):
     monkeypatch.setattr(CivitaiSource, "fetch_model",
                         lambda self, mid: calls.append(mid))
     st = state_mod.store()
-    rec, reason = discovery.import_one(st, "civitai.com",
-                                       model_dir="legacy-nodir")
-    assert reason is None
+    rec, refusal = discovery.import_one(st, "civitai.com",
+                                        model_dir="legacy-nodir")
+    assert refusal is None
     assert calls == []
     assert rec["civitai_model_id"] is None
     assert rec["civitai_version_id"] is None
 
 
 def test_import_one_civitai_already_tracked():
-    """Idempotency reason (409 class) on the Civitai side."""
+    """Idempotency refusal (409) on the Civitai side."""
     _seed_civitai_dir("7777-dup")
     st = state_mod.store()
     st.upsert(state_mod.new_record(
         id="civitai-7777-dup", name="dup", source="civitai.com",
         civitai_model_id=7777, civitai_dir="7777-dup", status="done"))
-    rec, reason = discovery.import_one(st, "civitai.com",
-                                       model_dir="7777-dup")
+    rec, refusal = discovery.import_one(st, "civitai.com",
+                                        model_dir="7777-dup")
     assert rec is None
-    assert reason == "model already tracked: civitai-7777-dup"
+    assert refusal.reason == "model already tracked: civitai-7777-dup"
+    assert refusal.status_code == 409

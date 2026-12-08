@@ -43,6 +43,29 @@ from .util import dir_size, scrub_error
 log = logging.getLogger("hf_ui.discovery")
 
 
+def tracked_sets(records: dict) -> dict[str, set]:
+    """The three tracked-set derivations (record ids, HF repo_ids,
+    Civitai model dirs) every discover_untracked() call site feeds
+    from the st.models(strip_files=True) view (themed review, Arch
+    Minor-6: the ~4-line derivation was triplicated across
+    server.list_models / the old import-all route / workflows.
+    _job_import_all).
+
+    Takes the already-fetched view instead of the store so a caller
+    that ALSO needs the records (list_models enriches them for the
+    poll payload) fetches ONCE — st.models() deep-copies every
+    record (server.list_models's Perf H1 note), and the old route's
+    second fetch was exactly the cost the pre-check removal (themed
+    review, Perf #2) was out to save."""
+    return {
+        "ids": {rec["id"] for rec in records.values() if rec.get("id")},
+        "repo_ids": {rec["repo_id"] for rec in records.values()
+                     if rec.get("repo_id")},
+        "civitai_dirs": {rec["civitai_dir"] for rec in records.values()
+                         if rec.get("civitai_dir")},
+    }
+
+
 def discover_untracked(tracked_repo_ids: set, tracked_civitai_dirs: set,
                        tracked_ids: frozenset = frozenset()) -> list[dict]:
     """Models present on disk but not tracked in state.
@@ -162,8 +185,33 @@ def settle_imported(st, rec: ModelRecord, log_label: str) -> dict:
 # Per-model import core (round-15 F-6: import-all)
 # ---------------------------------------------------------------------------
 
+class ImportRefusal:
+    """An expected import precondition failure: the human-readable
+    reason (byte-identical to the old route error text) + the HTTP
+    status code the route maps it to.
+
+    Themed review, Arch Medium-4 ("the most fragile seam"): the route
+    used to recover 409-vs-429-vs-400 from reason-string PREFIXES
+    (server._import_reason_status()) — the wording WAS load-bearing
+    control flow. The code now rides with the reason AT THE SOURCE,
+    so renaming a message can never change a status code (and the
+    import-all job classifies its skipped/failed counters on the
+    code, not the text)."""
+    __slots__ = ("reason", "status_code")
+
+    def __init__(self, reason: str, status_code: int) -> None:
+        self.reason = reason
+        self.status_code = status_code
+
+
+def _refuse(reason: str, status_code: int) -> tuple[None, ImportRefusal]:
+    """import_one()'s refusal shape: (None, ImportRefusal)."""
+    return None, ImportRefusal(reason, status_code)
+
+
 def import_one(st, source: str, *, repo_id: str | None = None,
-               model_dir: str | None = None) -> tuple[dict | None, str | None]:
+               model_dir: str | None = None) -> tuple[dict | None,
+                                                     ImportRefusal | None]:
     """Import (track) ONE unmanaged on-disk model without downloading;
     never raises for an expected precondition.
 
@@ -174,9 +222,12 @@ def import_one(st, source: str, *, repo_id: str | None = None,
     the request path).
 
     Returns ``(record, None)`` on success — the same persisted record
-    ``settle_imported()`` returns — or ``(None, reason)`` where reason
-    is the byte-identical error text the old inline route used to
-    return (the route now only maps reason -> status code).
+    ``settle_imported()`` returns — or ``(None, refusal)`` where
+    refusal is an ``ImportRefusal``: ``refusal.reason`` is the
+    byte-identical error text the old inline route used to return and
+    ``refusal.status_code`` the status code that text maps to (the
+    old route-side reason-prefix -> status recovery is gone — see
+    ImportRefusal).
 
     Civitai best-effort fetch (F4): for a Civitai dir this makes the
     same best-effort remote metadata fetch the route used to make, so
@@ -189,7 +240,8 @@ def import_one(st, source: str, *, repo_id: str | None = None,
     flags a false "new version" until that check records the baseline.
     The fetch runs under the shared REMOTE_LOOKUP_SEM non-blocking
     acquire — budget exhausted ->
-    ``(None, "too many concurrent imports in flight; retry shortly")``
+    ``(None, ImportRefusal("too many concurrent imports in flight; "
+    "retry shortly", 429))``
     with no record written (the upsert happens after this block, so a
     budget-exhausted answer has no side effects). A fetch failure keeps
     the (unresolved) record; it settles on the first successful update
@@ -197,7 +249,7 @@ def import_one(st, source: str, *, repo_id: str | None = None,
     """
     if source == "huggingface":
         if not repo_id or "/" not in repo_id:
-            return None, "repo_id 'org/repo' required"
+            return _refuse("repo_id 'org/repo' required", 400)
         # R6-B5: HF repo ids are case-insensitive — canonicalize after
         # the format check so a client cannot fabricate a case-variant
         # twin of a tracked repo (record id + cache dir are
@@ -214,11 +266,11 @@ def import_one(st, source: str, *, repo_id: str | None = None,
             # (lowercased) id.
             cache_dir = hf_repo_dir_on_disk(config.HF_HOME_COLD, repo_id)
             if cache_dir is None:
-                return (None,
-                        f"repo {repo_id} not found in the local HF cache")
+                return _refuse(f"repo {repo_id} not found in the local HF "
+                               f"cache", 400)
         mid = record_id_for("huggingface", repo_id=repo_id)
         if st.get(mid):
-            return None, f"model already tracked: {mid}"
+            return _refuse(f"model already tracked: {mid}", 409)
         rec = state_mod.new_record(
             id=mid, source="huggingface", name=repo_id, repo_id=repo_id,
             status="done", message="imported (pre-existing model)",
@@ -240,11 +292,11 @@ def import_one(st, source: str, *, repo_id: str | None = None,
                or model_dir in (".", "..")
                or not os.path.isdir(os.path.join(config.CIVITAI_DIR_COLD, model_dir)))
         if bad:
-            return (None, "model_dir must be an existing directory directly "
-                          "under $MODEL_ROOT/civitai")
+            return _refuse("model_dir must be an existing directory directly "
+                           "under $MODEL_ROOT/civitai", 400)
         d = os.path.realpath(os.path.join(config.CIVITAI_DIR_COLD, model_dir))
         if not d.startswith(os.path.realpath(config.CIVITAI_DIR_COLD) + os.sep):
-            return None, "model_dir escapes the civitai root"
+            return _refuse("model_dir escapes the civitai root", 400)
         m = re.match(r"^(\d+)-(.*)$", model_dir)
         model_id = int(m.group(1)) if m else None
         # Review Bugs LOW-5: slugify the suffix so the record-id matches
@@ -254,7 +306,7 @@ def import_one(st, source: str, *, repo_id: str | None = None,
         slug = slugify(m.group(2) if m else model_dir)
         mid = record_id_for(source, civitai_model_id=model_id, slug=slug)
         if st.get(mid):
-            return None, f"model already tracked: {mid}"
+            return _refuse(f"model already tracked: {mid}", 409)
         rec = state_mod.new_record(
             id=mid, source=source, name=slug,
             civitai_model_id=model_id, civitai_dir=model_dir,
@@ -272,8 +324,8 @@ def import_one(st, source: str, *, repo_id: str | None = None,
             # this block, so a budget-exhausted answer has no side
             # effects.
             if not REMOTE_LOOKUP_SEM.acquire(blocking=False):
-                return (None,
-                        "too many concurrent imports in flight; retry shortly")
+                return _refuse("too many concurrent imports in flight; "
+                               "retry shortly", 429)
             try:
                 src = get_source(source)
                 # R8-S2: fetch_model()/latest_version() are the single
@@ -291,7 +343,7 @@ def import_one(st, source: str, *, repo_id: str | None = None,
                 # R6-P4: release only what was acquired.
                 REMOTE_LOOKUP_SEM.release()
         return settle_imported(st, rec, f"Civitai model dir: {model_dir}"), None
-    return None, f"cannot import source: {source}"
+    return _refuse(f"cannot import source: {source}", 400)
 
 
 # ---------------------------------------------------------------------------

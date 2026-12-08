@@ -43,6 +43,12 @@ class ModelRecord(TypedDict, total=False):
     busy: bool
 
 
+# Note length cap for the request schemas' `note` field
+# (server.AddModelRequest.note + server.SetNoteRequest.note — one
+# constant, one contract for the same field; themed review, Ponytail
+# N3: the 1024 literal was cross-referenced at both schema sites).
+NOTE_MAX_LENGTH = 1024
+
 # Statuses in which a record's files are being mutated; destructive or
 # conflicting operations refuse to run while one of these is active (H5).
 # ("pending" counts as busy for the 409 guard even though no job runs yet.)

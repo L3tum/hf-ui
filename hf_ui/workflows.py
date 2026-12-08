@@ -352,52 +352,67 @@ def _job_import_all():
     never synchronously on the request path — because each Civitai
     item can cost up to ~30 s of remote metadata fetches.
 
-    Sequential by design (no nested pool): the shared remote-lookup
-    semaphore (sources.base.REMOTE_LOOKUP_SEM) already caps global
+    Sequential by design (no nested pool): REMOTE_LOOKUP_SEM admits
+    MAX_CONCURRENT_REMOTE_CALLS (4) concurrent remote lookups, so a
+    parallel loop WOULD get some remote parallelism — the honest
+    rationale is scale, not the semaphore: at LAN scale (a handful of
+    unmanaged dirs) sequential best-effort import is the simpler,
+    ordered, log-readable choice, and the shared remote-lookup
+    semaphore still bounds the worst case. (Themed review, Perf #3:
+    the old wording claimed the semaphore "already caps global
     remote-call concurrency, so a parallel loop would not buy remote
-    parallelism the budget allows; at LAN scale (a handful of unmanaged
-    dirs) sequential best-effort import is simply the right thing.
+    parallelism" — inaccurate; parallelization was rated optional at
+    this scale and stays off.)
 
     Each item goes through discovery.import_one() — the same core the
     single-import route uses: expected preconditions (already tracked,
-    not on disk, budget exhausted) are counters, not exceptions. An
-    UNEXPECTED exception from the import core is logged (message
-    scrubbed — exception text may embed secrets) and the loop
-    continues: one bad item must never abort the rest.
+    not on disk, budget exhausted) arrive as ImportRefusal, not
+    exceptions, and the refusal's STATUS CODE classifies the counter
+    (409 already-tracked = skipped; anything else = failed — themed
+    review, Arch Medium-4: not the reason text). An UNEXPECTED
+    exception from the import core is logged (message scrubbed —
+    exception text may embed secrets) and the loop continues: one bad
+    item must never abort the rest.
 
-    At job start: snapshot the current tracked sets (repo_ids /
-    civitai_dirs / record ids) and take the discovery list from that
-    snapshot — the same inputs GET /api/models uses.
+    An EMPTY discovery list is the job's own business now (themed
+    review, Perf #2: the route's pre-request-path pre-check is gone —
+    see import_all_discovered): the loop is a no-op and the summary
+    line carries the "nothing to import" wording.
+
+    At job start: snapshot the current tracked sets via
+    discovery.tracked_sets() (record ids / repo_ids / civitai_dirs —
+    the single owner of the derivation, themed review, Arch Minor-6)
+    and take the discovery list from that snapshot — the same inputs
+    GET /api/models uses.
     """
     st = state_mod.store()
-    records = st.models(strip_files=True)
-    tracked_repo_ids = {r["repo_id"] for r in records.values()
-                        if r.get("repo_id")}
-    tracked_civitai_dirs = {r["civitai_dir"] for r in records.values()
-                            if r.get("civitai_dir")}
-    tracked_ids = {r["id"] for r in records.values() if r.get("id")}
-    items = discovery.discover_untracked(tracked_repo_ids,
-                                         tracked_civitai_dirs, tracked_ids)
+    sets = discovery.tracked_sets(st.models(strip_files=True))
+    items = discovery.discover_untracked(sets["repo_ids"],
+                                         sets["civitai_dirs"],
+                                         sets["ids"])
     imported = skipped = failed = 0
     for item in items:
         label = item.get("repo_id") or item.get("model_dir")
         try:
-            rec, reason = discovery.import_one(
+            rec, refusal = discovery.import_one(
                 st, item["source"],
                 repo_id=item.get("repo_id"), model_dir=item.get("model_dir"))
             if rec is not None:
                 imported += 1
-            elif reason.startswith("model already tracked:"):
-                # A concurrent single-import between snapshot and this
-                # item: benign.
+            elif refusal.status_code == 409:
+                # "model already tracked" — a concurrent single-import
+                # between snapshot and this item: benign.
                 skipped += 1
                 log.info("import-all: %s already tracked; skipping", label)
             else:
                 failed += 1
-                log.warning("import-all: %s not imported: %s", label, reason)
+                log.warning("import-all: %s not imported: %s",
+                            label, refusal.reason)
         except Exception as e:
             # util.scrub_error — exception text may embed secrets.
             failed += 1
             log.exception("import-all: %s raised: %s", label, scrub_error(e))
-    log.info("import-all done: %d imported, %d skipped (already tracked), %d failed",
-             imported, skipped, failed)
+    log.info("import-all done: %d imported, %d skipped (already tracked), "
+             "%d failed%s",
+             imported, skipped, failed,
+             " (nothing to import)" if not items else "")

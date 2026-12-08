@@ -2,14 +2,20 @@
 unmanaged on-disk model as one tracked background job.
 
 Contract: always 202 — {"queued": true} when the "import-all" job was
-started; {"queued": false, "reason": "nothing to import"} when nothing
-is unmanaged; {"queued": false, "reason": "import already running"} on
-runner refusal (the shape mirrors check-all's refusal exactly). The job
-reuses discovery.import_one() per item: expected preconditions count as
-skipped/failed (never raised), an UNEXPECTED core exception is logged
-(message scrubbed) and the loop continues, and the job ends with the
+started, which is ALWAYS when the runner accepts it (themed review,
+Perf #2: the route no longer pre-scans the discovered list on the
+request path — an empty list simply queues and the job itself logs
+the no-op summary with the "nothing to import" wording); {"queued":
+false, "reason": "import already running"} on runner refusal (the
+shape mirrors check-all's refusal exactly). The job reuses
+discovery.import_one() per item: expected preconditions arrive as
+ImportRefusal and count as skipped (status 409) / failed (any other
+status code — themed review, Arch Medium-4: the code, not the reason
+text, classifies), an UNEXPECTED core exception is logged (message
+scrubbed) and the loop continues, and the job ends with the
 "import-all done: N imported, M skipped (already tracked), K failed"
-summary line.
+summary line — suffixed " (nothing to import)" when the discovery
+list was empty.
 """
 import logging
 import os
@@ -54,18 +60,35 @@ def _wait_for(desc, fn, deadline_s=10.0, interval_s=0.05):
     raise AssertionError(f"timed out waiting for: {desc}")
 
 
-def test_import_all_nothing_on_disk_is_not_queued(client):
-    """No unmanaged models on disk -> the job is never started."""
+def test_import_all_nothing_on_disk_still_queues_and_logs_noop(client,
+                                                               caplog):
+    """Themed review (Perf #2 / F-6): the route no longer pre-scans the
+    discovery list on the request path — nothing on disk STILL queues
+    (202 + {"queued": true}), and the job itself logs the no-op
+    summary with the "nothing to import" wording.
+
+    (Supersedes the old pin that asserted the route answered
+    {"queued": false, "reason": "nothing to import"} — the pre-check
+    is gone; the UI's disabled button already keeps users out of the
+    empty case, so this API-only path is for curl users.)"""
+    caplog.set_level(logging.INFO, logger="hf_ui.workflows")
     r = client.post("/api/discovered/import-all")
     assert r.status_code == 202, r.text
-    assert r.json() == {"queued": False, "reason": "nothing to import"}
+    assert r.json() == {"queued": True}
+    _wait_for("no-op import-all job to finish",
+              lambda: "import-all" not in server.runner.running_keys())
+    assert ("import-all done: 0 imported, 0 skipped (already tracked), "
+            "0 failed (nothing to import)") in caplog.text
 
 
-def test_import_all_queues_and_imports_hf_and_civitai(client, monkeypatch):
+def test_import_all_queues_and_imports_hf_and_civitai(client, monkeypatch,
+                                                      caplog):
     """The happy path: HF + Civitai items on disk -> the job imports
     BOTH through the same per-model core (record shape byte-identical
-    to a single-import), and a second POST afterwards is refused as
-    'nothing to import' (the route's discovery list uses the same
+    to a single-import). Themed review (Perf #2): a second POST
+    afterwards — everything is tracked now — STILL queues (the
+    pre-check moved into the job), and that job logs the zero-import
+    'nothing to import' summary (the discovery list uses the same
     tracked-set inputs as GET /api/models)."""
     _seed_hf_cold_cache("org/all1")
     _seed_civitai_dir("12345-fake-model")
@@ -80,6 +103,7 @@ def test_import_all_queues_and_imports_hf_and_civitai(client, monkeypatch):
     }
     monkeypatch.setattr(CivitaiSource, "fetch_model",
                         lambda self, mid: payload)
+    caplog.set_level(logging.INFO, logger="hf_ui.workflows")
 
     r = client.post("/api/discovered/import-all")
     assert r.status_code == 202, r.text
@@ -105,10 +129,16 @@ def test_import_all_queues_and_imports_hf_and_civitai(client, monkeypatch):
     civ_full = client.get("/api/models/civitai-12345-fake-model").json()
     assert civ_full["files"] and civ_full["files"][0]["api_name"] == "v1.bin"
 
-    # Nothing left unmanaged -> the second POST is not queued.
+    # Nothing left unmanaged -> the second POST still queues (themed
+    # review: the pre-check moved into the job) and that job logs the
+    # zero-import no-op summary.
     r2 = client.post("/api/discovered/import-all")
     assert r2.status_code == 202, r2.text
-    assert r2.json() == {"queued": False, "reason": "nothing to import"}
+    assert r2.json() == {"queued": True}
+    _wait_for("second no-op import-all job to finish",
+              lambda: "import-all" not in server.runner.running_keys())
+    assert ("import-all done: 0 imported, 0 skipped (already tracked), "
+            "0 failed (nothing to import)") in caplog.text
 
 
 def test_import_all_refused_while_job_holds_key(client):
