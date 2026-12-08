@@ -236,6 +236,27 @@ wiring-level mode matrix by `tests/api/test_oidc_auth.py`).
   500-class crash, and the user object surfaced by
   `GET /api/auth/status` is built exclusively from a VERIFIED
   id_token (missing claims -> null fields).
+- **Malformed IdP-served input (themed review).** Anything the IdP
+  *serves* is hostile input here: a non-object metadata/JWKS document,
+  a non-object JWK entry, a JWK entry missing `n`/`e` (or EC
+  components), and an id_token missing `exp` or carrying a
+  non-numeric one all normalize to clean envelope responses at the
+  source (401/400-class — the login route's own upstream-fetch-failure
+  path is the 502 envelope) — NEVER a 500-class crash. The gate adds a
+  backstop that fails CLOSED: any unexpected verification exception
+  the normalizers did not catch is treated as unauthenticated (401),
+  with a scrubbed log line.
+- **Negative caching of failed IdP fetches (themed review).** A failed
+  metadata/JWKS fetch is cached for ~15 s, so an IdP outage does not
+  re-issue a fresh 10 s fetch on every request (retry amplification);
+  repeat calls inside the window get the scrubbed "recent failure
+  still cached; retry shortly" message (same envelope shapes).
+- **Event-loop offload (themed review).** The gate runs
+  `is_authenticated()` via `anyio.to_thread.run_sync` (worker-thread
+  pool) on purpose: on a metadata/JWKS cache miss that check makes
+  blocking `requests.get(timeout=10)` calls, and on the event loop
+  they would freeze the WHOLE app (every in-flight request included)
+  for up to ~20-40 s against a slow or unreachable IdP.
 - **Authorization-code flow.** `GET /api/auth/login` mints a
   256-bit cryptographically random `state` (`secrets.token_urlsafe`),
   stored single-use for 10 minutes; the callback validates + consumes
@@ -245,6 +266,13 @@ wiring-level mode matrix by `tests/api/test_oidc_auth.py`).
   sends `client_secret` server-side to the IdP only; the secret never
   appears in any response or header, and it is added to the
   secret-scrub pass (HP-1) alongside `CIVITAI_API_KEY` / `HF_TOKEN`.
+- **Bounded `state` store (themed review).** The single-use `state`
+  store is capped at 10,000 entries (evict-oldest — an evicted state
+  simply hits the existing unknown-state 400 path, so the cap adds no
+  new failure mode). The cap bounds UNAUTHENTICATED memory usage:
+  `GET /api/auth/login` is auth-exempt, so minting is reachable
+  without any credentials and an uncapped store would grow without
+  limit under an unauthenticated client.
 - **Logout.** `POST /api/auth/logout` deletes the cookie (Max-Age=0)
   and is deliberately unauthenticated: logging out a session that is
   already invalid is harmless, and the worst case of a cross-origin
@@ -274,11 +302,30 @@ wiring-level mode matrix by `tests/api/test_oidc_auth.py`).
   exchanged id_token, which is the standard mitigation when the
   relying party has no persistent per-user session state to bind a
   nonce to.
+- **Dependency note.** `pyjwt==2.15.1` is explicitly pinned
+  (`requirements.txt` carries the rationale): PyJWT < 2.12.0 accepted
+  a JWS carrying a `crit` header parameter it does not understand
+  (CVE-2026-32597, CVSS 7.5). JWKS key conversion is delegated to
+  PyJWT's own `from_jwk` (dispatched on `kty`, RSA/EC), and everything
+  it raises is wrapped into the same clean-failure contract — side
+  benefit: an EC JWK missing `crv` is now rejected instead of being
+  implicitly interpreted as P-256 (the accepted RS256/ES256 set is
+  unchanged).
 - **`GET /` entry redirect.** In OIDC mode an unauthenticated browser
-  hitting `/` gets a 302 to `/api/auth/login` (the middleware passes
-  exactly that path through to the route, which performs the same
-  verification); every other unauthenticated API path gets 401 +
+  hitting `/` gets a 302 to `/api/auth/login` ISSUED BY THE AUTH GATE
+  ITSELF — `oidc.auth_middleware` issues the redirect directly; the
+  page route no longer re-verifies (themed review: the gate already
+  ran the verification for this request, so passing the path through
+  would have paid for the SAME JWT verification twice on this hot
+  route); every other unauthenticated API path gets 401 +
   `WWW-Authenticate: Bearer realm="hf-ui"`.
+- **Multi-value `X-Forwarded-Proto` (themed review).** A
+  comma-separated `X-Forwarded-Proto` (multi-proxy chains) takes the
+  RIGHTMOST entry — the proxy closest to us — the same idiom as the
+  `X-Forwarded-Host` split; without it a double-proxied request would
+  use the whole `"https, http"` string as the scheme, deriving a
+  garbage public origin (and with it the redirect URI and the cookie
+  `Secure` decision).
 - **Single-process assumption.** The `state` store and the
   metadata/JWKS caches are in-process (module-level dict + lock, the
   same treatment as every other hf-ui cache — no file locks), so the

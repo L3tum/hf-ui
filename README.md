@@ -46,10 +46,11 @@ port 8080 is reachable beyond your LAN.
   `models--*` dirs, civitai dirs) but not tracked are listed under
   *Unmanaged on disk* with **Import** — so models downloaded outside hf-ui can
   be imported and managed without re-downloading. **Import all** imports the
-  whole list as one tracked background job ("import-all", sequential — the
-  shared remote-lookup budget already caps remote-call concurrency; each item
-  goes through the same per-model import core as the per-row **Import**
-  button).
+  whole list as one tracked background job ("import-all", sequential —
+  each item goes through the same per-model import core as the per-row
+  **Import** button); it queues unconditionally, so with a
+  fully-managed library the job simply logs its no-op summary and
+  exits.
 - **Delete**: removes cold + hot copies (guarded to `$MODEL_ROOT` /
   `$HOT_MODEL_ROOT`) and the state record.
 - **Normalize GGUF links**: one button creates the stable-name symlinks
@@ -144,7 +145,13 @@ from each request's public origin, honoring `X-Forwarded-Proto` /
 `X-Forwarded-Host` behind a TLS-terminating proxy). The session cookie
 is marked `Secure` only when the request actually arrives over HTTPS —
 on a plain-HTTP LAN deployment it is intentionally **not** `Secure`,
-or the browser would never send it back.
+or the browser would never send it back. For non-loopback / proxied
+deployments, set `HF_UI_OIDC_REDIRECT_URI` explicitly to the URI
+registered at the IdP — the derived value follows the request's `Host`
+/ `X-Forwarded-Host` headers, which are attacker-influenced behind
+some proxies (the IdP's registered-URI exact-match enforcement is the
+backstop, but an explicit value removes any doubt). Loopback dev
+deployments can rely on the derived default.
 
 If you ALSO set `HF_UI_USERNAME`/`HF_UI_PASSWORD`, a matching
 `Authorization: Basic` header authenticates requests even without the
@@ -258,13 +265,13 @@ Civitai files live in `$MODEL_ROOT/civitai/<modelId>-<slug>/` (cold) and
 | POST | `/api/models/{id}/update` | re-download current remote state → 202 |
 | DELETE | `/api/models/{id}` | queue delete → 202 |
 | POST | `/api/models/{id}/check-updates` | check this model now |
-| POST | `/api/models/check-updates` | check all → 202 background job (`{"queued": true}`) |
+| POST | `/api/models/check-updates` | check all → 202 background job — body `{"force": bool}` required (422 without); `{"queued": true, "force": ...}` when accepted, `{"queued": false, "reason": "check already running"}` when the job is already running |
 | GET | `/api/auth/status` | auth-mode probe: `{"mode": "oidc"\|"basic"\|"open", "authenticated": bool, "user": {sub,name,email}\|null}` — auth-exempt (the UI calls it on load) |
-| GET | `/api/auth/login` | OIDC mode only: 302 to the IdP's authorization endpoint (400 envelope when OIDC is not configured) |
-| GET | `/api/auth/callback?code=&state=` | OIDC mode only: ends the flow — sets the session cookie + 302 to `/` (unknown/expired `state` → 400 envelope) |
+| GET | `/api/auth/login` | OIDC mode only: 302 to the IdP's authorization endpoint (400 envelope when OIDC is not configured; 502 envelope when the IdP's metadata fetch fails) |
+| GET | `/api/auth/callback?code=&state=` | OIDC mode only: ends the flow — sets the session cookie + 302 to `/` (unknown/expired `state` → 400 envelope; code exchange / id_token verification failure → 401 envelope) |
 | POST | `/api/auth/logout` | deletes the session cookie → `{"ok": true}`; no auth required by design |
 | POST | `/api/discovered/import` | track an existing on-disk model without downloading; for Civitai dirs a best-effort remote metadata fetch records version id + files so the update badge settles |
-| POST | `/api/discovered/import-all` | import every unmanaged on-disk model → 202 background job (`{"queued": true}`, or `{"queued": false, "reason": ...}` when nothing is unmanaged / the job is already running) |
+| POST | `/api/discovered/import-all` | import every unmanaged on-disk model → 202 background job — `{"queued": true}` whenever the runner accepts (even for a fully-managed library; the job then logs its no-op summary and exits); the only refusal shape is the runner's `{"queued": false, "reason": "import already running"}` |
 | POST | `/api/normalize-gguf` | create the `model.gguf` / `mmproj.gguf` / `draft.gguf` symlinks in every dir under `$MODEL_ROOT/gguf`; returns the per-dir summary (`{linked, unchanged, skipped, missing, dirs[]}`) |
 
 Notes on the API:
@@ -341,6 +348,10 @@ by hand; records carry `source`, `repo_id` / `civitai_model_id`,
   fix the HTTP request-smuggling / auth-bypass advisory (CVE-2026-48710,
   needing `starlette >=1.0.1`). `starlette` is pinned explicitly so a
   future `fastapi` bump cannot silently regress it.
+- `pyjwt` is pinned to 2.15.1 (`requirements.txt`, explicit pin):
+  PyJWT < 2.12.0 accepted JWSes carrying a `crit` header parameter it
+  does not understand (CVE-2026-32597, CVSS 7.5) — kept explicit so a
+  future bump cannot silently regress the OIDC verification path.
 - **Startup reconciliation:** records left in a busy status by a dead
   process are settled to `error` at boot and stale `*.part` Civitai files
   are swept (full treatment: `docs/SECURITY.md` — Stuck jobs / CRIT-2).

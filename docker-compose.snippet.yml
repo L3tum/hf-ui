@@ -47,6 +47,9 @@ services:
       # HF_UI_OIDC_CLIENT_SECRET: "${HF_UI_OIDC_CLIENT_SECRET}"
       # HF_UI_OIDC_REDIRECT_URI: ""   # empty = derived from the request's
       #                               # public origin + /api/auth/callback
+      #                               # (Host / X-Forwarded-Host driven — for
+      #                               # non-loopback / proxied deployments set
+      #                               # it explicitly to the registered URI)
       # ---------------------------------------------------------------------
       # CIVITAI_API_KEY: "..."   # optional, needed only for gated Civitai downloads
     restart: unless-stopped
