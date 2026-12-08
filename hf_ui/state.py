@@ -367,6 +367,8 @@ def new_record(**fields) -> ModelRecord:
         "include": None,
         # HF revision (branch/tag/PR ref) — None = default branch.
         "revision": None,
+        # User's free-form note about the model; None = no note.
+        "note": None,
         "files": [],
         "hot": False,
         "status": "pending",

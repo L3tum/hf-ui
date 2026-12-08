@@ -194,6 +194,7 @@ Civitai files live in `$MODEL_ROOT/civitai/<modelId>-<slug>/` (cold) and
 | GET | `/api/models` | tracked models (+computed sizes) and `discovered` on-disk models |
 | POST | `/api/models` | add + queue download → 202; 409 with `candidates` for ambiguous Civitai names |
 | GET | `/api/models/{id}` | full record (live progress) |
+| PUT | `/api/models/{id}/note` | set or clear the model's free-form note (`{"note": "..."}`; `null` or `""` clears); no busy guard — the note is metadata, so it stays editable while the model is downloading |
 | POST | `/api/models/{id}/hot` | queue make-hot → 202 |
 | POST | `/api/models/{id}/unhot` | remove hot copy only |
 | POST | `/api/models/{id}/update` | re-download current remote state → 202 |
@@ -249,7 +250,8 @@ Notes on the API:
 `state.json` = `{"version": 1, "models": {<id>: <record>}}` — plain JSON,
 written atomically (temp file + `os.replace`) under a lock. You can read it
 by hand; records carry `source`, `repo_id` / `civitai_model_id`,
-`files[]`, `hot`, `status`, `remote_sha`, `update_available`, etc.
+`files[]`, `hot`, `status`, `note` (free-form user note; `null` = none),
+`remote_sha`, `update_available`, etc.
 
 ## Notes / limitations
 

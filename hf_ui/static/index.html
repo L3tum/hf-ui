@@ -56,6 +56,12 @@
   }
   input:focus, select:focus { border-color: var(--accent-dim); }
   input::placeholder { color: #55617a; }
+  textarea {
+    background: var(--panel2); border: 1px solid var(--border); color: var(--text);
+    border-radius: 6px; padding: 8px 10px; font-size: 13px; outline: none;
+    width: 100%; font-family: inherit; resize: vertical;
+  }
+  textarea:focus { border-color: var(--accent-dim); }
   #add-name { flex: 2 1 320px; }
   #add-dir, #add-include { flex: 1 1 180px; }
   button {
@@ -88,6 +94,13 @@
   .name-cell a { color: var(--blue); text-decoration: none; }
   .name-cell a:hover { text-decoration: underline; }
   .name-cell .rid { display: block; font-family: var(--mono); font-size: 11px; color: var(--muted); margin-top: 2px; }
+  /* Model-note line: visually the same as .msg, plus ellipsis truncation
+     (nowrap + overflow hidden) so a long note never wrecks the table
+     layout; the full text lives in the element's title tooltip. */
+  .name-cell .note-line {
+    display: block; font-size: 11px; color: var(--muted); margin-top: 2px;
+    max-width: 320px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
   .badge {
     display: inline-block; padding: 2px 7px; border-radius: 99px;
     font-size: 11px; font-weight: 600; letter-spacing: .3px;
@@ -183,10 +196,11 @@
         <option value="civitai.com">Civitai (civitai.com)</option>
         <option value="civitai.red">Civitai Red (civitai.red)</option>
       </select>
-      <input id="add-name" placeholder="Paste a model name, org/repo, or Civitai URL">
-      <input id="add-dir" placeholder="destination dir (HF local_dir, optional)">
-      <input id="add-include" placeholder="include patterns, comma-separated (HF only)">
-      <input id="add-revision" placeholder="revision (HF branch/tag, optional)">
+      <input id="add-name" placeholder="Paste a model name, org/repo, or Civitai URL" title="Paste a model name, org/repo, or Civitai URL">
+      <input id="add-dir" placeholder="destination dir (HF local_dir, optional)" title="destination dir (HF local_dir, optional)">
+      <input id="add-include" placeholder="include patterns, comma-separated (HF only)" title="include patterns, comma-separated (HF only)">
+      <input id="add-revision" placeholder="revision (HF branch/tag, optional)" title="revision (HF branch/tag, optional)">
+      <input id="add-note" placeholder="note (what it's for / what makes it special)" title="note (what it's for / what makes it special)">
       <button class="primary" id="add-btn">Add</button>
     </div>
     <div class="hint">Hugging Face: <code>org/repo</code>. Civitai: model name, numeric id, or <code>https://civitai.com/models/12345/...</code></div>
@@ -244,6 +258,21 @@
     <div class="foot">
       <button id="del-cancel">Cancel</button>
       <button class="danger" id="del-confirm">Delete</button>
+    </div>
+  </div>
+</div>
+
+<!-- note editor (set/clear the free-form note; editable while the model
+     is busy — the PUT has no busy guard, so this modal never disables) -->
+<div class="modal-backdrop" id="note-modal">
+  <div class="modal">
+    <h3 id="note-modal-model">Note</h3>
+    <textarea id="note-text" rows="5"></textarea>
+    <div class="hint">Saving an empty note clears it (same as Clear).</div>
+    <div class="foot">
+      <button id="note-cancel">Cancel</button>
+      <button id="note-clear">Clear</button>
+      <button class="primary" id="note-save">Save</button>
     </div>
   </div>
 </div>
@@ -314,6 +343,15 @@ function nameLink(m) {
     return `<a href="https://${m.source}/models/${esc(m.civitai_model_id)}" target="_blank" rel="noopener">${esc(m.name)}</a>`;
   return esc(m.name);
 }
+// Model-note line for the name cell (model-notes feature). "" when there
+// is no note (null/empty both render nothing). The full note goes in the
+// title tooltip because the visible text is ellipsis-truncated by CSS.
+// esc() at both sites (stored-XSS surface, same contract as the other
+// rowHtml interpolation sites).
+function noteHtml(m) {
+  if (!m.note) return "";
+  return `<span class="note-line" title="${esc(m.note)}">${esc(m.note)}</span>`;
+}
 function rowHtml(m) {
   // `busy` comes from the API (single source of truth = BUSY_STATUSES in
   // server.py; the JS no longer mirrors that list — Ponytail N1).
@@ -341,7 +379,7 @@ function rowHtml(m) {
     : humanSize(m.size_bytes);
   return `<tr>
     <td class="name-cell"><span class="nm">${nameLink(m)}</span> ${srcBadge(m)}
-        <span class="rid">${rid}</span></td>
+        <span class="rid">${rid}</span>${noteHtml(m)}</td>
     <td><span class="badge st-${esc(m.status)}">${esc(m.status)}</span>
         ${m.message ? `<span class="msg">${esc(m.message)}</span>` : ""}
         ${m.error ? `<span class="msg" style="color:var(--err)">${esc(m.error)}</span>` : ""}</td>
@@ -351,7 +389,9 @@ function rowHtml(m) {
     <td><div class="act-cell">${updateCell}
         <button class="small" data-action="check-one" data-id="${esc(m.id)}" ${busy ? "disabled" : ""}>check</button></div></td>
     <td><div class="act-cell">${hotCell}</div></td>
-    <td><button class="small danger" data-action="delete" data-id="${esc(m.id)}" ${busy ? "disabled" : ""}>Delete</button></td>
+    <td><div class="act-cell">
+        <button class="small" data-action="note" data-id="${esc(m.id)}">Note</button>
+        <button class="small danger" data-action="delete" data-id="${esc(m.id)}" ${busy ? "disabled" : ""}>Delete</button></div></td>
   </tr>`;
 }
 function discItemHtml(d) {
@@ -626,13 +666,17 @@ async function addModel() {
   const revision = source === "huggingface"
     ? ($("add-revision").value.trim() || null)
     : null;
+  // The note is source-agnostic (works for HF and Civitai alike — the
+  // API applies no per-source refusal), so no double gate here: just
+  // trim + empty->null like the optional fields above.
+  const note = $("add-note").value.trim() || null;
   if (!name) { toast("Enter a model name / org-repo / URL", true); return; }
   $("add-btn").disabled = true;
   try {
-    const { status, body } = await post("/api/models", { source, name, local_dir: localDir, include, revision });
+    const { status, body } = await post("/api/models", { source, name, local_dir: localDir, include, revision, note });
     if (status === 0) return;   // R8-Archm4: fetch rejected; api() toasted
     if (status === 409 && body && body.candidates) {
-      candPayload = { source, local_dir: localDir, include, revision };
+      candPayload = { source, local_dir: localDir, include, revision, note };
       showCand(body.candidates);
       return;
     }
@@ -640,7 +684,7 @@ async function addModel() {
       toast((body && (body.error || body.detail)) || `add failed (${status})`, true);
       return;
     }
-    $("add-name").value = ""; $("add-dir").value = ""; $("add-include").value = ""; $("add-revision").value = "";
+    $("add-name").value = ""; $("add-dir").value = ""; $("add-include").value = ""; $("add-revision").value = ""; $("add-note").value = "";
     toast(`Added: ${body.id} — download queued`);
     refresh();
   } finally {
@@ -676,6 +720,7 @@ async function confirmCand() {
   if (candPayload.local_dir) body.local_dir = candPayload.local_dir;
   if (candPayload.include) body.include = candPayload.include;
   if (candPayload.revision) body.revision = candPayload.revision;
+  if (candPayload.note) body.note = candPayload.note;
   const { status, body: rb } = await post("/api/models", body);
   if (status === 0) return;   // R8-Archm4: fetch rejected; api() toasted
   if (status >= 400) toast((rb && (rb.error || rb.detail)) || "add failed", true);
@@ -730,6 +775,7 @@ document.addEventListener("click", async (e) => {
     case "unhot":    await callOp(`/api/models/${encodeURIComponent(id)}/unhot`, id); break;
     case "update":   await callOp(`/api/models/${encodeURIComponent(id)}/update`, id); break;
     case "check-one":await checkOne(id); break;
+    case "note":     openNote(id); break;
     case "delete":   askDelete(id); break;
     case "import-disc": {
       let payload;
@@ -764,6 +810,40 @@ async function confirmDelete() {
 }
 function closeDel() { $("del-modal").classList.remove("open"); delId = null; }
 
+// --------------------------------------------------------------- note modal
+// The note is metadata, not file state — the PUT has no busy guard, so
+// this modal is never disabled based on m.busy (a downloading model's
+// note is editable; the whole point of the feature).
+let noteId = null;
+function openNote(id) {
+  const m = lastData.models.find((x) => x.id === id);
+  if (!m) return;
+  noteId = id;
+  $("note-modal-model").textContent = `Note — ${m.name || m.id}`;
+  $("note-text").value = m.note || "";
+  $("note-modal").classList.add("open");
+}
+async function putNote(note) {
+  if (!noteId) return;
+  const id = noteId;
+  const { status, body } = await api(`/api/models/${encodeURIComponent(id)}/note`, {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ note }),
+  });
+  if (status === 0) return;   // R8-Archm4: fetch rejected; api() toasted
+  if (status >= 400) {
+    toast((body && (body.error || body.detail)) || `note update failed (${status})`, true);
+    return;
+  }
+  closeNote();
+  toast(`Note ${note === null ? "cleared" : "saved"} for ${id}`);
+  refresh();
+}
+async function saveNote() { await putNote($("note-text").value); }
+async function clearNote() { await putNote(null); }
+function closeNote() { $("note-modal").classList.remove("open"); noteId = null; }
+
 async function importDisc(body) {
   const { status, body: rb } = await post("/api/discovered/import", body);
   if (status === 0) return;   // R8-Archm4: fetch rejected; api() toasted
@@ -793,6 +873,9 @@ $("cand-confirm").onclick = confirmCand;
 $("cand-cancel").onclick = closeCand;
 $("del-confirm").onclick = confirmDelete;
 $("del-cancel").onclick = closeDel;
+$("note-save").onclick = saveNote;
+$("note-clear").onclick = clearNote;
+$("note-cancel").onclick = closeNote;
 $("check-all-btn").onclick = checkAll;
 // Round-14 (script parity): GGUF stable-name symlinks over $MODEL_ROOT/gguf.
 $("normalize-gguf-btn").onclick = async () => {

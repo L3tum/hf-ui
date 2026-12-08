@@ -21,6 +21,9 @@ class ModelRecord(TypedDict, total=False):
     # repo's default branch. Drives snapshot_download(revision=...) and the
     # update check's repo_info(revision=...).
     revision: str | None
+    # User's free-form note about the model; editable at any time, even
+    # while a job is running; None = no note.
+    note: str | None
     files: list[dict]
     hot: bool
     status: str

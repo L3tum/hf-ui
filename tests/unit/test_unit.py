@@ -51,6 +51,40 @@ def test_new_record_has_schema_fields():
         assert field in rec
 
 
+def test_new_record_defaults_note_to_none():
+    """Model-note feature: every new record starts without a note
+    (None = no note; the UI renders nothing for it)."""
+    rec = state_mod.new_record(id="x")
+    assert rec["note"] is None
+
+
+def test_state_update_note_persists_and_roundtrips():
+    """Model-note feature: StateStore.update(mid, note=...) is a
+    field-level write — it sets/overwrites/clears the note without
+    touching other fields, and the value survives a store
+    re-instantiation (i.e. is persisted to disk, not just memory)."""
+    d = tempfile.mkdtemp()
+    path = os.path.join(d, "state.json")
+    store = state_mod.StateStore(path)
+    store.upsert(state_mod.new_record(id="a--b", source="huggingface",
+                                      name="a/b"))
+    assert store.get("a--b")["note"] is None
+
+    store.update("a--b", note="the good one")
+    assert store.get("a--b")["note"] == "the good one"
+    assert store.get("a--b")["status"] == "pending", \
+        "the field-level update must not touch other fields"
+
+    store.update("a--b", note="replaced")
+    assert store.get("a--b")["note"] == "replaced"
+
+    store.update("a--b", note=None)
+    assert store.get("a--b")["note"] is None
+
+    store.update("a--b", note="persisted")
+    assert state_mod.StateStore(path).get("a--b")["note"] == "persisted"
+
+
 # ---------------------------------------------------------------- jobs
 
 def test_job_runner_rejects_duplicate_running_key():

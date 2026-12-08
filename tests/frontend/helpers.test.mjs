@@ -57,13 +57,13 @@ assert.ok(
 // sites — previously only esc()/humanSize()/fmtDate() were pinned.
 const {
   esc, humanSize, fmtDate,
-  srcBadge, nameLink, rowHtml, discItemHtml,
+  srcBadge, nameLink, rowHtml, discItemHtml, noteHtml,
   pickPollIntervalMs, filterModels, buildDeleteItems,
   POLL_ACTIVE_MS, POLL_IDLE_MS,
   AUTH_MAX_PROMPTS, authNextAction, buildBasicAuthHeader,
   pollAccepts,
 } = new Function(
-  block + "\nreturn { esc, humanSize, fmtDate, srcBadge, nameLink, rowHtml, discItemHtml, "
+  block + "\nreturn { esc, humanSize, fmtDate, srcBadge, nameLink, rowHtml, discItemHtml, noteHtml, "
         + "pickPollIntervalMs, filterModels, buildDeleteItems, POLL_ACTIVE_MS, POLL_IDLE_MS, "
         + "AUTH_MAX_PROMPTS, authNextAction, buildBasicAuthHeader, pollAccepts };",
 )();
@@ -181,6 +181,9 @@ const hostileRecord = {
   update_available: true,
   downloaded_at: null,
   publish_date: "<script>alert(5)</script>",
+  // Model-notes feature: the note is another stored-XSS surface (a
+  // user-stored string rendered into the name cell via noteHtml()).
+  note: "<script>alert(7)</script>",
   busy: false,
 };
 
@@ -202,6 +205,12 @@ test("rowHtml: hostile record fields render entity-escaped (no raw payload tags)
   assert.ok(out.includes("st-&lt;b&gt;done&lt;/b&gt;"));
   // publish_date is unparseable -> fmtDate isNaN branch -> esc(s) passthrough.
   assert.ok(out.includes("&lt;script&gt;alert(5)&lt;/script&gt;"));
+  // The hostile note renders entity-escaped inside the note line (the
+  // raw <script> is already covered by the no-raw-tag checks above;
+  // this pins the escaped form specifically in the note line).
+  assert.ok(out.includes(
+    '<span class="note-line" title="&lt;script&gt;alert(7)&lt;/script&gt;">'
+    + "&lt;script&gt;alert(7)&lt;/script&gt;</span>"));
   // The row still renders its own static structure (we escaped data,
   // not the template).
   assert.ok(out.startsWith("<tr>"));
@@ -228,6 +237,61 @@ test("rowHtml: civitai hostile record escapes the name + badge text", () => {
   assert.ok(!out.includes(`onclick="alert(6)"`),
     "raw attribute-injection payload leaked into rowHtml");
   assert.ok(out.includes("&quot; onclick=&quot;alert(6)&quot;"));
+});
+
+// --------------------------------------------------------------- model note
+// The note renders into the name cell via noteHtml() (pure, inside the
+// marked block): visible text ellipsis-truncated by CSS, full note in
+// the title tooltip. Both sites must be esc()'d (stored-XSS surface —
+// the note is user-stored data just like name/message/error).
+
+test("noteHtml: null/empty/missing note renders nothing", () => {
+  assert.equal(noteHtml({ note: null }), "");
+  assert.equal(noteHtml({ note: "" }), "");
+  assert.equal(noteHtml({}), "");
+});
+
+test("noteHtml: plain note renders escaped text and full text in title", () => {
+  assert.equal(
+    noteHtml({ note: "7B LoRA for character RP" }),
+    '<span class="note-line" title="7B LoRA for character RP">7B LoRA for character RP</span>',
+  );
+});
+
+test("noteHtml: hostile note stays escaped in text AND title (no attribute breakout)", () => {
+  // Raw payload: quote + '>' closes the title attribute, then a
+  // <svg onload=...> tag is injected.
+  const out = noteHtml({ note: '"><svg onload=alert(7)>' });
+  assert.ok(!out.includes("<svg"), "raw <svg payload leaked");
+  assert.ok(!out.includes('onload="alert(7)"'), "raw attribute payload leaked");
+  assert.ok(out.includes('title="&quot;&gt;&lt;svg onload=alert(7)&gt;"'));
+  assert.ok(out.includes("&quot;&gt;&lt;svg onload=alert(7)&gt;</span>"));
+});
+
+test("rowHtml: note renders in the name cell; a record without a note renders no note line", () => {
+  const out = rowHtml({
+    id: "org--noted",
+    source: "huggingface",
+    repo_id: "org/noted",
+    name: "org/noted",
+    note: "the good one",
+    status: "done",
+    size_bytes: 0,
+    hot: false,
+    update_available: false,
+    downloaded_at: "2024-01-01T00:00:00Z",
+    publish_date: "2024-01-01T00:00:00Z",
+    busy: false,
+  });
+  assert.ok(out.includes(
+    '<span class="note-line" title="the good one">the good one</span>'));
+
+  const bare = rowHtml({
+    id: "org--bare", source: "huggingface", repo_id: "org/bare",
+    name: "org/bare", status: "done", size_bytes: 0, hot: false,
+    update_available: false, busy: false,
+  });
+  assert.ok(!bare.includes("note-line"), "no note -> no note line in the cell");
 });
 
 test("discItemHtml: hostile discovered item stays inside its attribute quotes", () => {

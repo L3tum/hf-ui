@@ -32,6 +32,33 @@ CIVITAI_API_KEY = _env("CIVITAI_API_KEY", "")
 HF_UI_USERNAME = _env("HF_UI_USERNAME", "")
 HF_UI_PASSWORD = _env("HF_UI_PASSWORD", "")
 
+# Optional OIDC (OpenID Connect) login — the OAuth 2.0 authorization-code
+# flow against any standard IdP (a Keycloak realm URL, Authentik,
+# Authelia, ...). Every authenticated user is treated as admin (no
+# role/claim checks). "All three must be set" mirrors the Basic-auth
+# convention above: a half-configured env (e.g. issuer without
+# client_secret) is OFF, not a broken-on mode — see oidc_configured().
+HF_UI_OIDC_ISSUER = _env("HF_UI_OIDC_ISSUER", "")
+HF_UI_OIDC_CLIENT_ID = _env("HF_UI_OIDC_CLIENT_ID", "")
+HF_UI_OIDC_CLIENT_SECRET = _env("HF_UI_OIDC_CLIENT_SECRET", "")
+# Optional override of the callback URL. Empty = derived at REQUEST TIME
+# from the request's public origin + "/api/auth/callback" (the public
+# origin honors X-Forwarded-Proto/-Host when present, the same idiom as
+# the CSRF origin guard in server.py — a TLS-terminating proxy reports
+# the public endpoint via those headers).
+HF_UI_OIDC_REDIRECT_URI = _env("HF_UI_OIDC_REDIRECT_URI", "")
+
+
+def oidc_configured() -> bool:
+    """True only when ALL THREE of issuer/client_id/client_secret are
+    set — the "all must be set" convention mirroring Basic auth
+    (HF_UI_USERNAME + HF_UI_PASSWORD both set). Read at CALL TIME (the
+    module constants) so tests can monkeypatch them and config changes
+    take effect without re-import — same reason the auth middleware
+    recomputes per request."""
+    return bool(HF_UI_OIDC_ISSUER and HF_UI_OIDC_CLIENT_ID
+                and HF_UI_OIDC_CLIENT_SECRET)
+
 STATE_FILE = _env("STATE_FILE", os.path.join(MODEL_ROOT, ".hf-ui", "state.json"))
 
 CIVITAI_DIR_COLD = os.path.join(MODEL_ROOT, "civitai")

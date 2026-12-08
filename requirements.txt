@@ -15,6 +15,18 @@ uvicorn==0.30.0 \
     --hash=sha256:78fa0b5f56abb8562024a59041caeb555c86e48d0efdd23c3fe7de7a4075bdab
 requests==2.34.2 \
     --hash=sha256:2a0d60c172f83ac6ab31e4554906c0f3b3588d37b5cb939b1c061f4907e278e0
+# OIDC login (id_token verification): PyJWT decodes/verifies the signed
+# JWT; cryptography provides the RS256/ES256 public keys built from the
+# issuer's JWKS (PyJWT delegates key operations to it).
+pyjwt==2.10.1 \
+    --hash=sha256:dcdd193e30abefd5debf142f9adfcdd2b58004e644f25406ffaebd50bd98dacb
+# 50.0.2's manylinux x86_64 wheels are tagged cp39-abi3 / cp311-abi3 —
+# one wheel FILE per ABI tag covers BOTH cp312 (Docker image / CI) and
+# cp313 (local dev), so the hash pair below replaces the "one hash per
+# minor version" pattern pydantic-core uses for per-minor cp wheels.
+cryptography==50.0.2 \
+    --hash=sha256:630ebfea3bf689d075f82316324ff7433dc447fe6bc1bfc76524b74b4a9567d2 \
+    --hash=sha256:ee247f5c245c9a2fe7c8e2214e295918838e44e00a45a6718451e4004219e767
 
 # --- transitive dependencies, fully pinned + hashed (Security L-2c) -----
 # Any --hash line in a requirements file puts pip into hash-checking mode
@@ -33,6 +45,13 @@ annotated-types==0.8.0 \
     --hash=sha256:f072f4d804ea359e4eaf198b1af7a8b0943881a87f31bb764f8bf219bb9419e0
 certifi==2026.11.20 \
     --hash=sha256:7422df25243767b9877031a2248cb14d09ddac9beee846f4cef3d5c9191d488f
+# cffi: required by cryptography (cffi>=2.0.0 on CPython) — backs the
+# OIDC id_token verification above. C extension, so one hash per
+# relevant CPython minor version (cp312 = Docker image / CI,
+# cp313 = local dev), like pydantic-core.
+cffi==2.0.0 \
+    --hash=sha256:3e17ed538242334bf70832644a32a7aae3d83b57567f9fd60a26257e992b79ba \
+    --hash=sha256:c8d3b5532fc71b7a77c09192b4a5a200ea992702734a2e9279a37f2478236f26
 charset-normalizer==3.5.3 \
     --hash=sha256:e5e4785d8a0adeadfbdf75f4efc357911842674651cbafd7e97f69b11ec3cbc6 \
     --hash=sha256:656b9744bac4493561d28b56d7d646afd7a8471254ef7004d849aa8368020037
@@ -56,6 +75,10 @@ opentelemetry-api==1.45.2 \
     --hash=sha256:2cbd737377e710ee740d261c94e93fa0f08e6d037c18f17513cc0a2d94479a34
 packaging==26.4 \
     --hash=sha256:81383611a09c1bc0b08b76e0fd5829d7c6824c65b27a6aee339da133f4233ea2
+# pycparser: cffi's own dependency (pure wheel — backs OIDC id_token
+# verification via the cffi line above).
+pycparser==3.0 \
+    --hash=sha256:b727414169a36b7d524c1c3e31839a521725078d7b2ff038656844266160a992
 pydantic==2.14.4 \
     --hash=sha256:653a2ad9f6d8858529c77c72717d0ea991d6c6837fe683246b2f4b2bbfc3fadc
 pydantic-core==2.50.5 \

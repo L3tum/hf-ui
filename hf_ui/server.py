@@ -461,6 +461,11 @@ class AddModelRequest(BaseModel):
     # record per repo: re-adding the same repo at another revision 409s
     # (delete + re-add to switch).
     revision: str | None = Field(default=None, max_length=256)
+    # User's free-form note about the model (what it's for / what makes
+    # it special). Source-agnostic: works for HF and Civitai alike, so
+    # unlike local_dir/include/revision there is no per-source refusal
+    # logic. None = no note.
+    note: str | None = Field(default=None, max_length=1024)
 
 
 @app.post("/api/models", status_code=202)
@@ -599,6 +604,7 @@ def add_model(req: AddModelRequest):
         local_dir=local_dir,
         include=include,
         revision=revision,
+        note=req.note,
         **meta,
     )
     st.upsert(rec)
@@ -675,6 +681,27 @@ def list_models():
 @app.get("/api/models/{mid}")
 def get_model(mid: str):
     return _enrich(_record_or_404(mid))
+
+
+class SetNoteRequest(BaseModel):
+    # max_length matches AddModelRequest.note (one cap, one contract for
+    # the same field).
+    note: str | None = Field(default=None, max_length=1024)
+
+
+@app.put("/api/models/{mid}/note")
+def set_note(mid: str, req: SetNoteRequest):
+    """Set or clear the user's free-form note on a record.
+
+    No busy guard on purpose (documented exception to the busy-guard
+    policy): a note is metadata, not a file mutation — the field-level
+    update() below cannot race the job's progress writes, so editing a
+    downloading model's note is the intended contract. An empty string
+    is treated as null (clears the note)."""
+    _record_or_404(mid)
+    note = req.note or None
+    state_mod.store().update(mid, note=note)
+    return {"id": mid, "note": note}
 
 
 @app.post("/api/models/{mid}/hot", status_code=202)
