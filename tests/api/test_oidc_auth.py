@@ -405,6 +405,36 @@ class TestLoginCallbackFlow:
         second = c.get(f"/api/auth/callback?code=code-1&state={state}")
         assert second.status_code == 400
 
+    def test_callback_empty_code_param_is_400_envelope_never_500(self, client):
+        """Informational pin (themed review batch): a callback URL
+        carrying an EMPTY `code` parameter must answer the single
+        {"error": ...} envelope — never a 500-class crash. With no
+        minted state the state gate fires first (400 'unknown or
+        expired authorization state'); the pin is on the RESPONSE SHAPE
+        (400 + envelope), so a future explicit empty-code 400 stays
+        green as long as it is a 400 envelope."""
+        r = client.get("/api/auth/callback?code=&state=")
+        assert r.status_code == 400, r.text
+        assert "error" in r.json()
+
+    def test_configured_redirect_uri_travels_in_token_exchange(
+            self, oidc_configured, idp, monkeypatch):
+        """Informational pin (themed review batch): when
+        HF_UI_OIDC_REDIRECT_URI is explicitly set, the token-exchange
+        POST body carries the CONFIGURED value (not the
+        request-derived public origin) — asserted on the monkeypatched
+        requests.post call args (idp.token_calls)."""
+        configured = "https://hf.example.com/api/auth/callback"
+        monkeypatch.setattr(config, "HF_UI_OIDC_REDIRECT_URI", configured)
+        c = _no_redirect_client()
+        state = _state_from_login(
+            c.get("/api/auth/login").headers["location"])
+        r = c.get(f"/api/auth/callback?code=configured-uri-code"
+                  f"&state={state}")
+        assert r.status_code == 302, r.text
+        assert len(idp.token_calls) == 1
+        assert idp.token_calls[0]["data"]["redirect_uri"] == configured
+
     def test_logout_drops_cookie_and_unauthenticated_after(
             self, oidc_configured, idp):
         c = _no_redirect_client()
@@ -492,3 +522,14 @@ class TestStartupWarning:
                                     "HF_UI_OIDC_CLIENT_SECRET":
                                         CLIENT_SECRET})
         assert "WITHOUT authentication" not in proc.stderr
+
+    def test_half_configured_oidc_still_warns(self):
+        """The 'all must be set' convention (config.oidc_configured())
+        means exactly TWO of the three HF_UI_OIDC_* vars is
+        half-configured = UNAUTHENTICATED — the same convention as
+        Basic's both-vars rule — so the startup warning must STILL
+        fire (subprocess-import pin, same technique as the siblings).
+        Themed review (test-gap pin)."""
+        proc = self._import_stderr({"HF_UI_OIDC_ISSUER": ISSUER,
+                                    "HF_UI_OIDC_CLIENT_ID": CLIENT_ID})
+        assert "WITHOUT authentication" in proc.stderr

@@ -240,3 +240,34 @@ def test_import_all_job_counts_skipped_already_tracked(client, monkeypatch,
     assert "import-all: org/skip1 already tracked; skipping" in caplog.text
     assert ("import-all done: 1 imported, 1 skipped (already tracked), "
             "0 failed") in caplog.text
+
+
+def test_import_all_runner_shutdown_refusal_returns_running_message(
+        client, caplog):
+    """Themed review (test-gap pin): jobs.py's JobRunner.submit() refuses
+    for TWO distinct reasons — the "import-all" key held by an in-flight
+    job, OR the runner being shut down (self._closed -> log line
+    'runner is shut down, rejecting job'). The endpoint maps BOTH to
+    202 + {"queued": false, "reason": "import already running"}; this
+    pin records what POST actually returns in the SHUT-DOWN case —
+    including that the reason string is MISLEADING there (nothing is
+    running). The misleading message is reported in the review batch,
+    not fixed here (server code is off-limits for this test batch)."""
+    _seed_hf_cold_cache("org/shutdown1")
+    caplog.set_level(logging.INFO, logger="hf_ui.jobs")
+    server.runner.shutdown(wait=False)
+    try:
+        r = client.post("/api/discovered/import-all")
+        assert r.status_code == 202, r.text
+        assert r.json() == {"queued": False,
+                            "reason": "import already running"}
+    finally:
+        # Re-open the global runner for the rest of the suite: the next
+        # TestClient lifespan cycle would do this anyway (the server's
+        # lifespan startup calls runner.reset()), but do it explicitly so
+        # this test's teardown never leaves the runner shut down.
+        server.runner.reset()
+    # The refusal came from the _closed branch, not the key-held branch:
+    # the jobs.py log line names it, and the endpoint's "import already
+    # running" reason is what the client actually saw.
+    assert "runner is shut down, rejecting job: import-all" in caplog.text

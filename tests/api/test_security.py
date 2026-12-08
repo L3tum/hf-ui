@@ -288,8 +288,9 @@ def test_no_origin_passes_guard(client):
 
 
 def test_cross_origin_get_not_rejected(client):
-    """GETs are not mutating — the guard only covers POST/DELETE under
-    /api/ (read endpoints stay reachable cross-origin, as before)."""
+    """GETs are not mutating — the guard only covers POST/PUT/DELETE
+    under /api/ (read endpoints stay reachable cross-origin, as
+    before)."""
     r = client.get("/api/models", headers={"Origin": "https://evil.example"})
     assert r.status_code == 200
 
@@ -301,6 +302,19 @@ def test_cross_origin_delete_rejected(client):
     r = client.delete(f"/api/models/{rid}",
                       headers={"Origin": "https://evil.example"})
     assert r.status_code == 403
+
+
+def test_cross_origin_put_rejected(client):
+    """Themed review (test-gap pin): the guard covers PUT as well —
+    PUT /api/models/{id}/note carries a JSON body (a JSON-body PUT is
+    never CORS-'simple'), so the pin mirrors the cross-origin POST ->
+    403 test on the note route instead of a body-less route."""
+    rid = _seed_record(client)
+    r = client.put(f"/api/models/{rid}/note",
+                   json={"note": "cross-origin"},
+                   headers={"Origin": "https://evil.example"})
+    assert r.status_code == 403
+    assert "cross-origin" in r.json()["error"]
 
 
 # ----------------------------------- R11-SecL1: malformed-origin fail-closed

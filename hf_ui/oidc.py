@@ -1,12 +1,12 @@
 """OIDC (OpenID Connect) login core — the authorization-code flow against
 any standard IdP (Keycloak realm / Authentik / Authelia / ...).
 
-Wave 1 of 2: this module is SELF-CONTAINED — issuer metadata discovery,
-JWKS fetch, id_token verification, the authorization-code `state` store,
-an APIRouter under /api/auth, and the complete auth gate (auth_middleware).
-Wave 2 wires it into server.py (the middleware REPLACES
-server._auth_middleware; the router is included on the app), the UI, and
-__main__.py's Security H-1 bind-refusal.
+Wired in (the "wave 2" wiring this docstring once described as future
+work is DONE in this tree): auth_middleware below IS the app's auth
+gate — server.py registers it in the slot the old Basic-only
+_auth_middleware used to occupy — the /api/auth router is included on
+the app unconditionally, and the UI + __main__.py's Security H-1
+bind-refusal consume the same config.
 
 Design decisions (deliberate, documented per repo convention):
 
@@ -28,9 +28,10 @@ Design decisions (deliberate, documented per repo convention):
   caller-supplied secrets by design).
 
 - The CSRF origin-guard middleware in server.py stays SEPARATE and
-  outermost (registered last -> runs first). It already protects the
-  POST/DELETE routes, including POST /api/auth/logout, so no change is
-  needed there.
+  outermost (registered last -> runs first). It guards every mutating
+  method under /api/ — POST, PUT, and DELETE (the PUT arm was added for
+  PUT /api/models/{id}/note) — including POST /api/auth/logout, as
+  defense in depth.
 """
 import base64
 import hmac
@@ -40,6 +41,7 @@ import threading
 import time
 from urllib.parse import urlencode, urlsplit
 
+import anyio
 import jwt
 import requests
 from fastapi import APIRouter, Request
@@ -64,6 +66,16 @@ _HTTP_TIMEOUT_SECONDS = 10
 METADATA_TTL_SECONDS = 3600
 JWKS_TTL_SECONDS = 900
 
+# Negative cache (themed review: outage-amplification fix): a FAILED
+# metadata/JWKS fetch is recorded for this short window so an IdP outage
+# does not turn EVERY login attempt / status probe / verification into
+# a fresh 10 s blocking fetch — the same class of unbounded remote-call
+# amplification REMOTE_LOOKUP_SEM / _CHECK_SEM budgeting prevents for
+# concurrent remote calls elsewhere. Mirrors discovery.py's miss-cache
+# idiom: the failure answer selects its own short TTL instead of
+# pinning the full success TTL.
+NEGATIVE_TTL_SECONDS = 15
+
 # Authorization-code `state` values live at most this long: long enough
 # for the browser round-trip through the IdP, short enough to bound the
 # replay window of a state an attacker observed in flight.
@@ -84,13 +96,24 @@ class OIDCError(ValueError):
 _oidc_cache: dict[str, tuple[float, object]] = {}   # key -> (stored_at, value)
 _oidc_cache_lock = threading.Lock()
 
+# Cached value marking "the last fetch for this key FAILED" (negative
+# cache). A sentinel, not a raw answer, so _cache_lookup() can select
+# the short NEGATIVE_TTL_SECONDS for it (discovery.py's miss-cache
+# idiom, where the cached None selects HEAD_MISS_TTL_SECONDS).
+_FAIL = object()
+
 
 def _cache_lookup(key: str, ttl: int):
     """(value, hit) — hit is True iff the entry exists and is younger
-    than `ttl`."""
+    than its TTL. A cached failure (_FAIL) selects its own short
+    NEGATIVE_TTL_SECONDS instead of the success `ttl` (discovery.py's
+    miss-cache idiom)."""
     with _oidc_cache_lock:
         ent = _oidc_cache.get(key)
-    if ent is not None and time.time() - ent[0] < ttl:
+    if ent is None:
+        return None, False
+    eff_ttl = NEGATIVE_TTL_SECONDS if ent[1] is _FAIL else ttl
+    if time.time() - ent[0] < eff_ttl:
         return ent[1], True
     return None, False
 
@@ -121,10 +144,19 @@ def load_oidc_metadata(issuer: str) -> dict:
 
     Returns the document dict (authorization_endpoint / token_endpoint /
     jwks_uri / issuer are all required). Raises OIDCError on fetch or
-    parse failure (message scrubbed)."""
+    parse failure (message scrubbed) — including when the last fetch
+    FAILED inside the NEGATIVE_TTL_SECONDS window (the failure is
+    negative-cached, so the cached error names that state)."""
     key = "metadata:" + issuer
     value, hit = _cache_lookup(key, METADATA_TTL_SECONDS)
     if hit:
+        if value is _FAIL:
+            # Negative-cache hit: the last fetch failed recently — answer
+            # with the same OIDCError the failure raised, WITHOUT paying
+            # another 10 s round trip (themed review: outage-amplification
+            # fix).
+            raise OIDCError(_scrub("issuer metadata fetch failed (recent "
+                                   "failure still cached; retry shortly)"))
         return value
     url = issuer.rstrip("/") + "/.well-known/openid-configuration"
     try:
@@ -132,7 +164,14 @@ def load_oidc_metadata(issuer: str) -> dict:
         resp.raise_for_status()
         doc = resp.json()
     except (requests.RequestException, ValueError) as e:
+        _cache_store(key, _FAIL)   # negative-cache the failure (15 s)
         raise OIDCError(_scrub(f"issuer metadata fetch failed: {e}")) from e
+    # A valid-JSON list / string / number has no .get — the IdP can
+    # serve any JSON shape; normalize it to OIDCError at the source
+    # instead of letting doc.get(...) AttributeError into a 500-class
+    # crash (themed review).
+    if not isinstance(doc, dict):
+        raise OIDCError(_scrub("issuer metadata is not a JSON object"))
     for field in ("authorization_endpoint", "token_endpoint",
                   "jwks_uri", "issuer"):
         if not doc.get(field):
@@ -144,20 +183,34 @@ def load_oidc_metadata(issuer: str) -> dict:
 def fetch_jwks(jwks_uri: str) -> dict:
     """GET the issuer's JWKS document, TTL-cached (15 min). Returns
     {kid: key-entry-dict} over the raw `keys` array (kty/n/e or
-    kty/x/y per RFC 7517). Raises OIDCError on fetch/parse failure."""
+    kty/x/y per RFC 7517). Raises OIDCError on fetch/parse failure —
+    including the negative-cache case (a fetch that failed inside the
+    last NEGATIVE_TTL_SECONDS window)."""
     key = "jwks:" + jwks_uri
     value, hit = _cache_lookup(key, JWKS_TTL_SECONDS)
     if hit:
+        if value is _FAIL:
+            raise OIDCError(_scrub("JWKS fetch failed (recent failure "
+                                   "still cached; retry shortly)"))
         return value
     try:
         resp = requests.get(jwks_uri, timeout=_HTTP_TIMEOUT_SECONDS)
         resp.raise_for_status()
         doc = resp.json()
     except (requests.RequestException, ValueError) as e:
+        _cache_store(key, _FAIL)   # negative-cache the failure (15 s)
         raise OIDCError(_scrub(f"JWKS fetch failed: {e}")) from e
+    if not isinstance(doc, dict):
+        raise OIDCError(_scrub("JWKS document is not a JSON object"))
     keys = doc.get("keys")
     if not isinstance(keys, list) or not keys:
         raise OIDCError(_scrub("JWKS document has no keys"))
+    # Every entry must be an object: a non-dict entry (e.g.
+    # {"keys": [1]}) used to AttributeError at k.get("kid") OUTSIDE the
+    # fetch try — normalize to OIDCError at the source (themed review:
+    # never a 500-class crash).
+    if any(not isinstance(k, dict) for k in keys):
+        raise OIDCError(_scrub("JWKS document contains a non-object key entry"))
     result = {k.get("kid"): k for k in keys if k.get("kid")}
     if not result:
         raise OIDCError(_scrub("JWKS keys carry no kid"))
@@ -171,10 +224,29 @@ def fetch_jwks(jwks_uri: str) -> dict:
 
 def _jwk_to_public_key(entry: dict):
     """RFC 7517 JWK -> cryptography public key object (RS256 or ES256
-    only — the only two algorithms this module verifies)."""
+    only — the only two algorithms this module verifies).
+
+    Malformed entry shapes (missing `n`/`e`/`x`/`y`, non-string values,
+    non-dict entry) raise OIDCError AT THE SOURCE instead of escaping
+    as KeyError/TypeError from verify_id_token's catch tuple
+    (PyJWTError/ValueError/TypeError) — IdP-served JWKS entries are
+    untrusted input (themed review: never a 500-class crash). The
+    hand-rolled conversion stays (a PyJWT from_jwk replacement is
+    scheduled for a later pass after the dependency bump)."""
+    # Deferred on purpose (themed review polish): cryptography is only
+    # needed at token-verification time — importing it here keeps the
+    # module import light for the routes that never verify (status
+    # probe, login, logout).
     from cryptography.hazmat.primitives.asymmetric import ec, rsa
+    if not isinstance(entry, dict):
+        raise OIDCError(f"malformed JWK entry: expected an object, "
+                        f"got {type(entry).__name__}")
     kty = entry.get("kty")
     if kty == "RSA":
+        for field in ("n", "e"):
+            if not isinstance(entry.get(field), str):
+                raise OIDCError(f"malformed JWK entry: {field!r} missing "
+                                "or not a string")
         n = int.from_bytes(base64.urlsafe_b64decode(entry["n"] + "="
                                                     * (-len(entry["n"]) % 4)),
                            "big")
@@ -184,6 +256,10 @@ def _jwk_to_public_key(entry: dict):
         return rsa.RSAPublicNumbers(e=e, n=n).public_key()
     if kty == "EC":
         # ES256 == ECDSA over P-256 (the only EC curve we support).
+        for field in ("x", "y"):
+            if not isinstance(entry.get(field), str):
+                raise OIDCError(f"malformed JWK entry: {field!r} missing "
+                                "or not a string")
         x = int.from_bytes(base64.urlsafe_b64decode(entry["x"] + "="
                                                     * (-len(entry["x"]) % 4)),
                            "big")
@@ -234,6 +310,15 @@ def verify_id_token(token: str, *, client_id: str, issuer: str) -> dict:
 _state_store: dict[str, float] = {}   # state value -> created_at (epoch s)
 _state_store_lock = threading.Lock()
 
+# Bounded by design (themed review): minting is reachable WITHOUT
+# credentials (GET /api/auth/login is auth-exempt), so an unbounded mint
+# loop would grow this dict without limit. At the cap the OLDEST entry
+# (by mint time — dict insertion order IS mint order here, since entries
+# only enter via _mint_state) is evicted: an evicted state simply hits
+# the existing "unknown state" 400 path at the callback, so the cap adds
+# no new user-facing failure mode.
+_STATE_STORE_MAX = 10_000
+
 
 def _purge_expired_states() -> None:
     """Drop state entries older than _STATE_TTL_SECONDS (lazy purge —
@@ -248,10 +333,19 @@ def _purge_expired_states() -> None:
 
 def _mint_state() -> str:
     """Mint + store a fresh state value (secrets.token_urlsafe, 256 bits
-    of entropy) and return it."""
+    of entropy) and return it. Enforces the _STATE_STORE_MAX cap by
+    evicting the oldest entry first (see _STATE_STORE_MAX's
+    rationale)."""
     _purge_expired_states()
     state = secrets.token_urlsafe(32)
     with _state_store_lock:
+        # Evict-oldest at the cap: dict insertion order == mint order
+        # (entries are only ADDED in _mint_state; _consume_state pops and
+        # _purge_expired_states deletes by key — both preserve the
+        # surviving entries' relative order), so the first key is the
+        # oldest mint.
+        while len(_state_store) >= _STATE_STORE_MAX:
+            _state_store.pop(next(iter(_state_store)))
         _state_store[state] = time.time()
     return state
 
@@ -279,7 +373,14 @@ def _public_origin(request: Request) -> str:
     they name the public endpoint; the internal Host header only names
     the proxied hop. An implicit default port (80 http / 443 https) is
     omitted, the way urlsplit reports it."""
-    proto = (request.headers.get("x-forwarded-proto") or "").strip().lower()
+    # Multi-proxy chains comma-separate the value ("https, http" =
+    # outermost ... innermost hops); the rightmost/last entry is the
+    # proxy closest to us — the SAME idiom the X-Forwarded-Host split
+    # below applies. Without it a double-proxied request uses the whole
+    # "https, http" string as the scheme and yields a garbage
+    # redirect_uri (themed review).
+    proto = ((request.headers.get("x-forwarded-proto") or "")
+             .rsplit(",", 1)[-1].strip().lower())
     xfh = (request.headers.get("x-forwarded-host") or "").strip()
     if xfh:
         # Multi-proxy chains comma-separate; the rightmost entry is the
@@ -314,6 +415,20 @@ def _basic_header_ok(request: Request) -> bool:
         return hmac.compare_digest(provided, expected)
     except Exception:
         return False
+
+
+def _cookie_secure(request: Request) -> bool:
+    """True when the request is actually HTTPS — directly
+    (request.url.scheme) or via a TLS-terminating proxy advertising
+    X-Forwarded-Proto. Setting Secure on a plain-HTTP dev deployment
+    would make the session cookie unsendable. Multi-value
+    comma-separated X-Forwarded-Proto takes the rightmost entry — the
+    same idiom _public_origin applies to that header. (Themed review:
+    the expression was duplicated verbatim in callback() + logout();
+    this helper is now the single owner.)"""
+    proto = (request.headers.get("x-forwarded-proto") or "")
+    return (request.url.scheme == "https"
+            or proto.rsplit(",", 1)[-1].strip().lower() == "https")
 
 
 # ---------------------------------------------------------------------------
@@ -424,7 +539,12 @@ def callback(request: Request):
         )
         resp.raise_for_status()
         body = resp.json()
-    except (requests.RequestException, ValueError) as e:
+    except Exception as e:
+        # Broad on purpose (themed review endpoint-level tightening):
+        # ANY failure on the exchange path — an OIDCError (metadata
+        # fetch, including its negative-cache hit) or an unexpected
+        # library exception — becomes the existing 401 envelope, never
+        # a 500-class crash.
         return JSONResponse(status_code=401,
                             content={"error": _scrub(f"token exchange failed: {e}")})
     id_token = body.get("id_token") if isinstance(body, dict) else None
@@ -435,22 +555,30 @@ def callback(request: Request):
         claims = verify_id_token(id_token,
                                  client_id=config.HF_UI_OIDC_CLIENT_ID,
                                  issuer=config.HF_UI_OIDC_ISSUER)
-    except OIDCError as e:
-        return JSONResponse(status_code=401, content={"error": str(e)})
+        # PyJWT treats exp as an OPTIONAL claim, so a token WITHOUT exp
+        # verifies fine and claims["exp"] used to KeyError (and a
+        # string-typed exp TypeErrors on int()) OUTSIDE any try — both
+        # escaped to a 500-class crash. Normalize to OIDCError at the
+        # source (themed review: never a 500-class crash).
+        exp = claims.get("exp")
+        if not isinstance(exp, (int, float)):
+            raise OIDCError("id_token has no usable numeric exp claim")
+    except Exception as e:
+        # ANY failure on the verification path — OIDCError or an
+        # unexpected library exception — becomes the existing 401
+        # envelope, never a 500 (themed review endpoint-level
+        # tightening).
+        return JSONResponse(status_code=401,
+                            content={"error": _scrub(str(e))})
 
     # Cookie Max-Age == the token's remaining lifetime (exp was just
     # verified, so it is in the future): session lifetime == token
     # lifetime, and the cookie dies with the token.
-    max_age = max(1, int(claims["exp"] - time.time()))
-    # Secure only when the request is actually HTTPS (direct or via a
-    # TLS-terminating proxy advertising X-Forwarded-Proto) — setting it
-    # on a plain-HTTP dev deployment would make the cookie unsendable.
-    secure = (request.url.scheme == "https"
-              or (request.headers.get("x-forwarded-proto") or "").strip()
-              .lower() == "https")
+    max_age = max(1, int(exp - time.time()))
     resp = RedirectResponse("/", status_code=302)
     resp.set_cookie(COOKIE_NAME, id_token, httponly=True, samesite="lax",
-                    path="/", max_age=max_age, secure=secure)
+                    path="/", max_age=max_age,
+                    secure=_cookie_secure(request))
     return resp
 
 
@@ -463,19 +591,17 @@ def logout(request: Request):
     here is at worst forcing the user to log in again — denial of one
     click, no data access. (The CSRF origin guard in server.py covers
     this route too, as defense in depth.)"""
-    secure = (request.url.scheme == "https"
-              or (request.headers.get("x-forwarded-proto") or "").strip()
-              .lower() == "https")
     resp = JSONResponse({"ok": True})
     # Mirrors the set-cookie attributes so the deletion targets the same
     # cookie (path + httponly + samesite + secure); Max-Age=0 expires it.
     resp.delete_cookie(COOKIE_NAME, path="/", httponly=True, samesite="lax",
-                       secure=secure)
+                       secure=_cookie_secure(request))
     return resp
 
 
 # ---------------------------------------------------------------------------
-# The auth gate (wave 2: REPLACES server._auth_middleware)
+# The auth gate (registered in server.py in the slot the old Basic-only
+# _auth_middleware used to occupy)
 # ---------------------------------------------------------------------------
 
 def _is_exempt(path: str) -> bool:
@@ -490,20 +616,25 @@ def _is_exempt(path: str) -> bool:
 
 
 def is_authenticated(request: Request) -> bool:
-    """The middleware's own acceptance check, exported so
-    server.index() can decide whether an unauthenticated browser gets
-    302'd to /api/auth/login (OIDC mode) or the page as usual.
+    """The middleware's own acceptance check — only MEANINGFUL in OIDC
+    mode (config.oidc_configured() true): its sole caller is the auth
+    gate, which consults it exclusively in the OIDC branch (the former
+    server.index() caller was deleted with the gate-issued 302 —
+    themed review). Non-OIDC modes have no OIDC session to check.
 
     In OIDC mode: True when the hfui_oidc_token cookie VERIFIES
     (verify_id_token against the issuer's JWKS — TTL-cached, so no
     per-request network call), or, when the Basic vars are ALSO set,
     when the `Authorization: Basic` header matches (the same
-    escape-hatch path auth_middleware accepts). Non-OIDC modes return
-    True unconditionally: there is no OIDC session to check, and the
-    only caller (server.index) consults this exclusively in OIDC mode.
-    """
-    if not config.oidc_configured():
-        return True
+    escape-hatch path auth_middleware accepts).
+
+    Gate-level backstop (themed review): ANY exception escaping the
+    verification path that the OIDCError normalizers did not catch — a
+    malformed IdP-served input, a raw library bug — fails CLOSED to
+    False (unauthenticated -> the gate's 401) instead of escaping to a
+    500-class crash. The logged message is SCRUBBED: exception text may
+    embed secrets (the same reason workflows.py runs util.scrub_error
+    over its job-failure logs)."""
     token = request.cookies.get(COOKIE_NAME)
     if token:
         try:
@@ -513,6 +644,14 @@ def is_authenticated(request: Request) -> bool:
             return True
         except OIDCError:
             pass   # invalid/expired cookie -> Basic fallback below
+        except Exception as e:
+            # Backstop for the UNEXPECTED failure classes only:
+            # OIDCError above keeps the escape-hatch fall-through for
+            # the expected ones. Fails closed -> no bypass, and no
+            # exception may escape to a 500-class crash.
+            log.warning("id_token verification raised unexpectedly "
+                        "(treated as unauthenticated): %s", _scrub(e))
+            return False
     return bool(config.HF_UI_USERNAME and config.HF_UI_PASSWORD
                 and _basic_header_ok(request))
 
@@ -531,10 +670,11 @@ async def auth_middleware(request, call_next):
       Basic-auth users and curl/API clients working alongside OIDC).
       Otherwise 401 {"error": "authentication required"} with
       WWW-Authenticate: Bearer realm="hf-ui". EXCEPTION: an
-      unauthenticated `GET /` is passed through to the route —
-      server.index() turns it into the 302 to /api/auth/login (the
-      browser's entry point gets the login flow, not a raw JSON
-      401 page).
+      unauthenticated `GET /` gets the 302 to /api/auth/login ISSUED BY
+      THIS MIDDLEWARE itself (the browser's entry point gets the login
+      flow, not a raw JSON 401 page) — issued here so GET / pays for
+      JWT verification ONCE (themed review: the old pass-through had
+      server.index() re-run the very same verification).
     - OIDC NOT configured: EXACTLY today's server.py Basic behavior —
       open mode passes through; Basic mode compares the header with
       hmac.compare_digest; a malformed / non-ASCII Authorization value
@@ -552,17 +692,27 @@ async def auth_middleware(request, call_next):
         return await call_next(request)
 
     if config.oidc_configured():
-        if is_authenticated(request):
+        # Offloaded to the anyio worker-thread pool ON PURPOSE (themed
+        # review: event-loop offload): on a metadata/JWKS cache miss
+        # (process start, every 15 min / 1 h) is_authenticated() does
+        # BLOCKING requests.get(timeout=10) calls — run on the uvicorn
+        # event loop they would freeze the WHOLE app (every other
+        # in-flight request included) for up to ~20-40 s against a slow
+        # or unreachable IdP. anyio is already a dependency via
+        # FastAPI.
+        if await anyio.to_thread.run_sync(
+                lambda: is_authenticated(request)):
             return await call_next(request)
-        # Unauthenticated `GET /`: let the ROUTE handle it —
-        # server.index() 302s to /api/auth/login (the IdP flow entry
-        # point) using the very same verification (is_authenticated).
-        # A raw 401 JSON envelope at the browser's entry point would
-        # just render as an error page; the redirect IS the UX here.
-        # Only "/" is special: every other unauthenticated path gets
-        # the 401 Bearer challenge below.
+        # Unauthenticated `GET /`: the redirect IS the UX — the
+        # browser's entry point gets the login flow (the IdP flow entry
+        # point), not a raw JSON 401 page that would just render as an
+        # error page. Issued HERE by the gate (themed review): the
+        # verification already ran above, so GET / no longer pays for
+        # JWT verification twice (middleware + server.index()). Only
+        # "/" is special: every other unauthenticated path gets the
+        # 401 Bearer challenge below.
         if request.url.path == "/":
-            return await call_next(request)
+            return RedirectResponse("/api/auth/login", status_code=302)
         return JSONResponse(status_code=401,
                             content={"error": "authentication required"},
                             headers={"WWW-Authenticate": 'Bearer realm="hf-ui"'})

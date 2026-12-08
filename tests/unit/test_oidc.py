@@ -819,3 +819,328 @@ class TestAuthMiddleware:
         assert c.get("/api/auth/status").status_code == 404
         assert c.get("/api/auth/login").status_code == 404
 
+
+# ---------------------------------------------------------------------------
+# Themed review: malformed IdP-served inputs normalize to OIDCError /
+# False / the 401 envelope — NEVER a raw raised exception (the "never a
+# 500-class crash" contract)
+# ---------------------------------------------------------------------------
+
+class TestMalformedInputs:
+    """Every malformed shape the themed review identified must
+    normalize to OIDCError (gate backstop: False; callback: the 401
+    envelope) instead of escaping as a raw KeyError/TypeError/
+    AttributeError into a 500-class crash."""
+
+    def test_jwk_rsa_missing_n_raises_oidcerror(self):
+        with pytest.raises(OIDCError, match="malformed"):
+            oidc._jwk_to_public_key({"kty": "RSA", "kid": "k1", "e": "AQAB"})
+
+    def test_jwk_rsa_missing_e_raises_oidcerror(self):
+        with pytest.raises(OIDCError, match="malformed"):
+            oidc._jwk_to_public_key({"kty": "RSA", "kid": "k1", "n": "abc"})
+
+    def test_jwk_rsa_non_str_n_raises_oidcerror(self):
+        with pytest.raises(OIDCError, match="malformed"):
+            oidc._jwk_to_public_key({"kty": "RSA", "kid": "k1",
+                                     "n": 12345, "e": "AQAB"})
+
+    def test_jwk_ec_missing_x_raises_oidcerror(self):
+        with pytest.raises(OIDCError, match="malformed"):
+            oidc._jwk_to_public_key({"kty": "EC", "kid": "k1", "y": "abc"})
+
+    def test_jwk_non_dict_entry_raises_oidcerror(self):
+        with pytest.raises(OIDCError, match="malformed"):
+            oidc._jwk_to_public_key("not-a-dict")
+
+    def test_verify_token_malformed_jwk_entry_raises_oidcerror(
+            self, monkeypatch, rsa_key):
+        # End-to-end: a JWKS entry with a kid but no `n` used to
+        # KeyError in _jwk_to_public_key (OUTSIDE verify_id_token's
+        # catch tuple) -> 500-class crash. Now: OIDCError at the source.
+        def fake_get(url, **kwargs):
+            if url == ISSUER + "/.well-known/openid-configuration":
+                return _FakeResp(_metadata_doc())
+            if url == JWKS_URI:
+                return _FakeResp({"keys": [
+                    {"kty": "RSA", "kid": "test-rsa-key", "alg": "RS256"}]})
+            raise AssertionError(f"unexpected GET {url}")
+        monkeypatch.setattr(oidc.requests, "get", fake_get)
+        token = _make_token(rsa_key)   # kid test-rsa-key -> the bad entry
+        with pytest.raises(OIDCError, match="malformed"):
+            verify_id_token(token, client_id=CLIENT_ID, issuer=ISSUER)
+
+    def test_jwks_non_dict_entry_raises_oidcerror(self, monkeypatch):
+        # {"keys": [1]} used to AttributeError at k.get("kid") OUTSIDE
+        # the fetch try — now a clean OIDCError.
+        monkeypatch.setattr(
+            oidc.requests, "get",
+            lambda url, **k: _FakeResp({"keys": [1]}))
+        with pytest.raises(OIDCError, match="non-object"):
+            fetch_jwks(JWKS_URI)
+
+    def test_jwks_json_list_doc_raises_oidcerror(self, monkeypatch):
+        # A valid-JSON list has no .get -> the old code AttributeError'd
+        # at doc.get("keys") outside the fetch try. Now: clean OIDCError.
+        monkeypatch.setattr(
+            oidc.requests, "get",
+            lambda url, **k: _FakeResp([1, 2, 3]))
+        with pytest.raises(OIDCError, match="not a JSON object"):
+            fetch_jwks(JWKS_URI)
+
+    def test_metadata_json_list_raises_oidcerror(self, monkeypatch):
+        # A valid-JSON list is not an object: the old code
+        # AttributeError'd at doc.get(...) outside the fetch try.
+        # Now: clean OIDCError.
+        monkeypatch.setattr(
+            oidc.requests, "get",
+            lambda url, **k: _FakeResp([1, 2, 3]))
+        with pytest.raises(OIDCError, match="not a JSON object"):
+            load_oidc_metadata(ISSUER)
+
+
+class TestCallbackExpHandling:
+    """A missing / non-numeric `exp` claim must land in the existing
+    401 envelope — never KeyError/TypeError -> 500."""
+
+    def test_id_token_missing_exp_401_envelope(self, monkeypatch, net,
+                                              rsa_key):
+        # PyJWT treats exp as OPTIONAL -> a token WITHOUT exp verifies
+        # fine, and claims["exp"] then used to KeyError -> 500. Now:
+        # the numeric-exp check raises OIDCError -> the 401 envelope.
+        _set_oidc_env(monkeypatch)
+        now = int(time.time())
+        token = jwt.encode({"sub": "u", "aud": CLIENT_ID, "iss": ISSUER,
+                            "iat": now},
+                           rsa_key, algorithm="RS256",
+                           headers={"kid": "test-rsa-key"})
+        monkeypatch.setattr(oidc.requests, "post",
+                            lambda url, **k: _FakeResp({"id_token": token}))
+        state = oidc._mint_state()
+        r = _router_client().get(
+            "/api/auth/callback", params={"code": "c", "state": state})
+        assert r.status_code == 401
+        assert "exp" in r.json()["error"]
+
+    def test_id_token_string_exp_401_envelope(self, monkeypatch, net,
+                                              rsa_key):
+        # A string-typed exp used to TypeError on int() at
+        # max(1, int(...)) -> 500. Now: the 401 envelope either way
+        # (PyJWT rejects the non-numeric exp during verification).
+        _set_oidc_env(monkeypatch)
+        now = int(time.time())
+        token = jwt.encode({"sub": "u", "aud": CLIENT_ID, "iss": ISSUER,
+                            "iat": now, "exp": "soon-ish"},
+                           rsa_key, algorithm="RS256",
+                           headers={"kid": "test-rsa-key"})
+        monkeypatch.setattr(oidc.requests, "post",
+                            lambda url, **k: _FakeResp({"id_token": token}))
+        state = oidc._mint_state()
+        r = _router_client().get(
+            "/api/auth/callback", params={"code": "c", "state": state})
+        assert r.status_code == 401
+        assert "error" in r.json()
+
+
+class TestGateBackstop:
+    """Gate-level backstop: ANY raw exception inside verification
+    fails closed to False (-> the gate's 401), never escapes to a
+    500-class crash."""
+
+    @staticmethod
+    def _request_with_cookie_and_basic():
+        # Cookie + a VALID Basic header: a (wrong) fall-through to the
+        # escape hatch would yield True, so False below pins the
+        # immediate return-False of the backstop branch itself.
+        creds = base64.b64encode(b"tom:s3cret").decode()
+        scope = {"type": "http", "method": "GET", "scheme": "http",
+                 "server": ("testserver", 80), "path": "/x",
+                 "query_string": b"",
+                 "headers": [(b"cookie",
+                              f"{COOKIE_NAME}=opaque-token".encode()),
+                             (b"authorization",
+                              f"Basic {creds}".encode())],
+                 "client": None}
+        return Request(scope)
+
+    def test_raw_verify_exception_returns_false(self, monkeypatch):
+        _set_oidc_env(monkeypatch)
+        monkeypatch.setattr(config, "HF_UI_USERNAME", "tom")
+        monkeypatch.setattr(config, "HF_UI_PASSWORD", "s3cret")
+
+        def boom(*args, **kwargs):
+            raise RuntimeError("raw verification failure")
+        monkeypatch.setattr(oidc, "verify_id_token", boom)
+        assert oidc.is_authenticated(
+            self._request_with_cookie_and_basic()) is False
+
+    def test_oidcerror_still_falls_through_to_basic_hatch(
+            self, monkeypatch):
+        # The EXPECTED failure class (OIDCError) keeps the existing
+        # escape-hatch fall-through (pinned behavior: bad cookie +
+        # good Basic header -> authenticated).
+        _set_oidc_env(monkeypatch)
+        monkeypatch.setattr(config, "HF_UI_USERNAME", "tom")
+        monkeypatch.setattr(config, "HF_UI_PASSWORD", "s3cret")
+
+        def expected_failure(*args, **kwargs):
+            raise OIDCError("invalid id_token")
+        monkeypatch.setattr(oidc, "verify_id_token", expected_failure)
+        assert oidc.is_authenticated(
+            self._request_with_cookie_and_basic()) is True
+
+    def test_middleware_401_not_500_on_raw_verify_exception(
+            self, monkeypatch):
+        # Same backstop observed at the middleware level: a raw
+        # exception inside verification -> the 401 envelope, never a
+        # 500-class crash.
+        _set_oidc_env(monkeypatch)
+
+        def boom(*args, **kwargs):
+            raise RuntimeError("raw verification failure")
+        monkeypatch.setattr(oidc, "verify_id_token", boom)
+        c = TestClient(_build_auth_app())
+        r = c.get("/dummy", cookies={COOKIE_NAME: "opaque-token"})
+        assert r.status_code == 401
+        assert r.json() == {"error": "authentication required"}
+
+
+class TestNegativeCache:
+    """A failed IdP fetch is recorded with the short negative TTL so an
+    outage does not re-issue a 10 s fetch on EVERY call (themed
+    review: retry-amplification fix, mirroring discovery.py's
+    miss-cache idiom)."""
+
+    def test_metadata_failure_negative_caches_then_expires(self,
+                                                           monkeypatch):
+        calls = {"get": 0}
+
+        def failing_get(url, **kwargs):
+            calls["get"] += 1
+            raise requests.ConnectionError("idp unreachable")
+        monkeypatch.setattr(oidc.requests, "get", failing_get)
+
+        with pytest.raises(OIDCError):
+            load_oidc_metadata(ISSUER)            # fetch + fail
+        assert calls["get"] == 1
+        with pytest.raises(OIDCError, match="cached"):
+            load_oidc_metadata(ISSUER)            # negative-cache hit
+        assert calls["get"] == 1                  # NO second fetch
+
+        # After the 15 s negative TTL expires the fetch happens again.
+        real = time.time
+        monkeypatch.setattr(oidc.time, "time",
+                           lambda: real() + oidc.NEGATIVE_TTL_SECONDS + 1)
+        with pytest.raises(OIDCError):
+            load_oidc_metadata(ISSUER)            # TTL expired -> refetch
+        assert calls["get"] == 2
+
+    def test_jwks_failure_negative_caches(self, monkeypatch):
+        calls = {"get": 0}
+
+        def failing_get(url, **kwargs):
+            calls["get"] += 1
+            raise requests.ConnectionError("idp unreachable")
+        monkeypatch.setattr(oidc.requests, "get", failing_get)
+
+        with pytest.raises(OIDCError):
+            fetch_jwks(JWKS_URI)
+        with pytest.raises(OIDCError, match="cached"):
+            fetch_jwks(JWKS_URI)
+        assert calls["get"] == 1
+
+
+class TestStateStoreCap:
+    def test_cap_evicts_oldest_and_minting_keeps_working(self):
+        # Seed the store directly (live-minting 10k states would make
+        # the test pay O(n^2) lazy-purge scans): dict insertion order
+        # IS mint order, so the first key is the oldest entry.
+        with oidc._state_store_lock:
+            for i in range(oidc._STATE_STORE_MAX):
+                oidc._state_store[f"state-{i}"] = time.time()
+        oidc._mint_state()
+        assert len(oidc._state_store) == oidc._STATE_STORE_MAX
+        assert "state-0" not in oidc._state_store   # evicted (oldest)
+        assert "state-1" in oidc._state_store       # younger survives
+        # An evicted state's login attempt hits the EXISTING
+        # unknown-state path (OIDCError -> the 400 envelope at the
+        # callback): no new user-facing failure mode.
+        with pytest.raises(OIDCError, match="unknown or expired"):
+            oidc._consume_state("state-0")
+
+
+class TestForwardedProtoMultiValue:
+    def test_rightmost_value_wins_in_redirect_uri(self, net, monkeypatch):
+        # "https, http" (double proxy) used to become the literal
+        # scheme "https, http" -> a garbage redirect_uri. The
+        # rightmost (proxy-closest) entry is now the scheme — the same
+        # idiom X-Forwarded-Host already used.
+        _set_oidc_env(monkeypatch)
+        r = _router_client().get(
+            "/api/auth/login",
+            headers={"X-Forwarded-Host": "hf-ui.example.com",
+                     "X-Forwarded-Proto": "https, http"})
+        qs = dict(parse_qsl(urlsplit(r.headers["location"]).query))
+        assert qs["redirect_uri"] == \
+            "http://hf-ui.example.com/api/auth/callback"
+
+    def test_rightmost_https_wins_in_redirect_uri(self, net, monkeypatch):
+        _set_oidc_env(monkeypatch)
+        r = _router_client().get(
+            "/api/auth/login",
+            headers={"X-Forwarded-Host": "hf-ui.example.com",
+                     "X-Forwarded-Proto": "http, https"})
+        qs = dict(parse_qsl(urlsplit(r.headers["location"]).query))
+        assert qs["redirect_uri"] == \
+            "https://hf-ui.example.com/api/auth/callback"
+
+    def test_secure_cookie_flag_uses_rightmost_value(self, net, monkeypatch):
+        # _cookie_secure shares the idiom: "https, http" -> the
+        # proxy-closest hop is plain http -> NO Secure flag (a plain
+        # Secure cookie on a plain-HTTP deployment is unsendable).
+        _set_oidc_env(monkeypatch)
+        state = oidc._mint_state()
+        r = _router_client().get(
+            "/api/auth/callback", params={"code": "c", "state": state},
+            headers={"X-Forwarded-Proto": "https, http"})
+        assert "secure" not in r.headers.get("set-cookie", "").lower()
+
+
+class TestMiddlewareRootRedirect:
+    """The unauthenticated `GET /` 302 to /api/auth/login is now issued
+    BY THE GATE (themed review): unit-level pins on a throwaway app
+    whose only middleware is oidc.auth_middleware and which has a / route
+    at all (the app-level pins in tests/api/test_oidc_auth.py stay as
+    the wiring-layer regression)."""
+
+    @staticmethod
+    def _root_app():
+        app = FastAPI()
+
+        @app.middleware("http")
+        async def _auth(request, call_next):
+            return await oidc.auth_middleware(request, call_next)
+
+        @app.get("/")
+        def root():
+            return {"page": True}
+
+        return app
+
+    def test_unauthenticated_get_root_gets_302_from_the_gate(
+            self, monkeypatch):
+        _set_oidc_env(monkeypatch)
+        c = TestClient(self._root_app(), follow_redirects=False)
+        r = c.get("/")
+        assert r.status_code == 302
+        assert r.headers["location"] == "/api/auth/login"
+
+    def test_authenticated_get_root_reaches_the_route(
+            self, net, monkeypatch, rsa_key):
+        _set_oidc_env(monkeypatch)
+        token = _make_token(rsa_key)
+        c = TestClient(self._root_app(), follow_redirects=False)
+        r = c.get("/", cookies={COOKIE_NAME: token})
+        assert r.status_code == 200
+        assert r.json() == {"page": True}
+

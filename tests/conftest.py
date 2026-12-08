@@ -15,6 +15,15 @@ def _setup_env() -> None:
     os.environ.pop("CIVITAI_API_KEY", None)
     os.environ.pop("HF_UI_USERNAME", None)
     os.environ.pop("HF_UI_PASSWORD", None)
+    # Themed review (hermeticity): hf_ui.config reads env at IMPORT time,
+    # so a developer's ambient OIDC vars (exactly what someone testing an
+    # OIDC deployment has exported) would configure OIDC for the whole
+    # test process -> ~145 of 550 tests fail. Same pop idiom as the Basic
+    # vars above keeps every test in open mode regardless of the host env.
+    os.environ.pop("HF_UI_OIDC_ISSUER", None)
+    os.environ.pop("HF_UI_OIDC_CLIENT_ID", None)
+    os.environ.pop("HF_UI_OIDC_CLIENT_SECRET", None)
+    os.environ.pop("HF_UI_OIDC_REDIRECT_URI", None)
     for p in (os.environ["MODEL_ROOT"], os.environ["HOT_MODEL_ROOT"]):
         os.makedirs(p, exist_ok=True)
 

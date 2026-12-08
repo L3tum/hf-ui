@@ -6,9 +6,9 @@ import traceback
 from contextlib import asynccontextmanager
 from urllib.parse import urlsplit
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
+from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 from . import config, discovery, gguf, jobs, oidc, stats
@@ -426,18 +426,15 @@ def _enrich(record: ModelRecord) -> ModelRecord:
 
 
 @app.get("/")
-def index(request: Request):
-    # OIDC mode: an unauthenticated request gets the IdP login flow
-    # instead of the page — the SAME verification oidc.auth_middleware
-    # uses (a verifying hfui_oidc_token cookie, or a Basic header when
-    # both mechanisms are configured, keeps getting the page). The
-    # browser's own load of / is the most common unauthenticated entry
-    # point, so redirecting here starts the flow without any UI
-    # round-trip. Non-OIDC modes are unchanged (open mode serves the
-    # page; Basic mode's middleware 401s unauthenticated requests
-    # before this route runs).
-    if config.oidc_configured() and not oidc.is_authenticated(request):
-        return RedirectResponse("/api/auth/login", status_code=302)
+def index():
+    # The OIDC-mode unauthenticated-browser 302 to /api/auth/login is
+    # issued by oidc.auth_middleware ITSELF (single owner of the gate —
+    # themed review: the gate already ran the verification, so this
+    # route used to run the SAME verification a second time). By the
+    # time this route runs, the caller is either authenticated or the
+    # mode is non-OIDC: open mode serves the page directly; Basic
+    # mode's middleware 401s unauthenticated requests before this
+    # route runs.
     # L-NEW-7: clickjacking overlay on the static UI (open mode); the UI
     # has no external assets, so the CSP only whitelists self + inline.
     # R6-Sec-L3: object-src 'none' blocks <object>/<embed> plugin

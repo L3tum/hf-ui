@@ -636,3 +636,36 @@ def test_add_route_missing_name_is_400_not_422(client):
         f"route-level contract: 400 'name is required' (got " \
         f"{r.status_code}): {r.text}"
     assert r.json()["error"] == "name is required"
+
+
+def test_add_model_over_length_note_is_422_envelope(client):
+    """Informational pin (themed review batch): AddModelRequest.note is
+    `Field(max_length=1024)` (server.py) — a 1025-char note fails
+    pydantic validation, and the app's RequestValidationError handler
+    flattens it into the single {"error": ...} envelope with status
+    422 (NOT FastAPI's default {"detail": [...]} rendering). The
+    sibling name/local_dir caps are pinned in test_round11_pins.py;
+    the note cap had no HTTP-level pin."""
+    r = client.post("/api/models",
+                    json={"source": "huggingface", "name": "org/ok-name",
+                          "note": "n" * 1025})
+    assert r.status_code == 422, r.text
+    assert r.json() == {"error": "note: String should have at most "
+                                "1024 characters"}
+
+
+def test_add_model_note_at_cap_is_accepted(client, monkeypatch):
+    """Control for the over-length note pin: an EXACT-cap (1024-char)
+    note passes the cap itself -> 202 queued (the cap is the only
+    constraint on note length at the HTTP level)."""
+    def fake_start_download(_self, record, on_progress=None):
+        record["status"] = "done"
+        record["message"] = ""
+
+    monkeypatch.setattr(HuggingFaceSource, "start_download",
+                        fake_start_download)
+    r = client.post("/api/models",
+                    json={"source": "huggingface", "name": "org/cap-note",
+                          "note": "n" * 1024})
+    assert r.status_code == 202, r.text
+
