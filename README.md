@@ -126,6 +126,10 @@ standard OpenID Connect IdP) using the authorization-code flow:
 - the app discovers everything else from the issuer's
   `/.well-known/openid-configuration` (TTL-cached for 1 h).
 
+A non-`https://` issuer URL is accepted but triggers a startup
+warning (not a refusal): the issuer metadata/JWKS fetches are the
+OIDC trust anchor and would be MITM-able over plaintext.
+
 Flow: an unauthenticated browser hitting `/` is redirected to
 `/api/auth/login`, which 302s to the IdP's authorization endpoint; after
 the IdP authenticates the user, the browser is sent back to
@@ -157,7 +161,7 @@ If you ALSO set `HF_UI_USERNAME`/`HF_UI_PASSWORD`, a matching
 `Authorization: Basic` header authenticates requests even without the
 session cookie — the escape hatch that keeps curl/API clients working
 alongside OIDC (the browser UI always uses the cookie flow). See
-docs/SECURITY.md (“OIDC login”) for the session-security details.
+docs/SECURITY.md ("OIDC login") for the session-security details.
 
 Note: **any authenticated user is treated as admin** — hf-ui
 deliberately performs no role/claim checking yet, so anyone your IdP
@@ -197,7 +201,7 @@ All paths are env-overridable (defaults match the container setup):
 | `HF_UI_PORT` | `8080` | UI port |
 | `HF_UI_USERNAME` | `""` | HTTP Basic auth user (auth is OFF when unset) |
 | `HF_UI_PASSWORD` | `""` | HTTP Basic auth password |
-| `HF_UI_OIDC_ISSUER` | `""` | OIDC issuer URL (auth switches to OIDC only when issuer + client id + client secret are ALL set) |
+| `HF_UI_OIDC_ISSUER` | `""` | OIDC issuer URL (auth switches to OIDC only when issuer + client id + client secret are ALL set; a non-`https://` issuer logs a startup warning) |
 | `HF_UI_OIDC_CLIENT_ID` | `""` | OIDC client id |
 | `HF_UI_OIDC_CLIENT_SECRET` | `""` | OIDC client secret (sent to the IdP only; scrubbed from all errors/logs) |
 | `HF_UI_OIDC_REDIRECT_URI` | `""` | OIDC callback URL override (empty = derived per request from the public origin + `/api/auth/callback`) |
@@ -271,7 +275,7 @@ Civitai files live in `$MODEL_ROOT/civitai/<modelId>-<slug>/` (cold) and
 | GET | `/api/auth/callback?code=&state=` | OIDC mode only: ends the flow — sets the session cookie + 302 to `/` (unknown/expired `state` → 400 envelope; code exchange / id_token verification failure → 401 envelope) |
 | POST | `/api/auth/logout` | deletes the session cookie → `{"ok": true}`; no auth required by design |
 | POST | `/api/discovered/import` | track an existing on-disk model without downloading; for Civitai dirs a best-effort remote metadata fetch records version id + files so the update badge settles |
-| POST | `/api/discovered/import-all` | import every unmanaged on-disk model → 202 background job — `{"queued": true}` whenever the runner accepts (even for a fully-managed library; the job then logs its no-op summary and exits); the only refusal shape is the runner's `{"queued": false, "reason": "import already running"}` |
+| POST | `/api/discovered/import-all` | import every unmanaged on-disk model → 202 background job — `{"queued": true}` whenever the runner accepts (even for a fully-managed library; the job then logs its no-op summary and exits); refusals are `{"queued": false, "reason": "import already running"}` while a previous import-all still holds the key, or `{"queued": false, "reason": "server is shutting down"}` when the JobRunner has shut down (server exiting) |
 | POST | `/api/normalize-gguf` | create the `model.gguf` / `mmproj.gguf` / `draft.gguf` symlinks in every dir under `$MODEL_ROOT/gguf`; returns the per-dir summary (`{linked, unchanged, skipped, missing, dirs[]}`) |
 
 Notes on the API:

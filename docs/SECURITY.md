@@ -21,6 +21,15 @@ accepted by design; everything else was hardened.
 - **No rate limiting / unbounded job queue (L-5).** In open mode a hostile
   client can queue downloads until the disk fills. LAN-only use
   mitigates this; do not publish 8080 without auth.
+- **Unauthenticated `import-all` in open mode (Sec L1).** In open mode
+  an unauthenticated caller can `POST /api/discovered/import-all`,
+  which queues one tracked job that walks EVERY untracked on-disk
+  model and does a best-effort remote Civitai metadata fetch for each
+  Civitai item (sequential; the shared remote-lookup semaphore still
+  bounds concurrency at 4), and
+  the caller can keep re-queueing work against the remote endpoints
+  after each run. Same LAN-only accepted risk as the unbounded job
+  queue above; do not publish 8080 without auth.
 - **Remote-controlled `downloadUrl` (L-1 + M-1 + M-2, hardened).**
   Civitai file URLs come from the upstream API response. The initial
   `downloadUrl` host is now allowlisted (Security M-2 — see Hardened),
