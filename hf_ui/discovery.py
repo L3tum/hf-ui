@@ -3,7 +3,7 @@
 R12-ArchM2 (round-12 review, Architecture M2, queued pass): this
 logic lived in server.py — the transport/assembly module — although it
 has no transport dependency: discover_untracked() reads config roots +
-stats TTL helpers, find_civitai_twin() reads records, and
+sizes TTL helpers, find_civitai_twin() reads records, and
 settle_imported() writes state. Moving it out keeps server.py
 route-only and makes each unit reachable without importing the app
 assembly (which pulls FastAPI, the middleware stack, and the job
@@ -22,12 +22,12 @@ from . import config
 from . import state as state_mod
 from .records import ModelRecord, record_id_for
 from .sizes import (
-    _TTL_MISS,
-    _discover_cache,
-    _discover_cache_lock,
-    _ttl_lookup,
-    _ttl_store,
+    TTL_MISS,
+    discover_cache,
+    discover_cache_lock,
     record_size,
+    ttl_lookup,
+    ttl_store,
 )
 from .sources import get_source
 from .sources.base import CIVITAI_BASES, REMOTE_LOOKUP_SEM, slugify
@@ -50,7 +50,7 @@ def tracked_sets(records: dict[str, ModelRecord]) -> dict[str, set]:
     from the st.models(strip_files=True) view (themed review, Arch
     Minor-6: the ~4-line derivation was triplicated across
     server.list_models / the old import-all route / workflows.
-    _job_import_all).
+    job_import_all).
 
     Takes the already-fetched view instead of the store so a caller
     that ALSO needs the records (list_models enriches them for the
@@ -223,7 +223,7 @@ def import_one(st, source: str, *, repo_id: str | None = None,
 
     The per-model logic POST /api/discovered/import used to carry
     inline, extracted so the import-all background job
-    (workflows._job_import_all) reuses it verbatim (F-6: multi-model
+    (workflows.job_import_all) reuses it verbatim (F-6: multi-model
     operations run as tracked background jobs, not synchronously on
     the request path).
 
@@ -355,7 +355,7 @@ def import_one(st, source: str, *, repo_id: str | None = None,
 # ---------------------------------------------------------------------------
 # Discover-path TTL caches (round-13 H-3: moved here from stats.py,
 # next to their only caller — discover_untracked() above). They ride
-# sizes._discover_cache — the SAME dict as the poll-path size caches —
+# sizes.discover_cache — the SAME dict as the poll-path size caches —
 # because both cache families are measurement answers the 5-15 s UI
 # poll re-derives; keys are namespaced per-function.
 # ---------------------------------------------------------------------------
@@ -370,7 +370,7 @@ def discover_repo_size(home: str, repo_id: str, head_commit: str | None) -> int 
     (unmeasurable head; see its docstring).
 
     H-1 (round-12 pass re-review) + round-13 H-2: that None caches
-    directly under its own key now (sizes._ttl_lookup() distinguishes
+    directly under its own key now (sizes.ttl_lookup() distinguishes
     "no entry" from "the answer is None") — pre-round-12 the cached
     None read as "no entry", so the walk was recomputed AND the
     'not a git sha' warning re-logged on every poll; round-13 retired
@@ -381,22 +381,22 @@ def discover_repo_size(home: str, repo_id: str, head_commit: str | None) -> int 
     + call-site API) — hf_repo_size() now receives the resolved dir,
     the same layout both call sites used all along."""
     key = ("hf", home, repo_id, head_commit)
-    cached = _ttl_lookup(key, DISCOVER_TTL_SECONDS)
-    if cached is not _TTL_MISS:
+    cached = ttl_lookup(key, DISCOVER_TTL_SECONDS)
+    if cached is not TTL_MISS:
         return cached
     v = hf_repo_size(hf_repo_cache_dir(home, repo_id), head_commit)
-    _ttl_store(key, v)
+    ttl_store(key, v)
     return v
 
 
 def discover_dir_size(path: str) -> int:
     """TTL-cached dir size for the poll hot path."""
     key = ("dir", path)
-    cached = _ttl_lookup(key, DISCOVER_TTL_SECONDS)
-    if cached is not _TTL_MISS:
+    cached = ttl_lookup(key, DISCOVER_TTL_SECONDS)
+    if cached is not TTL_MISS:
         return cached
     v = dir_size(path)
-    _ttl_store(key, v)
+    ttl_store(key, v)
     return v
 
 
@@ -419,7 +419,7 @@ def discover_listing(cold_root: str, hot_root: str) -> list[tuple[str, bool, boo
     need their own isdir guard). Returns a defensive copy — the cached
     value is shared across polls (the tuples are immutable, but the
     outer list is the one aliasing-capable shape, see
-    sizes._discover_cache).
+    sizes.discover_cache).
 
     Round-13 (Perf F-2): pre-round-13 this returned bare names and
     discover_untracked() re-ran a live os.path.isdir() stat per
@@ -430,8 +430,8 @@ def discover_listing(cold_root: str, hot_root: str) -> list[tuple[str, bool, boo
     ever delays a discovered model's hot-badge by the window — the
     same staleness the listing itself already has)."""
     key = ("discover-listing", cold_root)
-    cached = _ttl_lookup(key, DISCOVER_LIST_TTL_SECONDS)
-    if cached is not _TTL_MISS:
+    cached = ttl_lookup(key, DISCOVER_LIST_TTL_SECONDS)
+    if cached is not TTL_MISS:
         return list(cached)
     entries: list[tuple[str, bool, bool]] = []
     if os.path.isdir(cold_root):
@@ -439,7 +439,7 @@ def discover_listing(cold_root: str, hot_root: str) -> list[tuple[str, bool, boo
             entries.append((name,
                             os.path.isdir(os.path.join(cold_root, name)),
                             os.path.isdir(os.path.join(hot_root, name))))
-    _ttl_store(key, entries)
+    ttl_store(key, entries)
     return entries
 
 
@@ -465,16 +465,16 @@ def discover_head_commit(repo_id: str) -> str | None:
 
     Round-13 (H-2): the miss answer is a cached None itself now — the
     value selects its own short TTL (pre-round-13 the _HEAD_MISS
-    sentinel played that role because _ttl_lookup() could not return a
+    sentinel played that role because ttl_lookup() could not return a
     raw None without it reading as "no entry")."""
     key = ("hf-head", repo_id)
-    with _discover_cache_lock:
-        ent = _discover_cache.get(key)
+    with discover_cache_lock:
+        ent = discover_cache.get(key)
     if ent is not None:
         ttl = (HEAD_MISS_TTL_SECONDS if ent[1] is None
                else DISCOVER_TTL_SECONDS)
         if time.time() - ent[0] < ttl:
             return ent[1]
     v = hf_head_commit(repo_id)
-    _ttl_store(key, v)
+    ttl_store(key, v)
     return v

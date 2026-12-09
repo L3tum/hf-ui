@@ -56,7 +56,7 @@ def model_dirname(record: dict) -> str:
     {civitai_model_id}-{slugify(name)} fallback that
     CivitaiSource._cold_dir()/_hot_dir() resolve to.
 
-    R12-BugsL4 (round-12 review, Bugs LOW-4): stats.hot_size() must
+    R12-BugsL4 (round-12 review, Bugs LOW-4): sizes.hot_size() must
     resolve the on-disk dir the SAME way the download path does —
     pre-R12 it read only record["civitai_dir"], so a record missing
     that field (hand-edited state.json) reported a
@@ -491,7 +491,7 @@ class CivitaiSource(ModelSource):
 
     def _cold_dir(self, record: dict) -> str:
         # R12-BugsL4: the module-level model_dirname() — the SAME name
-        # resolution stats.hot_size() uses, so the two sides cannot
+        # resolution sizes.hot_size() uses, so the two sides cannot
         # drift. (Ponytail D1, round-12 pass re-review: the one-line
         # _model_dirname() method that delegated here is gone — call
         # the module function directly.)
@@ -575,7 +575,7 @@ class CivitaiSource(ModelSource):
                 return
             record["update_available"] = self._version_changed(record, latest)
         except Exception as e:  # The check path never raises (contract:
-            # check_one runs on the request path and _job_check_all
+            # check_one runs on the request path and job_check_all
             # isolates per record) — HEAD's _check_civitai caught broad
             # Exception; a malformed payload (e.g. a version dict
             # missing "id") must read as "unknown", not a 500.

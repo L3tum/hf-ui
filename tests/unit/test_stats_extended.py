@@ -1,35 +1,39 @@
-"""P1-2/P1-3/P1-4: unit gaps in stats.py — TTL semantics, Civitai
-change detection, and size edge cases.
+"""P1-2/P1-3/P1-4: unit gaps in sizes.py / update_checks.py /
+discovery.py — TTL semantics, Civitai change detection, and size
+edge cases.
 """
 import os
 import time
 
 import hf_ui.sources.civitai as civ
+from hf_ui import discovery as discovery_mod
 from hf_ui import sizes as sizes_mod
-from hf_ui import stats
+from hf_ui import update_checks
 from hf_ui.sources.civitai import CivitaiSource
 from hf_ui.util import dir_size
 
 
 # ------------------------------------------------------------------ P1-2: TTL
 def test_ttl_lookup_hit_before_expiry():
-    stats._ttl_store("k-hit", 42)
-    assert stats._ttl_lookup("k-hit", stats.DISCOVER_TTL_SECONDS) == 42
+    sizes_mod.ttl_store("k-hit", 42)
+    assert sizes_mod.ttl_lookup("k-hit",
+                                discovery_mod.DISCOVER_TTL_SECONDS) == 42
 
 
 def test_ttl_lookup_miss_after_expiry(monkeypatch):
     """A cache entry older than the requested TTL is a miss —
     round-13 H-2: the miss answer is the _TTL_MISS sentinel, NOT None
     (a raw None is a cacheable value now)."""
-    stats._ttl_store("k-expire", 42)
+    sizes_mod.ttl_store("k-expire", 42)
     _real_time = time.time
     # Round-13 (H-3): _ttl_lookup resolves time through the sizes-module
     # global, so the clock patch rides there.
     monkeypatch.setattr(
         sizes_mod.time, "time",
-        lambda: _real_time() + stats.DISCOVER_TTL_SECONDS + 1)
-    assert stats._ttl_lookup("k-expire", stats.DISCOVER_TTL_SECONDS) \
-        is sizes_mod._TTL_MISS
+        lambda: _real_time() + discovery_mod.DISCOVER_TTL_SECONDS + 1)
+    assert sizes_mod.ttl_lookup("k-expire",
+                                discovery_mod.DISCOVER_TTL_SECONDS) \
+        is sizes_mod.TTL_MISS
 
 
 def test_ttl_cache_no_speculative_eviction():
@@ -37,9 +41,9 @@ def test_ttl_cache_no_speculative_eviction():
     the cache is bounded by the number of model dirs on disk, which a
     LAN tool does not have thousands of. Entries are simply stored."""
     for i in range(600):
-        stats._ttl_store(("flood", i), i)
-    assert len([k for k in stats._discover_cache if k[0] == "flood"]) == 600
-    stats._discover_cache.clear()
+        sizes_mod.ttl_store(("flood", i), i)
+    assert len([k for k in sizes_mod.discover_cache if k[0] == "flood"]) == 600
+    sizes_mod.discover_cache.clear()
 
 
 def test_poll_size_ttl_exceeds_ui_active_poll_interval():
@@ -63,7 +67,7 @@ def test_poll_size_ttl_exceeds_ui_active_poll_interval():
         m = re.search(r"POLL_ACTIVE_MS\s*=\s*(\d+)", f.read())
     assert m, "POLL_ACTIVE_MS must be defined in hf_ui/static/index.html"
     POLL_ACTIVE_MS = int(m.group(1))
-    assert stats.POLL_SIZE_TTL_SECONDS * 1000 > POLL_ACTIVE_MS
+    assert sizes_mod.POLL_SIZE_TTL_SECONDS * 1000 > POLL_ACTIVE_MS
 
 
 # ------------------------------------------------- P1-3: civitai change detection
@@ -206,7 +210,7 @@ def test_check_hf_missing_repo_id_does_not_raise():
     HTTP 500 on /api/models/{id}/check-updates; now the check is skipped
     with update_available=None and no exception."""
     rec = {"id": "x", "source": "huggingface"}
-    result = stats.check_record(rec)
+    result = update_checks.check_record(rec)
     assert result.get("update_available") is None
     assert result.get("last_update_check") is None
 
@@ -216,7 +220,7 @@ def test_check_record_unknown_source_returns_record_unchanged():
     unknown/absent source id gets no check and the record comes back
     unchanged (no mutation, no persistence attempt)."""
     rec = {"id": "weird--model", "source": "bogus-source"}
-    out = stats.check_record(rec)
+    out = update_checks.check_record(rec)
     assert out is rec
     assert "update_available" not in rec
 
@@ -303,8 +307,8 @@ def test_poll_record_size_failure_negative_cached_and_warned_once(
     monkeypatch.setattr(sizes_mod, "record_size", counting)
 
     with caplog.at_level(logging.WARNING, logger="hf_ui.sizes"):
-        v1 = stats.poll_record_size(rec)
-        v2 = stats.poll_record_size(rec)
+        v1 = sizes_mod.poll_record_size(rec)
+        v2 = sizes_mod.poll_record_size(rec)
 
     assert v1 is None, "an unmeasurable size stays None (Arch m11)"
     assert v2 is None
@@ -342,9 +346,9 @@ def test_record_size_warns_again_after_recovery(monkeypatch, caplog):
 
     # Round-13 (H-3): the warning now logs on the hf_ui.sizes logger.
     with caplog.at_level(logging.WARNING, logger="hf_ui.sizes"):
-        assert stats.record_size(rec) is None   # failure #1 -> warning
-        assert stats.record_size(rec) == 7      # success -> id discarded
-        assert stats.record_size(rec) is None   # failure #2 -> warns again
+        assert sizes_mod.record_size(rec) is None   # failure #1 -> warning
+        assert sizes_mod.record_size(rec) == 7      # success -> id discarded
+        assert sizes_mod.record_size(rec) is None   # failure #2 -> warns again
 
     warns = [r for r in caplog.records
              if "record_size failed" in r.getMessage()]

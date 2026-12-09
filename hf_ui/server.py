@@ -11,10 +11,11 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 
-from . import config, discovery, gguf, jobs, oidc, stats
+from . import config, discovery, gguf, jobs, oidc
 from . import state as state_mod
 from .reconcile import run_startup_reconciliation
 from .records import BUSY_STATUSES, MUTATING_STATUSES, NOTE_MAX_LENGTH, ModelRecord, record_id_for
+from .sizes import poll_hot_size, poll_record_size
 from .sources import CIVITAI_BASES, get_source
 from .sources.base import (
     REMOTE_LOOKUP_SEM,
@@ -23,8 +24,9 @@ from .sources.base import (
     is_safe_model_path,
     slugify,
 )
+from .update_checks import check_record
 from .util import public_origin, scrub_error
-from .workflows import _job_check_all, _job_delete, _job_download, _job_import_all, _job_make_hot
+from .workflows import job_check_all, job_delete, job_download, job_import_all, job_make_hot
 
 logging.basicConfig(level=logging.INFO,
                     format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -76,13 +78,10 @@ _CHECK_SEM = threading.Semaphore(_MAX_CONCURRENT_CHECKS)
 # _CHECK_SEM. (HF paths make no remote calls and stay unbounded.)
 # Round-13 (Arch Medium-3): same shared budget as _CHECK_SEM.
 _MAX_CONCURRENT_REMOTE_LOOKUPS = config.MAX_CONCURRENT_REMOTE_CALLS
-# Round-15 (import-all F-6): the semaphore OBJECT itself now lives in
-# sources/base.py (REMOTE_LOOKUP_SEM) because discovery.import_one() —
-# the per-model import core — must acquire the SAME shared budget, and
-# discovery.py cannot import this module (this module imports discovery
-# for settle_imported). This alias IS that shared object: existing tests
-# pin `server._REMOTE_SEM`.
-_REMOTE_SEM = REMOTE_LOOKUP_SEM
+# The shared remote-lookup budget is sources.base.REMOTE_LOOKUP_SEM
+# (imported above into this module's namespace); discovery.import_one()
+# acquires the SAME object (Ponytail D-1/S-2: the _REMOTE_SEM alias is
+# deleted).
 
 # The app is open to unauthenticated use when NEITHER mechanism is
 # configured: Basic auth needs BOTH HF_UI_USERNAME and HF_UI_PASSWORD
@@ -408,7 +407,7 @@ def _queue_model_job(mid: str, job, *args) -> JSONResponse:
 
 def _enrich(record: ModelRecord) -> ModelRecord:
     """Fill in size bytes for records whose size is not yet known.
-    Perf H1: live walks are TTL-cached (stats.POLL_SIZE_TTL_SECONDS
+    Perf H1: live walks are TTL-cached (POLL_SIZE_TTL_SECONDS
     window, kept above the UI poll interval — see that constant) so UI
     polling does not re-walk a growing download on every poll.
 
@@ -422,10 +421,10 @@ def _enrich(record: ModelRecord) -> ModelRecord:
     out = dict(record)
     out["busy"] = record.get("status") in BUSY_STATUSES
     sz = record.get("size_bytes")
-    out["size_bytes"] = sz if sz is not None else stats.poll_record_size(record)
+    out["size_bytes"] = sz if sz is not None else poll_record_size(record)
     if record.get("hot"):
         hsz = record.get("hot_size_bytes")
-        out["hot_size_bytes"] = hsz if hsz is not None else stats.poll_hot_size(record)
+        out["hot_size_bytes"] = hsz if hsz is not None else poll_hot_size(record)
     return out
 
 
@@ -583,7 +582,7 @@ def add_model(req: AddModelRequest):
     # source of truth in sources/base.py) — a third Civitai host added
     # there must not silently lose the R6-P4 bounding here.
     remote_lookup = req.source in CIVITAI_BASES
-    if remote_lookup and not _REMOTE_SEM.acquire(blocking=False):
+    if remote_lookup and not REMOTE_LOOKUP_SEM.acquire(blocking=False):
         return JSONResponse(
             status_code=429,
             content={"error": "too many concurrent adds in flight; retry shortly"})
@@ -607,7 +606,7 @@ def add_model(req: AddModelRequest):
     finally:
         # R6-P4: release only what was acquired (the HF path skips).
         if remote_lookup:
-            _REMOTE_SEM.release()
+            REMOTE_LOOKUP_SEM.release()
 
     st = state_mod.store()
     if req.source == "huggingface":
@@ -643,7 +642,7 @@ def add_model(req: AddModelRequest):
         **meta,
     )
     st.upsert(rec)
-    if not runner.submit(mid, _job_download, mid):
+    if not runner.submit(mid, job_download, mid):
         # F3: submit() returns False for TWO reasons — runner closed
         # (terminal) vs a job with the same key already in flight (two
         # concurrent adds of the same NEW model both passed the
@@ -766,7 +765,7 @@ def make_hot(mid: str):
             "error": "make-hot is not supported for models downloaded "
                      "with a local_dir (their files never land in the "
                      "cold HF cache)"})
-    return _queue_model_job(mid, _job_make_hot, mid)
+    return _queue_model_job(mid, job_make_hot, mid)
 
 
 @app.post("/api/models/{mid}/unhot")
@@ -807,12 +806,12 @@ def unhot(mid: str):
 
 @app.post("/api/models/{mid}/update", status_code=202)
 def update_model(mid: str):
-    return _queue_model_job(mid, _job_download, mid, True)
+    return _queue_model_job(mid, job_download, mid, True)
 
 
 @app.delete("/api/models/{mid}", status_code=202)
 def delete_model(mid: str):
-    return _queue_model_job(mid, _job_delete, mid)
+    return _queue_model_job(mid, job_delete, mid)
 
 
 @app.post("/api/models/{mid}/check-updates")
@@ -841,7 +840,7 @@ def check_one(mid: str):
         # Round-13 (Arch Medium-2): persist under the CANONICAL STORE
         # KEY (the URL's `mid`) — identical to rec["id"] for every
         # record in the store, but load-bearing rather than assumed.
-        return stats.check_record(rec, mid)
+        return check_record(rec, mid)
     finally:
         _CHECK_SEM.release()
 
@@ -859,7 +858,7 @@ def check_all(body: CheckAllBody):
     FastAPI 422 instead of being silently treated as force=False.
     The UI always sends {"force": ...} (index.html checkAll)."""
     force = bool(body.force)
-    if not runner.submit("check-all", _job_check_all, force):
+    if not runner.submit("check-all", job_check_all, force):
         return JSONResponse(status_code=202,
                             content={"queued": False, "reason": "check already running"})
     return {"queued": True, "force": force}
@@ -954,7 +953,7 @@ def import_all_discovered():
     path is for curl users, who simply get queued:true and a logged
     no-op.
     """
-    if not runner.submit("import-all", _job_import_all):
+    if not runner.submit("import-all", job_import_all):
         # Themed review (Bugs LOW-3 + Tests m4): submit() refuses for
         # TWO distinct reasons — the "import-all" key held by an
         # in-flight job, or the runner shut down (server exiting).

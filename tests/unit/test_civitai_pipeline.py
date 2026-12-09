@@ -1112,7 +1112,7 @@ def test_high2_new_release_flags_update(monkeypatch):
     the dead stats._check_civitai predecessor could NEVER detect (it
     re-fetched only the recorded version id)."""
     import hf_ui.state as st_mod
-    from hf_ui import stats
+    from hf_ui import update_checks
 
     tmp = tempfile.mkdtemp()
     state_path = os.path.join(tmp, "s.json")
@@ -1130,7 +1130,7 @@ def test_high2_new_release_flags_update(monkeypatch):
                 "sha256": "ab" * 32, "size_bytes": 1000}])
     st_mod.store().upsert(rec)
     _pin_check_payload(monkeypatch, _check_model_payload(_v8_payload()))
-    out = stats.check_record(dict(rec), "civitai-42-x")
+    out = update_checks.check_record(dict(rec), "civitai-42-x")
     assert out["update_available"] is True
     db = st_mod.store().get("civitai-42-x")
     assert db["update_available"] is True
@@ -1144,7 +1144,7 @@ def test_high2_settles_unresolved_record_on_first_check(monkeypatch):
     updatedAt stamp + publish_date) and update_available=False, because
     a fresh baseline is not 'a new version'."""
     import hf_ui.state as st_mod
-    from hf_ui import stats
+    from hf_ui import update_checks
 
     tmp = tempfile.mkdtemp()
     state_path = os.path.join(tmp, "s.json")
@@ -1158,7 +1158,7 @@ def test_high2_settles_unresolved_record_on_first_check(monkeypatch):
                             name="y", civitai_model_id=42)
     st_mod.store().upsert(rec)
     _pin_check_payload(monkeypatch, _check_model_payload(_v8_payload()))
-    out = stats.check_record(dict(rec), "civitai-42-y")
+    out = update_checks.check_record(dict(rec), "civitai-42-y")
     assert out["update_available"] is False
     db = st_mod.store().get("civitai-42-y")
     assert db["civitai_version_id"] == 8
@@ -1173,7 +1173,7 @@ def test_high2_settles_unresolved_record_on_first_check(monkeypatch):
 def test_high2_same_version_identical_files_no_flag(monkeypatch):
     """Bugs HIGH-2: same version id + identical primary-file sha/size +
     unchanged version updatedAt -> update_available=False."""
-    from hf_ui import stats
+    from hf_ui import update_checks
 
     rec = {"id": "civitai-42-s", "source": "civitai.com",
            "civitai_model_id": 42,
@@ -1182,7 +1182,7 @@ def test_high2_same_version_identical_files_no_flag(monkeypatch):
            "files": [{"name": "m.safetensors", "api_name": "m.safetensors",
                       "sha256": "ab" * 32, "size_bytes": 1000}]}
     _pin_check_payload(monkeypatch, _check_model_payload(_v8_payload()))
-    out = stats.check_record(rec)
+    out = update_checks.check_record(rec)
     assert out["update_available"] is False
 
 
@@ -1191,7 +1191,7 @@ def test_high2_check_failure_never_stamps_throttle(monkeypatch):
     AND last_update_check stays unset (a failed check must not silence
     the 6 h throttle window)."""
     import hf_ui.sources.civitai as civ
-    from hf_ui import stats
+    from hf_ui import update_checks
 
     def _boom(*a, **k):
         raise requests.exceptions.ConnectionError("no network")
@@ -1203,7 +1203,7 @@ def test_high2_check_failure_never_stamps_throttle(monkeypatch):
            "remote_version_updated_at": "2024-05-12T00:00:00Z",
            "files": [{"name": "m.safetensors", "api_name": "m.safetensors",
                       "sha256": "ab" * 32, "size_bytes": 1000}]}
-    out = stats.check_record(rec)
+    out = update_checks.check_record(rec)
     assert out["update_available"] is None
     assert out.get("last_update_check") is None
 
@@ -1213,7 +1213,7 @@ def test_high2_missing_model_id_no_network(monkeypatch):
     with ZERO network calls (the record is uncheckable, not a
     false positive)."""
     import hf_ui.sources.civitai as civ
-    from hf_ui import stats
+    from hf_ui import update_checks
 
     def _explode(*a, **k):
         raise AssertionError("no API call without civitai_model_id")
@@ -1221,7 +1221,7 @@ def test_high2_missing_model_id_no_network(monkeypatch):
     monkeypatch.setattr(civ.session, "get", _explode)
     rec = {"id": "civitai-42-z", "source": "civitai.com", "name": "z",
            "civitai_model_id": None, "files": []}
-    out = stats.check_record(rec)
+    out = update_checks.check_record(rec)
     assert out["update_available"] is None
 
 

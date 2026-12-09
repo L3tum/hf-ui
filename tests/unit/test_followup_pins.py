@@ -4,7 +4,7 @@ R8-T3b) — pure test additions, no source changes.
 - R8-Archm3: record-schema drift tripwire — ModelRecord (TypedDict
   owner) and state.new_record() (default-field owner) must list the
   same persisted fields; `busy` is the one sanctioned divergence.
-- R8-T3a: _job_check_all(force=False) with NOTHING due — the
+- R8-T3a: job_check_all(force=False) with NOTHING due — the
   previously-uncovered `if due:`-false branch must skip the fan-out.
 - R8-T3b: CivitaiSource.unhot() with an ABSENT hot dir — the
   `os.path.isdir(hot)` False branch must not raise.
@@ -15,7 +15,6 @@ import tempfile
 import pytest
 
 from hf_ui import state as state_mod
-from hf_ui import stats as stats_mod
 from hf_ui import workflows
 from hf_ui.config import CIVITAI_DIR_HOT
 from hf_ui.records import ModelRecord
@@ -63,8 +62,8 @@ def test_check_all_nothing_due_runs_no_check(temp_store, monkeypatch):
         calls.append(1)
         raise AssertionError("check_record must not run when nothing is due")
 
-    monkeypatch.setattr(stats_mod, "check_record", spy)
-    workflows._job_check_all(force=False)
+    monkeypatch.setattr(workflows, "check_record", spy)
+    workflows.job_check_all(force=False)
     assert calls == [], "nothing was due, so check_record must not run"
 
 

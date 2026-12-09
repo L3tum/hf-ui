@@ -21,7 +21,7 @@ import logging
 import os
 import tempfile
 
-from hf_ui import config, reconcile, stats, workflows
+from hf_ui import config, reconcile, sizes, workflows
 from hf_ui import state as state_mod
 from hf_ui.util import dir_size, scrub_error
 from tests.fakes import FakeStreamResponse
@@ -40,9 +40,9 @@ def test_job_wrappers_noop_when_record_gone_before_start(monkeypatch, caplog):
     # assertion failures — Tests P2-1).
     monkeypatch.setattr(s_mod, "_store", state_mod.StateStore(path))
     with caplog.at_level(logging.WARNING, logger="hf_ui.workflows"):
-        workflows._job_download("ghost")
-        workflows._job_make_hot("ghost")
-        workflows._job_delete("ghost")
+        workflows.job_download("ghost")
+        workflows.job_make_hot("ghost")
+        workflows.job_delete("ghost")
     assert state_mod.store().models() == {}, \
         "no record may be created or persisted"
     assert not os.path.exists(path), \
@@ -50,7 +50,7 @@ def test_job_wrappers_noop_when_record_gone_before_start(monkeypatch, caplog):
     warns = [r for r in caplog.records
              if "record gone before job start" in r.getMessage()]
     assert len(warns) == 1, \
-        "only _job_download logs the gone-record warning"
+        "only job_download logs the gone-record warning"
 
 
 # ------------------------------------------------------------------ Tests m-2
@@ -58,7 +58,7 @@ def test_record_size_failure_warns_once_per_episode(monkeypatch, caplog):
     """Tests m-2: branch 68->71 — a second record_size() failure for an
     id already in _size_fail_warned does NOT warn again; the documented
     recovery semantics: a SUCCESS discards the id from
-    stats._size_fail_warned, so a later failure warns again."""
+    sizes._size_fail_warned, so a later failure warns again."""
 
     class _FlakySource:
         def __init__(self):
@@ -76,14 +76,14 @@ def test_record_size_failure_warns_once_per_episode(monkeypatch, caplog):
     state_mod.store().upsert(rec)
 
     with caplog.at_level(logging.WARNING, logger="hf_ui.sizes"):
-        assert stats.record_size(rec) is None    # failure #1 -> warns
-        assert stats.record_size(rec) is None    # failure #2 -> NO re-warn
-        assert "m2-branch-pin" in stats._size_fail_warned
+        assert sizes.record_size(rec) is None    # failure #1 -> warns
+        assert sizes.record_size(rec) is None    # failure #2 -> NO re-warn
+        assert "m2-branch-pin" in sizes._size_fail_warned
         src.should_fail = False
-        assert stats.record_size(rec) == 42      # success -> id discarded
-        assert "m2-branch-pin" not in stats._size_fail_warned
+        assert sizes.record_size(rec) == 42      # success -> id discarded
+        assert "m2-branch-pin" not in sizes._size_fail_warned
         src.should_fail = True
-        assert stats.record_size(rec) is None    # failure #3 -> warns again
+        assert sizes.record_size(rec) is None    # failure #3 -> warns again
 
     warns = [r for r in caplog.records
              if "record_size failed" in r.getMessage()]

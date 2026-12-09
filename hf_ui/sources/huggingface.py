@@ -18,7 +18,7 @@ log = logging.getLogger("hf_ui.huggingface")
 # ---------------------------------------------------------------------------
 # Cache-layout helpers
 # (Arch Major 1: moved from stats.py — the HF cache layout is HF-source
-# knowledge, not stats knowledge; stats.py re-exports them for now)
+# knowledge, not stats knowledge; they live here now)
 # ---------------------------------------------------------------------------
 
 def hf_repo_cache_dir(home: str, repo_id: str) -> str:

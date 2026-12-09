@@ -14,7 +14,7 @@ failure isolation between records.
 """
 from datetime import datetime, timedelta, timezone
 
-from hf_ui import server, stats, workflows
+from hf_ui import server, workflows
 from hf_ui import state as state_mod
 
 
@@ -41,10 +41,10 @@ def test_check_all_skips_mutating_but_checks_pending_and_error(monkeypatch):
     # Round-13 (Arch Medium-2): check_record now receives the
     # canonical store key as its second argument (workflows passes
     # the models-dict key); the spy pins the record only.
-    monkeypatch.setattr(stats, "check_record",
+    monkeypatch.setattr(workflows, "check_record",
                         lambda r, mid: checked.append(r["id"]))
 
-    workflows._job_check_all(force=True)
+    workflows.job_check_all(force=True)
 
     assert sorted(checked) == ["org--err", "org--s3"], \
         f"pending (s3) + error must be checked, mutating statuses skipped: {checked}"
@@ -74,15 +74,15 @@ def test_check_all_throttle_skips_recent_unless_forced(monkeypatch):
 
     checked = []
     # Round-13 (Arch Medium-2): 2-arg call (record + store key).
-    monkeypatch.setattr(stats, "check_record",
+    monkeypatch.setattr(workflows, "check_record",
                         lambda r, mid: checked.append(r["id"]))
 
-    workflows._job_check_all(force=False)
+    workflows.job_check_all(force=False)
     assert sorted(checked) == ["never", "stale"], \
         f"recently-checked record must be throttled: {checked}"
 
     checked.clear()
-    workflows._job_check_all(force=True)
+    workflows.job_check_all(force=True)
     assert sorted(checked) == ["never", "recent", "stale"], \
         "force must bypass the throttle"
 
@@ -98,15 +98,15 @@ def test_check_all_unparseable_timestamp_is_checked(monkeypatch):
 
     checked = []
     # Round-13 (Arch Medium-2): 2-arg call (record + store key).
-    monkeypatch.setattr(stats, "check_record",
+    monkeypatch.setattr(workflows, "check_record",
                         lambda r, mid: checked.append(r["id"]))
 
-    workflows._job_check_all(force=False)   # must not raise ValueError
+    workflows.job_check_all(force=False)   # must not raise ValueError
     assert checked == ["garbled"]
 
 
 def test_check_all_one_failing_record_does_not_stop_others(monkeypatch):
-    """Failure isolation: stats.check_record raising for one record is
+    """Failure isolation: check_record raising for one record is
     logged, and the remaining records still get checked."""
     st = state_mod.store()
     for i in range(3):
@@ -120,9 +120,9 @@ def test_check_all_one_failing_record_does_not_stop_others(monkeypatch):
         if r["id"] == "org--f1":
             raise RuntimeError("remote exploded")
         checked.append(r["id"])
-    monkeypatch.setattr(stats, "check_record", flaky)
+    monkeypatch.setattr(workflows, "check_record", flaky)
 
-    workflows._job_check_all(force=True)    # must not raise
+    workflows.job_check_all(force=True)    # must not raise
 
     assert sorted(checked) == ["org--f0", "org--f2"], \
         "the failing record must not stop its siblings"

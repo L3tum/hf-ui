@@ -1,7 +1,8 @@
 """Update-check logic: per-record check dispatch + interval throttle.
 
-Round-13 split (Arch H-3): moved out of stats.py (which kept re-
-exporting this module's public names — see stats.py).
+Round-13 split (Arch H-3): moved out of stats.py — the re-export
+façade that kept this module's public names importable from the old
+location was deleted once every import site moved here.
 """
 import copy
 import logging
@@ -76,7 +77,7 @@ def check_record(record: ModelRecord, store_key: str | None = None
     # that mutates the files list in place (the natural shape of the
     # planned torrent source) would diff as "unchanged" and its change
     # would be silently never persisted — the same aliasing trap
-    # _job_download pays this deepcopy cost for (R6-Arch-3).
+    # job_download pays this deepcopy cost for (R6-Arch-3).
     pre = copy.deepcopy(record)
     src.check_for_updates(record)
     changed = {k: record[k] for k in record if record.get(k) != pre.get(k)}

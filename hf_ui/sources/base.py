@@ -15,8 +15,7 @@ from ..records import ModelRecord
 # discovered-import route) and discovery.import_one() (the per-model
 # import core). discovery.py cannot import server.py (server.py imports
 # discovery for settle_imported), so the semaphore lives in this shared
-# module and server.py keeps a `_REMOTE_SEM` alias to THIS object
-# (existing tests pin `server._REMOTE_SEM`).
+# module; server.py and discovery.py acquire the object directly.
 REMOTE_LOOKUP_SEM = threading.Semaphore(config.MAX_CONCURRENT_REMOTE_CALLS)
 
 
@@ -54,7 +53,7 @@ class ModelSource:
       - make_hot(record) / unhot(record) / start_delete(record): same
         pattern.
     Update-check contract (Arch Major 1/3): check_for_updates(record) is
-    called by stats.check_record from the server side; it mutates
+    called by update_checks.check_record from the server side; it mutates
     `record` in place (update_available / last_update_check / ...) and
     NEVER raises — remote failures settle update_available=None. The
     base default is a no-op for sources without remote state;
@@ -98,7 +97,7 @@ class ModelSource:
         given, is a callback the source calls with a progress message
         string while the download is in flight (e.g. Civitai's
         per-file 'downloading <name> (i/N)...'). The callback belongs
-        to the JOB layer (workflows._job_download), which persists it
+        to the JOB layer (workflows.job_download), which persists it
         under the job's canonical store key. The SOURCE layer never
         touches the state singleton — pre-R12 CivitaiSource wrote
         progress via state.store().update(record["id"], ...) directly,

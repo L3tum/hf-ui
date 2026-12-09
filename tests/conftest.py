@@ -69,12 +69,12 @@ def _clean_state(monkeypatch):
 
 @pytest.fixture(autouse=True)
 def _clean_ttl_cache():
-    """Tests M-7: stats._discover_cache is module-global; a stale entry from
+    """Tests M-7: sizes.discover_cache is module-global; a stale entry from
     one test (e.g. an aged-down TTL entry) would leak into the next."""
-    from hf_ui import stats
+    from hf_ui import sizes
 
-    with stats._discover_cache_lock:
-        stats._discover_cache.clear()
+    with sizes.discover_cache_lock:
+        sizes.discover_cache.clear()
 
 
 @pytest.fixture(autouse=True)

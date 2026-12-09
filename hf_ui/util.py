@@ -2,7 +2,7 @@
 
 Single internal dependency: the leaf config module (R8-LintM6:
 `scrub_error` reads the managed-root constants) — config.py imports
-nothing internal, so this stays import-safe from anywhere (stats,
+nothing internal, so this stays import-safe from anywhere (update_checks,
 sources/...) without circular-import risk. This is why the formerly
 byte-identical `_dir_size` copies and the cross-module private
 reach-ins (`stats._dir_size`, `stats._iso`) live here now (Linting M1
@@ -116,13 +116,13 @@ def part_leftovers(names, recorded) -> list[str]:
 def env_int(name: str, default: int) -> tuple[int | None, str | None]:
     """Ponytail S1: shared read-parse core for int-valued env vars —
     `__main__._port_default` (HF_UI_PORT) and
-    `stats._check_interval_seconds` (HF_UI_CHECK_INTERVAL) were
+    `update_checks._check_interval_seconds` (HF_UI_CHECK_INTERVAL) were
     byte-identical copies of it. Returns (value, raw_or_None):
     (default, None) when unset/set-but-empty, (int(raw), None) when
     parseable, (None, raw) when malformed — raw is returned ONLY in the
     malformed case so each caller warns on its OWN channel (stderr in
-    __main__, log.warning in stats). The os.environ read stays at CALL
-    TIME (stats.py Ponytail N2): tests monkeypatch the env, not a
+    __main__, log.warning in update_checks). The os.environ read stays at CALL
+    TIME (update_checks.py Ponytail N2): tests monkeypatch the env, not a
     config constant."""
     raw = (os.environ.get(name) or "").strip()
     if not raw:

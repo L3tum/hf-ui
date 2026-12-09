@@ -171,7 +171,7 @@ def test_hf_start_download_refuses_outside_local_dir(monkeypatch):
 
 def test_hf_start_download_error_propagates_to_job_wrapper(monkeypatch):
     """Contract: the HF source does NOT swallow snapshot failures — the
-    ValueError propagates to _job_download's except branch, which owns
+    ValueError propagates to job_download's except branch, which owns
     status='error' (pinned in tests/test_job_success.py)."""
     import huggingface_hub
 
@@ -289,7 +289,7 @@ def test_hf_unhot_removes_hot_dir_and_resets_hot_size_bytes():
 # ------------------------------------------------------------------- start_delete
 def test_hf_start_delete_missing_dir_is_noop():
     """Deleting a record whose dirs are already gone must not raise;
-    status bookkeeping belongs to the server's _job_delete wrapper."""
+    status bookkeeping belongs to the server's job_delete wrapper."""
     src = HuggingFaceSource()
     record = state_mod.new_record(
         id="org--gone", source="huggingface", name="org/gone",
@@ -305,7 +305,7 @@ def test_hf_start_delete_removes_existing_local_dir_and_cold_cache():
     A populated local_dir must be rmtree'd, the cold cache dir
     (models--org--ldel under $HF_HOME_COLD/hub) removed, and hot reset
     to False. start_delete owns NO status bookkeeping (that belongs to
-    the server's _job_delete wrapper), so status is asserted unchanged.
+    the server's job_delete wrapper), so status is asserted unchanged.
     """
     local_dir = os.path.join(config.MODEL_ROOT, "ldel-model")
     os.makedirs(local_dir, exist_ok=True)
@@ -334,7 +334,7 @@ def test_hf_start_delete_removes_existing_local_dir_and_cold_cache():
     assert not os.path.isdir(cold), "the cold cache dir must be removed"
     assert record["hot"] is False
     assert record["status"] == "pending", \
-        "start_delete owns no status bookkeeping (that is _job_delete's)"
+        "start_delete owns no status bookkeeping (that is job_delete's)"
 
 
 # -------------------------------------------------------------------- record_size

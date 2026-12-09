@@ -103,7 +103,7 @@ class StateStore:
                                 f"file; set to 'error' at load time")
                     # Security L-1 / Bugs LOW-1: a record whose `id`
                     # field is MISSING (absent or empty) used to reach
-                    # stats.check_record's `st.update(record["id"],
+                    # update_checks.check_record's `st.update(record["id"],
                     # **changed)` as an unhandled KeyError -> permanent
                     # 500 on the check-updates path (reachable via a
                     # hand-edited state.json — the README documents
@@ -111,7 +111,7 @@ class StateStore:
                     # 12): a record whose `id` field is present but
                     # MISMATCHES the store's dict key is the same
                     # drift class on the persistence side — the
-                    # `st.update(record["id"], ...)` sites (stats.
+                    # `st.update(record["id"], ...)` sites (update_checks.
                     # check_record's badge/throttle-stamp write and
                     # civitai.py's per-file progress write) would then
                     # land on a DIFFERENT record's key (cross-record
@@ -330,7 +330,7 @@ def store() -> StateStore:
     """Lazy singleton built from config.STATE_FILE.
 
     R11-ArchM1 (round-11 decision, recorded): this singleton is the
-    app's DELIBERATE single-instance seam — workflows, server, stats
+    app's DELIBERATE single-instance seam — workflows, server, update_checks
     and reconcile call state.store() directly, and that is intentional,
     not technical debt to remove. (Arch m-1, round-12 pass re-review:
     the old list also named sources/huggingface and sources/civitai —

@@ -10,8 +10,8 @@ out of scope'), so a non-object JSON body (POST /api/models with
 """
 from fastapi.testclient import TestClient
 
+from hf_ui import server
 from hf_ui import state as state_mod
-from hf_ui import stats
 from hf_ui.server import app
 from hf_ui.sources.huggingface import HuggingFaceSource
 
@@ -50,7 +50,8 @@ def test_unhandled_exception_uses_error_envelope(monkeypatch):
     fall through to Starlette's ServerErrorMiddleware default — a
     PLAIN-TEXT 'Internal Server Error' body that broke the single
     {"error": ...} envelope (this pin fails on that old plain-text
-    response). Force a real route (check-updates -> stats.check_record)
+    response). Force a real route (check-updates -> check_record in the server
+    namespace)
     to raise: the client gets 500 + {"error": "internal server error"}
     (no internals leaked); the real traceback stays in the server log.
 
@@ -65,7 +66,7 @@ def test_unhandled_exception_uses_error_envelope(monkeypatch):
     def boom(record):
         raise RuntimeError("boom")
 
-    monkeypatch.setattr(stats, "check_record", boom)
+    monkeypatch.setattr(server, "check_record", boom)
 
     state_mod.store().upsert(
         state_mod.new_record(id="org--500", source="huggingface",

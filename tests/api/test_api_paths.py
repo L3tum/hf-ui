@@ -131,7 +131,7 @@ def test_add_model_safe_local_dir_accepted_202(client, monkeypatch):
     assert rec["repo_id"] == "hfui-pin-r6/no-such-repo-t3"
 
     # The 202 means runner.submit() accepted the job -> it must actually
-    # START (the _job_download wrapper writes status='downloading' before
+    # START (the job_download wrapper writes status='downloading' before
     # any download work, so leaving 'pending' proves the job ran).
     # Tests M-1: wait to a TERMINAL state ('done'/'error') — the raising
     # fake above settles the job to 'error' deterministically, offline,
@@ -404,7 +404,7 @@ def test_update_route_settles_record_and_clears_badge(client, monkeypatch):
     (the badge must not linger).
 
     Bugs HIGH-2 / server-side note: an update IS a re-download of the
-    latest version (workflows._job_download with updating=True ->
+    latest version (workflows.job_download with updating=True ->
     start_download), so the fake lands on start_download — the old
     start_update override no longer exists (base shim removed)."""
     calls = []

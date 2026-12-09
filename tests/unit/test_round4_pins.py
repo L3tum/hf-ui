@@ -4,7 +4,7 @@ handling.
 These guard the failure classes this project has shipped before —
 records sitting in busy statuses forever and wasted multi-GB downloads:
 
-- H-1: _job_make_hot failure path (a make-hot exception must settle
+- H-1: job_make_hot failure path (a make-hot exception must settle
   status="error", never leave the record "making_hot").
 - H-3/R6-B4: JobRunner.reset() queue handling (stale shutdown sentinels
   are purged AND surviving real job items are DROPPED — R6-B4 supersedes
@@ -49,9 +49,9 @@ def test_make_hot_failure_settles_error_not_making_hot(monkeypatch):
 
     monkeypatch.setattr(CivitaiSource, "make_hot", boom)
 
-    # _job_make_hot is a plain sync function (the job-wrapper body) —
+    # job_make_hot is a plain sync function (the job-wrapper body) —
     # call it directly instead of going through the runner.
-    workflows._job_make_hot("civitai-42-x")
+    workflows.job_make_hot("civitai-42-x")
 
     rec = st.get("civitai-42-x")
     assert rec["status"] == "error", \
@@ -199,7 +199,7 @@ def test_worker_fallback_traceback_is_scrubbed(monkeypatch, caplog):
 def test_hf_update_delegates_to_start_download(monkeypatch):
     """Tests M-1 (Ponytail D1): the production HF update path. The
     base-class start_update shim is REMOVED — an update is a plain
-    re-download (workflows._job_download(updating=True) -> start_download),
+    re-download (workflows.job_download(updating=True) -> start_download),
     so this pin asserts start_update no longer exists on the protocol
     and then exercises start_download(record) directly: it re-validates
     local_dir and calls snapshot_download. (Pre-D1 the test drove the

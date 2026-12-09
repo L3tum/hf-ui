@@ -1,17 +1,17 @@
 """Review-round-2 fixes, pinned at the unit level.
 
-Pins _job_delete's unknown-source handling (R12-BugsL2: the record is
+Pins job_delete's unknown-source handling (R12-BugsL2: the record is
 now REMOVED — pre-R12 it settled status="error", but the DELETE route
 accepts error-state records for retry, so every retry settled error
 identically and the record could never be deleted via the API),
-stats.record_size() reporting None (not a fake 0) for an unmeasurable
+sizes.record_size() reporting None (not a fake 0) for an unmeasurable
 source, and StateStore writing updates to disk immediately
 (flush()/_FLUSH_DELAY removed).
 """
 import json
 
+from hf_ui import sizes, workflows
 from hf_ui import state as state_mod
-from hf_ui import stats, workflows
 from hf_ui.sources.huggingface import HuggingFaceSource
 
 
@@ -22,13 +22,13 @@ def test_job_delete_unknown_source_removes_record():
     retry, so EVERY retry settled error identically: the record could
     never be deleted via the API (manual state.json surgery only).
     There is nothing source-specific to clean up for a source this
-    build doesn't know, so _job_delete now REMOVES the record instead
+    build doesn't know, so job_delete now REMOVES the record instead
     of settling it."""
     st = state_mod.store()
     st.upsert(state_mod.new_record(id="bogus--del", source="bogus-source",
                                    name="bogus", status="pending"))
 
-    workflows._job_delete("bogus--del")
+    workflows.job_delete("bogus--del")
 
     assert st.get("bogus--del") is None, \
         "R12-BugsL2: an unknown-source record must be REMOVED so the " \
@@ -49,7 +49,7 @@ def test_job_delete_failure_keeps_record(monkeypatch):
 
     monkeypatch.setattr(HuggingFaceSource, "start_delete", boom)
 
-    workflows._job_delete("org--del-fail")
+    workflows.job_delete("org--del-fail")
 
     rec = st.get("org--del-fail")
     assert rec is not None, "the record must survive a failed delete"
@@ -60,7 +60,7 @@ def test_job_delete_failure_keeps_record(monkeypatch):
 def test_record_size_failure_returns_none():
     """An unknown source is not "measured zero" — record_size() must
     report None so callers can tell unmeasured from a genuine 0."""
-    assert stats.record_size({"id": "x", "source": "bogus-source"}) is None
+    assert sizes.record_size({"id": "x", "source": "bogus-source"}) is None
 
 
 def test_state_update_writes_immediately_no_flush(tmp_path):

@@ -248,7 +248,7 @@ def test_import_all_expected_precondition_reason_counts_as_failed(
                         lambda *a, **kw: list(items))
     caplog.set_level(logging.INFO, logger="hf_ui.workflows")
 
-    workflows._job_import_all()   # run the job body synchronously
+    workflows.job_import_all()   # run the job body synchronously
 
     assert st.get("org--vanished") is None
     assert ("import-all: org/vanished not imported: "
@@ -284,7 +284,7 @@ def test_import_all_job_counts_skipped_already_tracked(client, monkeypatch,
                         lambda *a, **kw: list(items))
     caplog.set_level(logging.INFO, logger="hf_ui.workflows")
 
-    workflows._job_import_all()   # run the job body synchronously
+    workflows.job_import_all()   # run the job body synchronously
 
     assert st.get("org--ok1") is not None
     assert st.get("org--ok1")["status"] == "done"
@@ -323,7 +323,7 @@ def test_import_all_429_retries_in_place_then_succeeds(client, monkeypatch,
     monkeypatch.setattr(discovery, "import_one", flaky_import)
     caplog.set_level(logging.INFO, logger="hf_ui.workflows")
 
-    workflows._job_import_all()   # run the job body synchronously
+    workflows.job_import_all()   # run the job body synchronously
 
     assert calls["n"] == 3, "first attempt + 2 retries, then stop"
     assert ("import-all: org/r429: remote-lookup budget exhausted "
@@ -360,7 +360,7 @@ def test_import_all_persistent_429_counts_failed_with_retry_lines(
     monkeypatch.setattr(discovery, "import_one", always_429)
     caplog.set_level(logging.INFO, logger="hf_ui.workflows")
 
-    workflows._job_import_all()   # run the job body synchronously
+    workflows.job_import_all()   # run the job body synchronously
 
     assert calls["n"] == 3, "3 attempts total, no further retries"
     assert caplog.text.count("remote-lookup budget exhausted (429)") == 2

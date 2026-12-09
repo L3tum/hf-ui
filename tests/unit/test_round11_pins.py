@@ -54,7 +54,7 @@ def test_hf_start_delete_null_repo_id_succeeds_and_unhots():
 
 def test_job_delete_null_repo_id_removes_record_from_store():
     """R11-BugsL1 user-visible outcome: driving the null-repo_id record
-    through _job_delete (workflows.py) must REMOVE the record from the
+    through job_delete (workflows.py) must REMOVE the record from the
     state store — pre-fix it settled status='error' and every API
     retry crashed identically (the record could never be deleted via
     the API)."""
@@ -68,7 +68,7 @@ def test_job_delete_null_repo_id_removes_record_from_store():
                                    repo_id=None, status="error",
                                    message="delete failed: ..."))
 
-    workflows._job_delete("org--null-del2")
+    workflows.job_delete("org--null-del2")
 
     assert st.get("org--null-del2") is None, \
         "the record must be REMOVED from the state store"

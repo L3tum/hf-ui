@@ -258,7 +258,7 @@ def test_job_failure_traceback_redacted_before_logging(monkeypatch, caplog):
                         fake_start_download)
 
     with caplog.at_level(logging.ERROR, logger="hf_ui.workflows"):
-        workflows._job_download("org--scrubbed")
+        workflows.job_download("org--scrubbed")
 
     assert "[REDACTED]" in caplog.text, \
         "the scrubbed traceback must mark the secret's position"
@@ -338,7 +338,7 @@ def test_civitai_download_duplicate_sanitized_names_deduped(monkeypatch):
 
 def test_hf_make_hot_missing_cold_dir_raises():
     """Tests M4a: make_hot on a repo with NO cold cache dir must raise
-    RuntimeError naming the failure — the _job_make_hot wrapper settles
+    RuntimeError naming the failure — the job_make_hot wrapper settles
     status="error" from that exception (the record must never end up
     hot=True without a hot copy existing)."""
     from hf_ui.sources.huggingface import HuggingFaceSource

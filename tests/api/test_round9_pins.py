@@ -18,7 +18,7 @@ from hf_ui import state as state_mod
 
 def test_make_hot_error_record_refused_409(client):
     """Bugs MEDIUM-1: a Civitai record whose download failed
-    (status="error") must NOT be make-hottable — _job_make_hot ends in
+    (status="error") must NOT be make-hottable — job_make_hot ends in
     _persist_job_success, which unconditionally writes status="done" +
     hot=True and would erase the failure signal (Civitai make-hot is a
     pure local copytree with no repair pass, so a partial download

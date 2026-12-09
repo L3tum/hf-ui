@@ -12,10 +12,12 @@ import traceback
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 
-from . import config, discovery, stats
+from . import config, discovery
 from . import state as state_mod
 from .records import MUTATING_STATUSES
+from .sizes import hot_size, record_size
 from .sources import get_source
+from .update_checks import CHECK_INTERVAL_SECONDS, check_record
 from .util import scrub_error
 
 log = logging.getLogger("hf_ui.workflows")
@@ -53,7 +55,7 @@ def _persist_sizes(record_id: str):
         return
     try:
         fields = {}
-        sz = stats.record_size(rec)
+        sz = record_size(rec)
         # Arch m11: None means "not yet measured" — persisting a fake 0
         # would stop every future re-walk.
         if sz is not None:
@@ -63,7 +65,7 @@ def _persist_sizes(record_id: str):
         # size is NOT persisted (the poll path's TTL cache re-derives
         # it), so no fake '0 B' and no stale value is frozen into
         # state.json.
-        hot_sz = stats.hot_size(rec) if rec.get("hot") else 0
+        hot_sz = hot_size(rec) if rec.get("hot") else 0
         if hot_sz is not None:
             fields["hot_size_bytes"] = hot_sz
         # Round-14 review: an unmeasurable-everything hot record yields an
@@ -116,7 +118,7 @@ def _persist_job_success(record_id: str, record: dict, extra: dict | None = None
 
 def _settle_error(record_id: str, message: str):
     """R8-S1: the shared job error-settle tail (was triplicated across
-    _job_download/_job_make_hot/_job_delete, plus _job_download's
+    job_download/job_make_hot/job_delete, plus job_download's
     hot-resync settle). Writes status="error" + message + error in one
     update; no-ops when the record was removed mid-job (H5: no
     resurrecting stale copies). Callers pass the ALREADY-scrubbed +
@@ -126,7 +128,7 @@ def _settle_error(record_id: str, message: str):
         st.update(record_id, status="error", message=message, error=message)
 
 
-def _job_download(record_id: str, updating: bool = False):
+def job_download(record_id: str, updating: bool = False):
     st = state_mod.store()
     record = st.get(record_id)
     if not record:
@@ -218,15 +220,15 @@ def _job_download(record_id: str, updating: bool = False):
         _persist_sizes(record_id)
 
 
-def _job_make_hot(record_id: str):
+def job_make_hot(record_id: str):
     st = state_mod.store()
     record = st.get(record_id)
     if not record:
         return
     label = record.get("repo_id") or record.get("name") or record_id
-    # F10: get_source() inside the try (same rationale as _job_download).
+    # F10: get_source() inside the try (same rationale as job_download).
     st.update(record_id, status="making_hot", message="making hot...", error=None)
-    # R6-Arch-3: same deepcopy rationale as _job_download.
+    # R6-Arch-3: same deepcopy rationale as job_download.
     before = copy.deepcopy(record)
     try:
         src = get_source(record["source"])
@@ -241,7 +243,7 @@ def _job_make_hot(record_id: str):
         _persist_job_success(record_id, record)
         log.info("%s: make-hot done", label)
     except Exception as e:
-        # Security L-1: scrub the traceback (same treatment as _job_download).
+        # Security L-1: scrub the traceback (same treatment as job_download).
         log.error("%s: make-hot failed:\n%s", label,
                   scrub_error(traceback.format_exc()))
         # R8-S1: shared error-settle tail (message already scrubbed +
@@ -250,7 +252,7 @@ def _job_make_hot(record_id: str):
         _persist_sizes(record_id)   # Perf M-1 / Arch M1
 
 
-def _job_delete(record_id: str):
+def job_delete(record_id: str):
     """F10 (review High #2) + R12-BugsL2 (round-12 review Bugs LOW-2):
     an unknown/corrupt `source` value in state is settled OUT instead
     of leaving the record stuck in status="deleting" forever — and
@@ -284,7 +286,7 @@ def _job_delete(record_id: str):
     try:
         src.start_delete(record)
     except Exception as e:
-        # Security L-1: scrub the traceback (same treatment as _job_download).
+        # Security L-1: scrub the traceback (same treatment as job_download).
         log.error("%s: delete failed:\n%s", label,
                   scrub_error(traceback.format_exc()))
         # R8-S1: shared error-settle tail (message already scrubbed +
@@ -298,7 +300,7 @@ def _job_delete(record_id: str):
     # (see _gc_orphaned_hot_blobs docstring).
 
 
-def _job_check_all(force: bool = False):
+def job_check_all(force: bool = False):
     """F-6: run the all-models update check as a tracked background job
     instead of synchronously in a request thread (no per-model <=30 s remote
     calls blocking the API, no thread-pool pinning).
@@ -307,7 +309,8 @@ def _job_check_all(force: bool = False):
     are being mutated), checks fan out to a bounded pool instead of
     sequentially pinning one of the two job-pool workers, and the shared
     HfApi client comes from sources/huggingface._hf_api() (R8-LintM1:
-    module-private in sources/huggingface.py — stats.py has no _hf_api).
+    module-private in sources/huggingface.py — update_checks.py has no
+    _hf_api).
 
     Note (Perf M-2 / Arch Minor 7): this job holds ONE of the two
     job-pool workers while the nested 4-thread pool runs, with
@@ -326,7 +329,7 @@ def _job_check_all(force: bool = False):
         if not force and rec.get("last_update_check"):
             try:
                 ts = datetime.fromisoformat(rec["last_update_check"]).timestamp()
-                if now - ts < stats.CHECK_INTERVAL_SECONDS:
+                if now - ts < CHECK_INTERVAL_SECONDS:
                     skipped += 1
                     continue
             # R6-Sec-L2a: a hand-edited state.json can hold a
@@ -343,7 +346,7 @@ def _job_check_all(force: bool = False):
         with ThreadPoolExecutor(
                 max_workers=config.MAX_CONCURRENT_REMOTE_CALLS,
                 thread_name_prefix="check") as pool:
-            for fut in [pool.submit(stats.check_record, r, mid)
+            for fut in [pool.submit(check_record, r, mid)
                         for mid, r in due]:
                 try:
                     fut.result()
@@ -354,7 +357,7 @@ def _job_check_all(force: bool = False):
              checked, skipped)
 
 
-def _job_import_all():
+def job_import_all():
     """F-6: import-everything runs as a tracked background job —
     never synchronously on the request path — because each Civitai
     item can cost up to ~30 s of remote metadata fetches.

@@ -39,7 +39,13 @@ accepted by design; everything else was hardened.
   enforce a CDN host allowlist (civitai.red's CDN hosts vary), so a
   response served from an allowlisted Civitai host could still redirect
   the download to any HTTPS host — but never at plain-HTTP or
-  other-scheme destinations (review Security M-1).
+  other-scheme destinations (review Security M-1). The Civitai API key
+  RIDES ALONG on those hops — it is appended to the initial URL as
+  `?token=...` before redirects are followed (`sources/civitai.py`:
+  `start_download` -> `_stream_to`), so any HTTPS redirect target
+  receives the full URL including the token query — the
+  scheme-checked-not-host-allowlisted hop policy is what confines this
+  to HTTPS hosts (Security L-2, themed review).
 - **Single-process assumption (Arch m13).** `state.json` is written
   atomically (temp file + `os.replace`) but has no file lock. Run exactly
   one server instance per `STATE_FILE`.
@@ -186,11 +192,18 @@ accepted by design; everything else was hardened.
   add and import routes (R6-P4): the Civitai `resolve()` call on
   `POST /api/models` (up to 30 s `_search`/`fetch_model`) and the
   Civitai metadata fetch on `POST /api/discovered/import` are bounded
-  by `_MAX_CONCURRENT_REMOTE_LOOKUPS = 4` (`_REMOTE_SEM`), refusing
+  by `_MAX_CONCURRENT_REMOTE_LOOKUPS = 4` (`REMOTE_LOOKUP_SEM`, defined in `sources/base.py` and acquired directly by both the routes and `discovery.import_one`), refusing
   with 429 past the cap — otherwise an open-mode hostile LAN client
   opening >40 concurrent Civitai adds/imports could starve polling
   and every other route. The HF paths make no remote calls and stay
-  unbounded.
+  unbounded. **Three independent limiters (themed review, Arch M1):**
+  those are THREE INDEPENDENT limiters of the same width 4
+  (`REMOTE_LOOKUP_SEM` for the add/import remote portions, `_CHECK_SEM`
+  for check-one, and the check-all nested pool — `job_check_all`'s
+  4-worker thread pool in `workflows.py`), not one shared budget of 4:
+  the worst case is ~12 concurrent outbound calls (4+4+4), and each
+  limiter enforces its own cap (and its own 429 posture on the
+  request-path routes) independently.
 - **Non-loopback bind refusal in open mode (Security H-1).** A direct
   run (`python -m hf_ui --host ...`) refuses a non-loopback bind
   (anything other than `127.0.0.1` / `localhost` / `::1`) with exit
@@ -215,6 +228,40 @@ accepted by design; everything else was hardened.
   preflight the server never answers (no `Access-Control-Allow-*`
   headers), so the guard is the decisive layer only for the body-less
   routes — but it covers them all, including `POST /api/auth/logout`.
+
+## Route blocking policy (themed review, Arch M9)
+
+Which routes block the request thread, and how the blocking is bounded —
+documented so an operator can reason about worst-case request latency.
+
+- **Remote-lookup-bound synchronous routes.** `POST /api/models`
+  (add) blocks on the Civitai `resolve()` call (up to ~30 s
+  `_search`/`fetch_model`), `POST /api/discovered/import` blocks on
+  the Civitai metadata fetch (`discovery.import_one`), and
+  `POST /api/models/{id}/check-updates` (check-one) blocks on the
+  ~30 s remote check — all on the request path, each bounded by a
+  non-blocking width-4 semaphore (`REMOTE_LOOKUP_SEM` —
+  `sources/base.py` — for the add + import
+  remote portions; `_CHECK_SEM` for check-one) and refused with 429
+  past the cap ("too many concurrent adds in flight; retry shortly" /
+  "too many concurrent imports in flight; retry shortly" / "too many
+  update checks in flight; retry shortly") instead of blocking.
+  The HF paths of add / import make no remote calls and stay unbounded
+  (Security M-3 / R6-P4 — see the Synchronous update-check cap bullet
+  above).
+- **Purely-synchronous LOCAL routes.** `POST /api/models/{id}/unhot`
+  deletes the hot copy inline (see "Synchronous `unhot` rmtree on the
+  request path" above) and `POST /api/normalize-gguf` runs a purely
+  local one-level walk + pattern match under `$MODEL_ROOT/gguf` —
+  no remote calls, no per-model busy state.
+- **Background-job routes.** Download (enqueued by `POST /api/models`
+  after its synchronous resolve), make-hot
+  (`POST /api/models/{id}/hot`), delete (`DELETE /api/models/{id}`),
+  check-all (`POST /api/models/check-updates`) and import-all
+  (`POST /api/discovered/import-all`) are submitted to the JobRunner
+  (2 workers) and the route returns immediately (202 +
+  `queued`); progress is reported via the record status + the job
+  layer, so the request thread never blocks on the work itself.
 
 ## OIDC login (session security)
 
@@ -275,6 +322,20 @@ wiring-level mode matrix by `tests/api/test_oidc_auth.py`).
   sends `client_secret` server-side to the IdP only; the secret never
   appears in any response or header, and it is added to the
   secret-scrub pass (HP-1) alongside `CIVITAI_API_KEY` / `HF_TOKEN`.
+- **`redirect_uri` derivation (themed review, Security M-1).** When
+  `HF_UI_OIDC_REDIRECT_URI` is unset, BOTH `login` and `callback`
+  derive `redirect_uri` as `<public origin>/api/auth/callback` from
+  the request's `X-Forwarded-Proto` / `X-Forwarded-Host` headers (via
+  `util.public_origin`), falling back to the server's own `Host`
+  header when the headers are absent. The derivation is therefore
+  request-driven: behind a TLS-terminating / port-translating reverse
+  proxy the IdP's registered redirect URI must match the PUBLIC URL
+  the proxy presents (the XFH/XFP values), and on a direct-LAN
+  deployment it matches
+  `http://<server-host>:<port>/api/auth/callback` — setting
+  `HF_UI_OIDC_REDIRECT_URI` explicitly overrides the derivation (use
+  it when the derived value would be ambiguous, e.g. multiple
+  hostnames behind one proxy).
 - **Bounded `state` store (themed review).** The single-use `state`
   store is capped at 10,000 entries (evict-oldest — an evicted state
   simply hits the existing unknown-state 400 path, so the cap adds no

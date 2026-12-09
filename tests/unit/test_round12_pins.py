@@ -6,7 +6,7 @@
   forever, and Security M-3's _CHECK_SEM counts the call in-flight
   the whole time (a few parallel hung checks exhaust the cap
   permanently). Now passes timeout=30.
-- R12-BugsL2 (Bugs LOW-2): _job_delete on a record whose `source` key
+- R12-BugsL2 (Bugs LOW-2): job_delete on a record whose `source` key
   is entirely ABSENT (hand-edited state.json) — the same unknown-source
   class as the bogus-value fix — must REMOVE the record (pre-R12 every
   retry settled status='error' and the record could never be deleted
@@ -42,7 +42,7 @@ import os
 from types import SimpleNamespace
 
 import hf_ui.sources.huggingface as hf_src
-from hf_ui import config, stats, workflows
+from hf_ui import config, workflows
 from hf_ui import discovery as discovery_mod
 from hf_ui import sizes as sizes_mod
 from hf_ui import state as state_mod
@@ -82,7 +82,7 @@ def test_hf_check_for_updates_passes_timeout_to_repo_info(monkeypatch):
 def test_job_delete_missing_source_key_removes_record():
     """R12-BugsL2 (Bugs LOW-2): a record whose `source` key is entirely
     absent (hand-edited state.json) is the same unknown-source class
-    as a bogus value — _job_delete must REMOVE it (pre-R12 the
+    as a bogus value — job_delete must REMOVE it (pre-R12 the
     `record["source"]` KeyError was caught by the generic except-branch
     and settled status='error' — which the DELETE route accepts for
     retry, so every retry settled error identically)."""
@@ -92,7 +92,7 @@ def test_job_delete_missing_source_key_removes_record():
     del rec["source"]   # hand-edit: the key is gone entirely
     st.upsert(rec)
 
-    workflows._job_delete("nosrc--del")
+    workflows.job_delete("nosrc--del")
 
     assert st.get("nosrc--del") is None, \
         "a record with no source key must be REMOVED, not settle error"
@@ -176,7 +176,7 @@ def test_record_size_source_none_passes_through_without_warning(
     or parking the record id in the _size_fail_warned negative cache
     (pre-R12 the int(None) TypeError fell into the except-branch)."""
     rid = "org--none-size"
-    stats._size_fail_warned.discard(rid)
+    sizes_mod._size_fail_warned.discard(rid)
 
     def fake_record_size(_self, record):
         return None
@@ -185,8 +185,8 @@ def test_record_size_source_none_passes_through_without_warning(
                         fake_record_size)
 
     rec = {"id": rid, "source": "huggingface", "repo_id": "org/x"}
-    assert stats.record_size(rec) is None
-    assert rid not in stats._size_fail_warned, \
+    assert sizes_mod.record_size(rec) is None
+    assert rid not in sizes_mod._size_fail_warned, \
         "R12-SecL4: a None measurement is not a failure — the negative " \
         "cache must stay clean"
 
@@ -212,7 +212,7 @@ def test_hot_size_civitai_without_civitai_dir_field_uses_fallback_dir():
 
     rec = {"source": "civitai.com", "civitai_model_id": 77,
            "name": "Fallback Model"}   # NO civitai_dir field
-    assert stats.hot_size(rec) == 1024, \
+    assert sizes_mod.hot_size(rec) == 1024, \
         "R12-BugsL4: the fallback dir's contents must be measured"
 
 
@@ -227,7 +227,7 @@ def test_hot_size_civitai_with_civitai_dir_field_unchanged():
 
     rec = {"source": "civitai.com", "civitai_model_id": 77,
            "name": "Explicit Dir", "civitai_dir": "77-explicit-dir"}
-    assert stats.hot_size(rec) == 512
+    assert sizes_mod.hot_size(rec) == 512
 
 
 def test_hot_size_civitai_without_any_identity_is_zero():
@@ -236,7 +236,7 @@ def test_hot_size_civitai_without_any_identity_is_zero():
     which does not exist -> a genuine 0 (same result as pre-R12's
     fall-through)."""
     rec = {"source": "civitai.com", "name": "No Id"}
-    assert stats.hot_size(rec) == 0
+    assert sizes_mod.hot_size(rec) == 0
 
 
 # ---------------------------------------------------------------------------
@@ -294,7 +294,7 @@ def test_civitai_progress_goes_to_sink_not_state(monkeypatch):
 
 
 def test_job_download_sink_persists_under_store_key(monkeypatch):
-    """R12-BugsL3 (queued pass, hardening): workflows._job_download wires
+    """R12-BugsL3 (queued pass, hardening): workflows.job_download wires
     the source's on_progress sink to st.update(record_id, ...) — the
     job's CANONICAL store key. A progress message emitted mid-download
     lands on the store-keyed record, never on record["id"]."""
@@ -326,7 +326,7 @@ def test_job_download_sink_persists_under_store_key(monkeypatch):
 
     monkeypatch.setattr(civ_mod.CivitaiSource, "start_download",
                         fake_start_download)
-    workflows._job_download("civitai-77-store-key")
+    workflows.job_download("civitai-77-store-key")
 
     assert ("civitai-77-store-key",
             {"message": "downloading w.safetensors (1/1)..."}) in writes, \
@@ -369,7 +369,7 @@ def test_settle_imported_sets_size_upserts_and_returns():
     server.py into discovery.settle_imported() — it measures the
     record's size, upserts it, and returns the stored record."""
 
-    from hf_ui import discovery, stats
+    from hf_ui import discovery
     from hf_ui import state as state_mod
 
     d = os.path.join(config.CIVITAI_DIR_COLD, "55-settle")
@@ -388,7 +388,7 @@ def test_settle_imported_sets_size_upserts_and_returns():
     assert st.get("civitai-55-settle")["size_bytes"] == 256
     # control: record_size still None for a sourceless record
     rec2 = state_mod.new_record(id="orphan-1", source=None, name="x")
-    assert stats.record_size(rec2) is None
+    assert sizes_mod.record_size(rec2) is None
 
 
 # ---------------------------------------------------------------------------
@@ -425,8 +425,8 @@ def test_poll_hot_size_serves_cached_unmeasurable_value(
 
     with caplog.at_level(logging.WARNING,
                          logger="hf_ui.sources.huggingface"):
-        v1 = stats.poll_hot_size(rec)
-        v2 = stats.poll_hot_size(rec)
+        v1 = sizes_mod.poll_hot_size(rec)
+        v2 = sizes_mod.poll_hot_size(rec)
 
     assert v1 is None and v2 is None, \
         "an unmeasurable head stays unmeasurable (None, not a fake 0)"
@@ -458,19 +458,19 @@ def test_poll_hot_size_unmeasurable_expiry_recomputes(monkeypatch):
     rec = {"id": "org--badhead-exp", "source": "huggingface",
            "repo_id": "org/badhead", "remote_sha": "not-a-sha"}
 
-    stats.poll_hot_size(rec)
+    sizes_mod.poll_hot_size(rec)
     assert calls["n"] == 1
 
     key = ("poll-hot-size", "huggingface", "org--badhead-exp")
-    with stats._discover_cache_lock:
-        ts, val = stats._discover_cache[key]
+    with sizes_mod.discover_cache_lock:
+        ts, val = sizes_mod.discover_cache[key]
         # Round-13 H-2: the cached answer is the raw None itself now
         # (the _SIZE_UNMEASURABLE sentinel is gone).
         assert val is None
-        stats._discover_cache[key] = (ts - stats.POLL_SIZE_TTL_SECONDS - 1,
-                                      val)
+        sizes_mod.discover_cache[key] = (ts - sizes_mod.POLL_SIZE_TTL_SECONDS - 1,
+                                        val)
 
-    stats.poll_hot_size(rec)
+    sizes_mod.poll_hot_size(rec)
     assert calls["n"] == 2, \
         "an expired entry must re-measure (not cache forever)"
 
@@ -497,10 +497,10 @@ def test_discover_repo_size_serves_cached_unmeasurable_value(
 
     with caplog.at_level(logging.WARNING,
                          logger="hf_ui.sources.huggingface"):
-        v1 = stats.discover_repo_size(config.HF_HOME_COLD,
-                                      "org/badhead-d", "not-a-sha")
-        v2 = stats.discover_repo_size(config.HF_HOME_COLD,
-                                      "org/badhead-d", "not-a-sha")
+        v1 = discovery_mod.discover_repo_size(config.HF_HOME_COLD,
+                                             "org/badhead-d", "not-a-sha")
+        v2 = discovery_mod.discover_repo_size(config.HF_HOME_COLD,
+                                             "org/badhead-d", "not-a-sha")
 
     assert v1 is None and v2 is None
     assert calls["n"] == 1, \
@@ -523,7 +523,7 @@ def test_hot_size_no_resolvable_head_returns_none_not_zero():
     hot side)."""
     rec = {"source": "huggingface", "repo_id": "org/nohead",
            "id": "org--nohead"}   # no remote_sha, no on-disk repo
-    assert stats.hot_size(rec) is None
+    assert sizes_mod.hot_size(rec) is None
 
 
 # ---------------------------------------------------------------------------

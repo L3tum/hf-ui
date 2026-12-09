@@ -8,7 +8,7 @@ with call counters instead of timing (deterministic, no flake).
 """
 import os
 
-from hf_ui import config, stats
+from hf_ui import config
 from hf_ui import discovery as discovery_mod
 from hf_ui import sizes as sizes_mod
 from hf_ui import state as state_mod
@@ -102,8 +102,8 @@ def test_poll_walk_is_ttl_cached_within_window(client, monkeypatch):
                         lambda rec: walks.__setitem__("n", walks["n"] + 1)
                         or 99)
     # fresh TTL cache for determinism (module-global across tests)
-    with stats._discover_cache_lock:
-        stats._discover_cache.clear()
+    with sizes_mod.discover_cache_lock:
+        sizes_mod.discover_cache.clear()
 
     client.get("/api/models")
     client.get("/api/models")
@@ -112,9 +112,10 @@ def test_poll_walk_is_ttl_cached_within_window(client, monkeypatch):
 
     # simulate expiry: age the cache entry past POLL_SIZE_TTL_SECONDS
     key = ("poll-size", "huggingface", "org--ttl")
-    with stats._discover_cache_lock:
-        ts, val = stats._discover_cache[key]
-        stats._discover_cache[key] = (ts - stats.POLL_SIZE_TTL_SECONDS - 1, val)
+    with sizes_mod.discover_cache_lock:
+        ts, val = sizes_mod.discover_cache[key]
+        sizes_mod.discover_cache[key] = (ts - sizes_mod.POLL_SIZE_TTL_SECONDS - 1,
+                                        val)
 
     client.get("/api/models")
     assert walks["n"] == 2, "an expired TTL entry must walk again"
@@ -189,8 +190,8 @@ def test_discover_repo_size_serves_second_call_from_ttl_cache(monkeypatch):
     # fixture guarantees a cold cache).
     monkeypatch.setattr(discovery_mod, "hf_repo_size", counting)
 
-    v1 = stats.discover_repo_size(config.HF_HOME_COLD, "org/ttl-repo", sha)
-    v2 = stats.discover_repo_size(config.HF_HOME_COLD, "org/ttl-repo", sha)
+    v1 = discovery_mod.discover_repo_size(config.HF_HOME_COLD, "org/ttl-repo", sha)
+    v2 = discovery_mod.discover_repo_size(config.HF_HOME_COLD, "org/ttl-repo", sha)
 
     assert v1 == 128, "the first call must measure the real on-disk size"
     assert v1 == v2, "the second call must return the cached value"
@@ -216,8 +217,8 @@ def test_discover_dir_size_serves_second_call_from_ttl_cache(monkeypatch):
 
     monkeypatch.setattr(discovery_mod, "dir_size", counting)
 
-    v1 = stats.discover_dir_size(d)
-    v2 = stats.discover_dir_size(d)
+    v1 = discovery_mod.discover_dir_size(d)
+    v2 = discovery_mod.discover_dir_size(d)
 
     assert v1 == 128, "the first call must measure the real on-disk size"
     assert v1 == v2, "the second call must return the cached value"
@@ -274,19 +275,19 @@ def test_discover_listing_expiry_rereads_and_missing_root_is_empty():
     # Round-13 (Perf F-2): the listing carries per-entry is-dir flags for
     # both roots, so it takes (cold_root, hot_root); the tuple entries are
     # (name, cold_is_dir, hot_is_dir).
-    stats.discover_listing(root, root)
+    discovery_mod.discover_listing(root, root)
     key = ("discover-listing", root)
-    with stats._discover_cache_lock:
-        ts, val = stats._discover_cache[key]
-        stats._discover_cache[key] = (ts - stats.DISCOVER_LIST_TTL_SECONDS - 1,
-                                      val)
+    with sizes_mod.discover_cache_lock:
+        ts, val = sizes_mod.discover_cache[key]
+        sizes_mod.discover_cache[key] = (ts - discovery_mod.DISCOVER_LIST_TTL_SECONDS - 1,
+                                        val)
 
     late = os.path.join(root, "models--org--late-arrival")
     os.makedirs(late, exist_ok=True)
-    listing = stats.discover_listing(root, root)
+    listing = discovery_mod.discover_listing(root, root)
     assert "models--org--late-arrival" in [e[0] for e in listing], \
         ("an expired listing entry must be re-read from disk — a "
          "dir appearing between polls shows up after the window")
 
-    assert stats.discover_listing("/nonexistent/hf-ui-m2-pin",
-                                  "/nonexistent/hf-ui-m2-pin") == []
+    assert discovery_mod.discover_listing("/nonexistent/hf-ui-m2-pin",
+                                          "/nonexistent/hf-ui-m2-pin") == []

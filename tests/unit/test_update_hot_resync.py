@@ -3,7 +3,7 @@ snapshot deepcopy (R6-Arch-3), at the wrapper level.
 
 The end-to-end behavior pins (the hot copy actually re-synced through
 the real routes, settle-to-error through the real job pool) live in
-tests/e2e/test_e2e_offline.py; these tests exercise `_job_download`
+tests/e2e/test_e2e_offline.py; these tests exercise `job_download`
 with updating=True directly — the real wrapper path, no routing.
 """
 import os
@@ -59,7 +59,7 @@ def test_update_hot_resync_failure_settles_error_and_keeps_hot(temp_store,
     monkeypatch.setattr(workflows, "_persist_job_success",
                         lambda mid, record, extra=None: settled.append(mid))
 
-    workflows._job_download("org--hotfail", updating=True)
+    workflows.job_download("org--hotfail", updating=True)
 
     rec = temp_store.get("org--hotfail")
     assert rec["status"] == "error", f"got {rec['status']!r}"
@@ -95,7 +95,7 @@ def test_in_place_files_mutation_reaches_state_json(temp_store, monkeypatch):
     monkeypatch.setattr(HuggingFaceSource, "start_download",
                         fake_start_download)
 
-    workflows._job_download("org--mut")
+    workflows.job_download("org--mut")
 
     rec = temp_store.get("org--mut")
     assert [f["name"] for f in rec["files"]] == ["v1.bin", "v2.bin"], \

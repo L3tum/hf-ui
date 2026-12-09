@@ -147,7 +147,7 @@ def test_check_all_returns_202_queued(client, monkeypatch):
     import hf_ui.server as server_mod
 
     calls = []
-    monkeypatch.setattr(server_mod, "_job_check_all",
+    monkeypatch.setattr(server_mod, "job_check_all",
                         lambda force=False: calls.append(force))
     r = client.post("/api/models/check-updates", json={"force": True})
     assert r.status_code == 202

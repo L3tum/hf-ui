@@ -174,8 +174,8 @@ def test_civitai_record_size_is_cold_only(monkeypatch):
     rec = state_mod.new_record(id="civitai-55-size-test", source="civitai.com",
                                name="size-test", civitai_dir=model_dir, hot=True)
     assert src.record_size(rec) == 1000, "must count cold bytes only"
-    from hf_ui import stats
-    assert stats.hot_size(rec) == 2000
+    from hf_ui import sizes
+    assert sizes.hot_size(rec) == 2000
 
 
 # ---------------------------------------------------------------- helpers
@@ -307,7 +307,7 @@ def test_update_check_flags_new_version(monkeypatch):
     import huggingface_hub
 
     import hf_ui.sources.huggingface as hf_src
-    from hf_ui import stats
+    from hf_ui import update_checks
 
     # Reset the shared client so the patched HfApi is the one used.
     # (Arch Major 1: the client lives in the HF source module now.)
@@ -324,7 +324,7 @@ def test_update_check_flags_new_version(monkeypatch):
     # monkeypatch.setattr replaces the manual try/finally reset.
     monkeypatch.setattr(state_mod, "_store", state_mod.StateStore(path))
     state_mod.store().upsert(rec)
-    stats.check_record(rec, "org--x")
+    update_checks.check_record(rec, "org--x")
     db = state_mod.store().get("org--x")
     assert db["update_available"] is True
     assert db["last_update_check"], "successful check must stamp the throttle"
@@ -334,7 +334,7 @@ def test_update_check_network_failure_marks_unknown(monkeypatch):
     import huggingface_hub
 
     import hf_ui.sources.huggingface as hf_src
-    from hf_ui import stats
+    from hf_ui import update_checks
 
     # Reset the shared client (a previous test may have cached a fake).
     # (Arch Major 1: the client lives in the HF source module now.)
@@ -347,19 +347,18 @@ def test_update_check_network_failure_marks_unknown(monkeypatch):
     rec = state_mod.new_record(id="org--y", source="huggingface",
                                name="org/y", repo_id="org/y",
                                remote_sha="0" * 40)
-    stats.check_record(rec)
+    update_checks.check_record(rec)
     assert rec["update_available"] is None       # "unknown", not an error
     assert rec["last_update_check"] is None      # failed check must NOT stamp throttle
 
 
 # ---------------------------------------------------------------- check-all throttle (M7)
 def test_check_all_throttle_and_force(monkeypatch):
-    from hf_ui import stats
-    from hf_ui.workflows import _job_check_all
+    from hf_ui import workflows
 
     calls = []
     # Round-13 (Arch Medium-2): 2-arg call (record + store key).
-    monkeypatch.setattr(stats, "check_record",
+    monkeypatch.setattr(workflows, "check_record",
                         lambda rec, mid: calls.append(rec["id"]))
 
     path = os.path.join(tempfile.mkdtemp(), "s.json")
@@ -374,9 +373,9 @@ def test_check_all_throttle_and_force(monkeypatch):
                                    repo_id="a/b", last_update_check=recent))
     st.upsert(state_mod.new_record(id="m-old", source="huggingface",
                                    repo_id="c/d", last_update_check=None))
-    _job_check_all(force=False)
+    workflows.job_check_all(force=False)
     assert calls == ["m-old"], f"throttled model must be skipped: {calls}"
-    _job_check_all(force=True)
+    workflows.job_check_all(force=True)
     assert sorted(calls) == ["m-old", "m-old", "m-recent"], \
         f"force must check everything: {calls}"
 
@@ -498,7 +497,7 @@ def test_job_download_drops_result_when_record_removed_mid_job(monkeypatch):
 
     monkeypatch.setattr(HuggingFaceSource, "start_download",
                        fake_start_download)
-    workflows._job_download("org--gone")
+    workflows.job_download("org--gone")
     assert s_mod.store().get("org--gone") is None, \
         "removed record must not be resurrected by the job's final write"
 
@@ -524,7 +523,7 @@ def test_job_download_persists_error_status_on_failure(monkeypatch):
 
     monkeypatch.setattr(HuggingFaceSource, "start_download",
                        fake_start_download)
-    workflows._job_download("org--fail")
+    workflows.job_download("org--fail")
     rec = s_mod.store().get("org--fail")
     assert rec["status"] == "error"
     assert "simulated network failure" in rec["message"]
@@ -557,7 +556,7 @@ def test_check_civitai_flags_updated_version(monkeypatch):
     (GET /api/v1/models/{id}) — the check fetches the model once and
     diffs the LATEST version (newest createdAt) against the record.
     """
-    from hf_ui import stats
+    from hf_ui import update_checks
     from hf_ui.sources.civitai import session as civ_session
 
     rec = state_mod.new_record(
@@ -579,13 +578,13 @@ def test_check_civitai_flags_updated_version(monkeypatch):
                                            "sizeKB": 1000 / 1024}],
                             }],
                         }))
-    stats.check_record(rec)
+    update_checks.check_record(rec)
     assert rec["update_available"] is True
     assert rec["last_update_check"] is not None
 
 
 def test_check_civitai_same_version_no_update(monkeypatch):
-    from hf_ui import stats
+    from hf_ui import update_checks
     from hf_ui.sources.civitai import session as civ_session
 
     rec = state_mod.new_record(
@@ -607,7 +606,7 @@ def test_check_civitai_same_version_no_update(monkeypatch):
                                            "sizeKB": 1000 / 1024}],
                             }],
                         }))
-    stats.check_record(rec)
+    update_checks.check_record(rec)
     assert rec["update_available"] is False
 
 
@@ -616,7 +615,7 @@ def test_check_civitai_network_failure_marks_unknown(monkeypatch):
     Bugs HIGH-2 contract: a failed check must NOT stamp the throttle."""
     import requests
 
-    from hf_ui import stats
+    from hf_ui import update_checks
     from hf_ui.sources.civitai import session as civ_session
 
     rec = state_mod.new_record(
@@ -626,7 +625,7 @@ def test_check_civitai_network_failure_marks_unknown(monkeypatch):
     monkeypatch.setattr(civ_session, "get",
                         lambda *a, **k: (_ for _ in ()).throw(
                             requests.exceptions.ConnectionError("no network")))
-    stats.check_record(rec)
+    update_checks.check_record(rec)
     assert rec["update_available"] is None
     assert rec["last_update_check"] is None
     assert rec["last_update_check"] is None   # failed check must not stamp the throttle

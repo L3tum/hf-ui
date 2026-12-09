@@ -53,7 +53,7 @@ def _port_default() -> int:
     values warn to stderr and fall back to the default instead
     (mirrors stats.py F7 for HF_UI_CHECK_INTERVAL).
     Ponytail S1: the read-parse core is util.env_int (shared with
-    stats._check_interval_seconds)."""
+    update_checks._check_interval_seconds)."""
     value, raw = env_int("HF_UI_PORT", 8080)
     if raw is not None:
         print(f"R6-Lint-2: HF_UI_PORT={raw!r} is not an integer; "

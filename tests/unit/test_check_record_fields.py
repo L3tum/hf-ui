@@ -1,4 +1,4 @@
-"""R8 pins for stats.check_record's persistence contract (R8-F3),
+"""R8 pins for update_checks.check_record's persistence contract (R8-F3),
 discover_head_commit's negative TTL (R8-L2), and the Minor-1 #4 branch
 pins (hot_size unknown source, util.dir_size OSError fallback).
 
@@ -19,8 +19,8 @@ import time
 import pytest
 
 import hf_ui.sources
-import hf_ui.stats as stats
 from hf_ui import discovery as discovery_mod
+from hf_ui import sizes, update_checks
 from hf_ui import state as state_mod
 from hf_ui.sources.civitai import CivitaiSource
 from hf_ui.util import dir_size
@@ -81,7 +81,7 @@ def test_check_record_does_not_roll_back_concurrent_update_settle(temp_store,
                       "size_bytes": 20, "sha256": None}],
               civitai_version_id=2)
     # (c) the in-flight check settles LAST
-    stats.check_record(rec)
+    update_checks.check_record(rec)
 
     stored = st.get("civitai-42-race")
     assert stored["civitai_version_id"] == 2, \
@@ -118,7 +118,7 @@ def test_settle_on_first_check_still_persists_files_and_version_id(temp_store,
     monkeypatch.setattr(CivitaiSource, "fetch_model",
                         lambda self, model_id: payload)
 
-    stats.check_record(st.get("civitai-7-settle"))
+    update_checks.check_record(st.get("civitai-7-settle"))
 
     stored = st.get("civitai-7-settle")
     assert stored["civitai_version_id"] == 7, \
@@ -164,7 +164,7 @@ def test_unchanged_check_does_not_write_store(temp_store, monkeypatch):
 
     original = st.get("fake-1")
     rec = st.get("fake-1")
-    ret = stats.check_record(rec)
+    ret = update_checks.check_record(rec)
 
     assert ret == rec, "an unchanged check must return the record unmodified"
     assert update_calls == [], \
@@ -190,19 +190,19 @@ def test_discover_head_commit_negative_ttl(monkeypatch):
 
     monkeypatch.setattr(discovery_mod, "hf_head_commit", fake_none)
 
-    assert stats.discover_head_commit("org/x") is None
+    assert discovery_mod.discover_head_commit("org/x") is None
     assert calls["n"] == 1, "the first call must hit the (fake) disk"
-    assert stats.discover_head_commit("org/x") is None
+    assert discovery_mod.discover_head_commit("org/x") is None
     assert calls["n"] == 1, \
         "R8-L2: the second call must be a negative-cache hit"
 
-    with stats._discover_cache_lock:
-        ts, val = stats._discover_cache[("hf-head", "org/x")]
+    with sizes.discover_cache_lock:
+        ts, val = sizes.discover_cache[("hf-head", "org/x")]
         # Round-13 H-2: the cached miss answer is the raw None itself.
         assert val is None
-        stats._discover_cache[("hf-head", "org/x")] = (
-            time.time() - (stats.HEAD_MISS_TTL_SECONDS + 1), val)
-    assert stats.discover_head_commit("org/x") is None
+        sizes.discover_cache[("hf-head", "org/x")] = (
+            time.time() - (discovery_mod.HEAD_MISS_TTL_SECONDS + 1), val)
+    assert discovery_mod.discover_head_commit("org/x") is None
     assert calls["n"] == 2, \
         "a miss-cache entry past its short TTL must re-read"
 
@@ -212,16 +212,16 @@ def test_discover_head_commit_negative_ttl(monkeypatch):
         return "a" * 40
 
     monkeypatch.setattr(discovery_mod, "hf_head_commit", fake_ok)
-    assert stats.discover_head_commit("org/y") == "a" * 40
+    assert discovery_mod.discover_head_commit("org/y") == "a" * 40
     assert calls["n"] == 3
-    assert stats.discover_head_commit("org/y") == "a" * 40
+    assert discovery_mod.discover_head_commit("org/y") == "a" * 40
     assert calls["n"] == 3, "a fresh success must be cached"
 
-    with stats._discover_cache_lock:
-        ts, val = stats._discover_cache[("hf-head", "org/y")]
-        stats._discover_cache[("hf-head", "org/y")] = (
-            time.time() - (stats.DISCOVER_TTL_SECONDS + 1), val)
-    assert stats.discover_head_commit("org/y") == "a" * 40
+    with sizes.discover_cache_lock:
+        ts, val = sizes.discover_cache[("hf-head", "org/y")]
+        sizes.discover_cache[("hf-head", "org/y")] = (
+            time.time() - (discovery_mod.DISCOVER_TTL_SECONDS + 1), val)
+    assert discovery_mod.discover_head_commit("org/y") == "a" * 40
     assert calls["n"] == 4, \
         "a success entry past DISCOVER_TTL_SECONDS must re-read"
 
@@ -229,7 +229,7 @@ def test_discover_head_commit_negative_ttl(monkeypatch):
 def test_hot_size_unknown_source_returns_zero():
     """Minor-1 #4(a): hot_size() with an unknown source id returns 0
     without raising (the fall-through branch)."""
-    assert stats.hot_size({"source": "bogus", "repo_id": "x"}) == 0
+    assert sizes.hot_size({"source": "bogus", "repo_id": "x"}) == 0
 
 
 def test_dir_size_oserror_fallback_returns_zero(tmp_path, monkeypatch):
@@ -278,7 +278,7 @@ def test_check_record_persists_in_place_files_mutation(temp_store,
     monkeypatch.setitem(hf_ui.sources.SOURCES, "fakesrc-inplace",
                         _InPlaceFilesSource())
 
-    stats.check_record(st.get("fake-99"))
+    update_checks.check_record(st.get("fake-99"))
 
     stored = st.get("fake-99")
     assert [f["name"] for f in stored["files"]] == ["orig.bin", "seeded.bin"], \
@@ -338,7 +338,7 @@ def test_load_heals_idless_record_then_check_record_persists(tmp_path,
     try:
         monkeypatch.setitem(hf_ui.sources.SOURCES, "fakesrc-heal",
                             _StubWriteSource())
-        stats.check_record(s.get("org--no-id"))
+        update_checks.check_record(s.get("org--no-id"))
         stored = s.get("org--no-id")
         assert stored["last_update_check"] == "2024-03-01T00:00:00Z", \
             "the check's changed field must persist under the healed id"

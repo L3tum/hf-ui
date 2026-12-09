@@ -1,6 +1,6 @@
 """P0-3 / F1 regression: the job-SUCCESS persistence contract.
 
-This is the coverage gap that let F1 ship: `_job_download`/`_job_make_hot`
+This is the coverage gap that let F1 ship: `job_download`/`job_make_hot`
 write a transient status ("updating"/"making_hot") to the store, run the
 source (which settles the local record to status="done"), and then persist
 only the DELTA vs the pre-job snapshot. For a job on an already-done
@@ -49,10 +49,10 @@ def test_update_on_done_record_settles_to_done_not_updating(temp_store, monkeypa
         record["downloaded_at"] = "2025-01-01T00:00:00+00:00"
 
     # Ponytail D1: start_update is gone from the protocol — the update
-    # job calls start_download directly (workflows._job_download,
+    # job calls start_download directly (workflows.job_download,
     # updating=True).
     monkeypatch.setattr(HuggingFaceSource, "start_download", fake_start_download)
-    workflows._job_download("org--done", updating=True)
+    workflows.job_download("org--done", updating=True)
 
     rec = temp_store.get("org--done")
     assert rec["status"] == "done", f"F1: record stuck in {rec['status']!r}"
@@ -77,7 +77,7 @@ def test_make_hot_on_done_record_settles_to_done(temp_store, monkeypatch):
         record["message"] = ""
 
     monkeypatch.setattr(HuggingFaceSource, "make_hot", fake_make_hot)
-    workflows._job_make_hot("org--hot")
+    workflows.job_make_hot("org--hot")
 
     rec = temp_store.get("org--hot")
     assert rec["status"] == "done", f"F1: record stuck in {rec['status']!r}"
@@ -99,7 +99,7 @@ def test_fresh_download_success_persists_done_and_clears_message(temp_store,
         record["downloaded_at"] = "now"
 
     monkeypatch.setattr(HuggingFaceSource, "start_download", fake_start_download)
-    workflows._job_download("org--fresh")
+    workflows.job_download("org--fresh")
 
     rec = temp_store.get("org--fresh")
     assert rec["status"] == "done"
@@ -116,7 +116,7 @@ def test_unknown_source_ends_in_error_not_pending(temp_store, monkeypatch):
         id="bogus--id", source="bogus-source", name="bogus",
         status="pending"))
 
-    workflows._job_download("bogus--id")
+    workflows.job_download("bogus--id")
 
     rec = temp_store.get("bogus--id")
     assert rec["status"] == "error"
@@ -144,7 +144,7 @@ def test_failed_download_persists_size_bytes(temp_store, monkeypatch):
         raise RuntimeError("boom")
 
     monkeypatch.setattr(HuggingFaceSource, "start_download", fake_start_download)
-    workflows._job_download("org--fail2")
+    workflows.job_download("org--fail2")
 
     rec = temp_store.get("org--fail2")
     assert rec["status"] == "error"
@@ -166,7 +166,7 @@ def test_update_available_not_cleared_by_plain_download(temp_store, monkeypatch)
         record["message"] = ""
 
     monkeypatch.setattr(HuggingFaceSource, "start_download", fake_start_download)
-    workflows._job_download("org--badge")
+    workflows.job_download("org--badge")
 
     rec = temp_store.get("org--badge")
     assert rec["update_available"] is True
@@ -192,7 +192,7 @@ def test_download_success_persists_sizes_before_done(temp_store, monkeypatch):
     monkeypatch.setattr(HuggingFaceSource, "start_download",
                         fake_start_download)
 
-    workflows._job_download("org--order")
+    workflows.job_download("org--order")
     assert calls == ["sizes", "done"], \
         f"MEDIUM-2: sizes must persist before done, got {calls}"
 
