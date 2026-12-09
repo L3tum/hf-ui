@@ -351,9 +351,13 @@ by hand; records carry `source`, `repo_id` / `civitai_model_id`,
   unless `HF_UI_ALLOW_OPEN_BIND=1` is set explicitly (Security H-1);
   the Docker entrypoint is unaffected (host-side port mapping is the
   exposure control).
-- The container runs as unprivileged user `hfui` (uid 1000 by default).
-  Bind-mounted model dirs must be writable by that uid; build with
-  `--build-arg HFUI_UID=<your uid>` if yours differs.
+- The container runs as an unprivileged user: the build-time `hfui` user
+  (uid 1000) by default, or any uid you pass at **runtime** with
+  `docker run --user 10000:10000` / compose `user: "10000:10000"` — no
+  rebuild needed (`/app` is world-readable and the entrypoint fixes up
+  `HOME` + the bytecode cache for arbitrary uids). Bind-mounted model
+  dirs must be writable by the EFFECTIVE uid either way; build with
+  `--build-arg HFUI_UID=<your uid>` if you prefer matching at build time.
 - `record_size()` reports **cold/managed bytes only**; the hot copy size is
   `hot_size_bytes` (the UI shows `+ N hot`).
 - `fastapi`/`starlette` are pinned (`requirements.txt`) to versions that

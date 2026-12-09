@@ -13,9 +13,18 @@
 FROM python:3.12-slim-bookworm@sha256:44cf1793efa7c7a476bb0f2cff81443f4a072c90c1cb127e2924933daa3e8c64
 
 # The server writes to /models and /hot_models (bind mounts) and /app.
-# Run as an unprivileged user; match the host user's uid/gid at build time
-# if your bind-mount dirs are owned by a non-1000 user:
-#   docker build --build-arg HFUI_UID=<uid> --build-arg HFUI_GID=<gid> ...
+# Run as an unprivileged user. TWO ways to control which uid/gid:
+#
+#   1. BUILD TIME (the default): bake a matching user into the image —
+#      docker build --build-arg HFUI_UID=<uid> --build-arg HFUI_GID=<gid> ...
+#      This is what runs when you start the container WITHOUT --user.
+#
+#   2. RUNTIME (UI request): docker run --user 10000:10000 overrides the
+#      image's USER with any uid/gid of your choice — no rebuild needed.
+#      /app is installed world-readable/executable and the entrypoint
+#      sorts out HOME + the bytecode cache for arbitrary uids, so this
+#      works out of the box. Your bind-mounted MODEL_ROOT / HOT_MODEL_ROOT
+#      dirs must be writable by THAT uid (chown 10000:10000 or group-assign).
 ARG HFUI_UID=1000
 ARG HFUI_GID=1000
 RUN set -eux; \
@@ -26,12 +35,20 @@ COPY requirements.txt /app/requirements.txt
 RUN pip install --no-cache-dir --require-hashes -r /app/requirements.txt
 
 COPY hf_ui/ /app/hf_ui/
+COPY entrypoint.sh /usr/local/bin/hf-ui-server
 WORKDIR /app
 
-RUN chown -R ${HFUI_UID}:${HFUI_GID} /app
-
-# Entrypoint script: run the server on 0.0.0.0:${HF_UI_PORT:-8080}.
-RUN printf '#!/bin/sh\nset -e\nexec uvicorn hf_ui.server:app --host 0.0.0.0 --port "${HF_UI_PORT:-8080}"\n' > /usr/local/bin/hf-ui-server && chmod +x /usr/local/bin/hf-ui-server
+# Runtime-configurable user support (docker run --user <uid>:<gid>):
+# every file world-readable, dirs world-traversable, so an ARBITRARY
+# runtime uid can run the app from /app without a rebuild. The app
+# itself writes nowhere under /app (state lives on the bind mounts;
+# bytecode goes to PYTHONPYCACHEPREFIX=/tmp via the entrypoint).
+# Comments stay OUTSIDE the RUN continuation — mid-continuation comment
+# lines are parser-fragile.
+RUN set -eux; \
+    chown -R ${HFUI_UID}:${HFUI_GID} /app; \
+    chmod -R a+rX /app; \
+    chmod 755 /usr/local/bin/hf-ui-server
 
 USER hfui
 

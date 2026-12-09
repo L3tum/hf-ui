@@ -9,6 +9,10 @@ services:
   hf-ui:
     image: registry.mortimer.website/l3tum/hf-ui:1.1.0   # image with the UI baked in (build from this repo, or a CI-published release tag)
     container_name: hf-ui
+    # Runtime uid override (optional): with this, the app runs as 10000:10000
+    # regardless of the image's build-time user — no rebuild needed. Your
+    # bind-mount dirs must be writable by this uid.
+    # user: "10000:10000"
     ports:
       - "127.0.0.1:8080:8080"   # LAN-wide exposure: change to "8080:8080" only with HF_UI_USERNAME/HF_UI_PASSWORD or OIDC configured (L-NEW-8)
     deploy:
@@ -16,8 +20,13 @@ services:
         limits:
           memory: 4G   # Arch m2: UI + 2 concurrent model downloads; raise only for slow multi-GB streams
                        # (standard compose form; legacy `mem_limit` is deprecated)
-    # The container runs as uid 1000 (user `hfui`). Your bind-mount dirs must
-    # be writable by that uid (build with --build-arg HFUI_UID=<uid> to match).
+    # The container runs as an unprivileged user — by default the build-time
+    # `hfui` user (uid 1000), OR whatever you pass at runtime:
+    #   docker run --user 10000:10000 ...   (or compose:  user: "10000:10000")
+    # No rebuild needed for a runtime uid — /app is world-readable and the
+    # entrypoint fixes up HOME/bytecode cache for arbitrary uids. Your
+    # bind-mount dirs must be writable by the EFFECTIVE uid either way
+    # (build with --build-arg HFUI_UID=<uid>, or chown/chgrp the mounts).
     volumes:
       - /mnt/apps/cache/open-webui/models:/hot_models
       - /mnt/cold/models:/models
