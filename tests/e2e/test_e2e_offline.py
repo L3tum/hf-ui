@@ -22,10 +22,13 @@ from types import SimpleNamespace
 
 import huggingface_hub
 
+# Arch Major-3 + Ponytail D1 (themed project-wide review): the runner
+# is lifespan-scoped — read it at CALL time via server.runner (the
+# import-time slot is None).
+import hf_ui.server as server
 import hf_ui.sources.huggingface as hf_src
 from hf_ui import config
 from hf_ui import state as state_mod
-from hf_ui.server import runner
 
 REPO = "org/e2e"
 SHA = "a" * 40
@@ -101,11 +104,11 @@ def _wait_runner_settled(mid, timeout=10):
     timeout."""
     deadline = time.time() + timeout
     while time.time() < deadline:
-        if mid not in runner.running_keys():
+        if mid not in server.runner.running_keys():
             return
         time.sleep(0.02)
     raise AssertionError(f"{mid}: runner still holds an in-flight job "
-                         f"({runner.running_keys()})")
+                         f"({server.runner.running_keys()})")
 
 
 def _wait_make_hot_ran(mid, timeout=10):

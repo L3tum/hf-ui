@@ -124,8 +124,16 @@ if config.oidc_configured() \
 async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
     # Arch Major 2: the four startup passes now live in reconcile.py
     # (same order, one entry point).
+    #
+    # Arch Major-3 + Ponytail D1 (themed project-wide review): the
+    # runner is LIFESPAN-SCOPED. Reconciliation runs FIRST — it settles
+    # every record a previous shutdown left busy to `error` BEFORE any
+    # new job can run — then the cycle's fresh runner is created. This
+    # replaces the old runner.reset() re-open of the import-time global
+    # (test-only scaffolding that lived in PRODUCTION code).
     run_startup_reconciliation()
-    runner.reset()   # respawn workers a previous lifespan cycle tore down (tests)
+    global runner
+    runner = jobs.JobRunner(max_workers=2)
     yield
     # F2 / Arch M3: explicit shutdown path. Log anything in flight, stop
     # accepting new jobs, and do NOT wait out multi-hour downloads: the
@@ -152,7 +160,18 @@ app = FastAPI(title="hf-ui", lifespan=_lifespan,
 # deployments keep their route table minus nothing and gain only the
 # mode probe.
 app.include_router(oidc.router)
-runner = jobs.JobRunner(max_workers=2)
+# Arch Major-3 + Ponytail D1 (themed project-wide review): lifespan-
+# scoped runner slot — created per app lifecycle in _lifespan startup.
+# Module import no longer spawns the runner's two daemon worker threads
+# before an event loop exists, and each lifespan cycle gets a fresh
+# runner, which is what made the old test-only JobRunner.reset()
+# scaffolding (in PRODUCTION code) unnecessary. The slot keeps the
+# LAST instance after shutdown (already closed) so session-end
+# shutdown in tests is a safe no-op. Deliberately NO create_app()
+# factory: the routes below register against this module-level `app`
+# at import time (@app.get(...)-style decorators), so a factory with
+# no per-instance state would be pure indirection.
+runner: jobs.JobRunner | None = None
 
 
 @app.exception_handler(HTTPException)

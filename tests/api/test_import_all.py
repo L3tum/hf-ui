@@ -385,18 +385,17 @@ def test_import_all_runner_shutdown_refusal_returns_shutdown_message(
     which recorded the misleading shared message as behavior.)"""
     _seed_hf_cold_cache("org/shutdown1")
     caplog.set_level(logging.INFO, logger="hf_ui.jobs")
+    # Arch Major-3 + Ponytail D1 (themed project-wide review): a
+    # shut-down runner is PERMANENT — there is no re-open (the old
+    # version of this test called server.runner.reset() in a finally to
+    # re-open it). The next test's TestClient lifespan cycle creates a
+    # FRESH runner at startup (overwriting the module slot), so the
+    # rest of the suite never sees this closed instance.
     server.runner.shutdown(wait=False)
-    try:
-        r = client.post("/api/discovered/import-all")
-        assert r.status_code == 202, r.text
-        assert r.json() == {"queued": False,
-                            "reason": "server is shutting down"}
-    finally:
-        # Re-open the global runner for the rest of the suite: the next
-        # TestClient lifespan cycle would do this anyway (the server's
-        # lifespan startup calls runner.reset()), but do it explicitly so
-        # this test's teardown never leaves the runner shut down.
-        server.runner.reset()
+    r = client.post("/api/discovered/import-all")
+    assert r.status_code == 202, r.text
+    assert r.json() == {"queued": False,
+                        "reason": "server is shutting down"}
     # The refusal came from the _closed branch, not the key-held branch:
     # the jobs.py log line names it.
     assert "runner is shut down, rejecting job: import-all" in caplog.text

@@ -52,6 +52,42 @@ def test_reconcile_leaves_done_and_error_records_alone():
         "a pre-existing error record must keep its own failure message"
 
 
+def test_lifespan_cycle_settles_interrupted_job_and_starts_fresh_runner():
+    """Arch Major-3 + Ponytail D1 (themed project-wide review): the
+    USER behavior the removed JobRunner.reset() R6-B4 mechanism pin
+    guarded — a job interrupted by the previous shutdown does NOT
+    re-run on the next boot. Startup reconciliation settles its
+    record to `error` BEFORE the cycle's fresh runner is created (the
+    lifespan's order), and the fresh runner starts with an empty
+    queue, so nothing from the previous cycle is ever re-queued. Pinned
+    through the REAL lifespan path (a TestClient boot), not a direct
+    reconcile call."""
+    from fastapi.testclient import TestClient
+
+    st = state_mod.store()
+    st.upsert(state_mod.new_record(
+        id="org--interrupted", source="huggingface",
+        name="org/interrupted", repo_id="org/interrupted",
+        status="downloading"))   # busy: a job that never finished
+
+    prev = server.runner   # the previous cycle's runner (already closed)
+    with TestClient(server.app):   # _lifespan startup runs in here
+        rec = st.get("org--interrupted")
+        assert rec["status"] == "error", \
+            (f"an interrupted job's record must be settled `error` at "
+             f"startup, got {rec['status']!r}")
+        assert "interrupted" in rec["message"]
+        # The job did NOT re-run: the cycle's runner holds no in-flight
+        # work...
+        assert server.runner.running_keys() == [], \
+            "the fresh runner must start empty — no re-queued work"
+        # ...and it is a FRESH instance (the old runner.reset() re-open
+        # path is gone, so there is no mechanism to re-run the previous
+        # cycle's queue at all).
+        assert prev is None or server.runner is not prev, \
+            "each lifespan cycle must create its own runner"
+
+
 def test_clean_stale_part_files_removes_parts_and_meta():
     """Interrupted Civitai downloads leave `<dest>.part` (+ its
     `.part.meta` resume sidecar); at startup no job runs, so every

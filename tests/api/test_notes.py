@@ -9,8 +9,11 @@ is faked the way tests/api/test_api_paths.py does it).
 """
 import time
 
+# Arch Major-3 + Ponytail D1 (themed project-wide review): the runner
+# is lifespan-scoped — read it at CALL time via server.runner (the
+# import-time slot is None).
+import hf_ui.server as server
 from hf_ui import state as state_mod
-from hf_ui.server import runner
 from hf_ui.sources.huggingface import HuggingFaceSource
 
 
@@ -37,11 +40,11 @@ def _wait_runner_settled(mid, timeout=10):
     tests/e2e/test_e2e_offline.py::_wait_runner_settled)."""
     deadline = time.time() + timeout
     while time.time() < deadline:
-        if mid not in runner.running_keys():
+        if mid not in server.runner.running_keys():
             return
         time.sleep(0.02)
     raise AssertionError(f"{mid}: runner still holds an in-flight job "
-                         f"({runner.running_keys()})")
+                         f"({server.runner.running_keys()})")
 
 
 def test_add_model_with_note_persists_it(client, monkeypatch):

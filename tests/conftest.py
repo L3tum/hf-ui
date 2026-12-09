@@ -32,9 +32,14 @@ _setup_env()
 
 from fastapi.testclient import TestClient  # noqa: E402
 
+# Arch Major-3 + Ponytail D1 (themed project-wide review): the runner
+# is lifespan-scoped — read it at CALL time as server.runner (the
+# import-time slot is None, so `from hf_ui.server import runner` would
+# bind the slot, not a runner).
+import hf_ui.server as server  # noqa: E402
 from hf_ui import config  # noqa: E402 (imported AFTER env setup)
 from hf_ui import state as state_mod  # noqa: E402 (imported AFTER env setup)
-from hf_ui.server import app, runner  # noqa: E402
+from hf_ui.server import app  # noqa: E402
 
 
 @pytest.fixture()
@@ -114,5 +119,10 @@ def _clean_size_fail_cache():
 @pytest.fixture(scope="session", autouse=True)
 def _teardown():
     yield
-    runner.shutdown()
+    # Arch Major-3 + Ponytail D1 (themed project-wide review): the
+    # runner is lifespan-scoped — the slot keeps the LAST instance
+    # after the final cycle's shutdown (already closed), so guard the
+    # access; shutdown() is idempotent either way.
+    if server.runner is not None:
+        server.runner.shutdown()
     shutil.rmtree(_TMP, ignore_errors=True)

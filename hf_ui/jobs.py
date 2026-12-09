@@ -62,8 +62,9 @@ class JobRunner:
     def submit(self, key: str, fn: Callable[..., None], *args: Any, **kwargs: Any) -> bool:
         """Run fn in the pool. Returns False (skipped) if a job with the
         same key is still running, or if the runner was shut down
-        (the server is exiting; lifespan startup / reset() brings it
-        back). Finished jobs are pruned on submit."""
+        (a shut-down runner is permanent — the NEXT lifespan startup
+        creates a fresh runner; Arch Major-3 + Ponytail D1, themed
+        project-wide review). Finished jobs are pruned on submit."""
         with self._lock:
             if self._closed:
                 log.info("runner is shut down, rejecting job: %s", key)
@@ -90,42 +91,6 @@ class JobRunner:
         """Keys of jobs that have not finished yet (shutdown logging)."""
         with self._lock:
             return [k for k, f in self._futures.items() if not f.done()]
-
-    def reset(self) -> None:
-        """Re-open a shut-down runner and respawn dead workers (lifespan
-        startup). In production this is a no-op at first boot; in tests
-        each TestClient lifespan cycle shuts the global runner down, so
-        the next cycle needs fresh workers or queued jobs would sit in
-        the queue forever.
-
-        R6-B4: surviving non-sentinel items are DROPPED, not re-queued.
-        They are jobs interrupted by the previous shutdown, and startup
-        reconciliation has ALREADY marked their records status=error
-        before reset() runs (the lifespan calls
-        run_startup_reconciliation() first) — re-running them would
-        re-touch records just settled. Their Futures never complete;
-        that is acceptable because futures are internal (never exposed
-        or awaited)."""
-        # Purge stale shutdown sentinels. If a job was still in flight
-        # when shutdown(wait=False) queued its Nones, the worker that
-        # finished the job consumes at most one of them; the leftovers
-        # sit in the queue indefinitely. A respawned worker dies on the
-        # first stale sentinel it pops, so any real job item queued
-        # behind them would never run. Drop the Nones along with any
-        # real items that survived (R6-B4: they must not re-run).
-        while True:
-            try:
-                self._queue.get_nowait()
-            except queue.Empty:
-                break
-        with self._lock:
-            self._closed = False
-            for i, t in enumerate(self._threads):
-                if not t.is_alive():
-                    nt = threading.Thread(target=self._worker, daemon=True,
-                                          name=f"hfui-job-{i}")
-                    nt.start()
-                    self._threads[i] = nt
 
     def shutdown(self, wait: bool = True) -> None:
         """Stop accepting jobs and tell workers to drain + exit.

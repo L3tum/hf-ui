@@ -8,8 +8,11 @@ import shutil
 import tempfile
 import time
 
+# Arch Major-3 + Ponytail D1 (themed project-wide review): the runner
+# is lifespan-scoped — read it at CALL time via server_mod.runner (the
+# import-time slot is None).
+import hf_ui.server as server_mod
 from hf_ui import config
-from hf_ui.server import runner
 
 
 # ---------------------------------------------------------------- C1: civitai import/delete wipe
@@ -145,8 +148,6 @@ def test_check_all_returns_202_queued(client, monkeypatch):
     submitted the real job to the global runner, which could keep running
     (and hit the network) during later tests."""
 
-    import hf_ui.server as server_mod
-
     calls = []
     monkeypatch.setattr(server_mod, "job_check_all",
                         lambda force=False: calls.append(force))
@@ -255,11 +256,11 @@ def _wait_runner_settled(rid, timeout=10):
     key wait covers both."""
     deadline = time.time() + timeout
     while time.time() < deadline:
-        if rid not in runner.running_keys():
+        if rid not in server_mod.runner.running_keys():
             return
         time.sleep(0.02)
     raise AssertionError(f"{rid}: runner still holds an in-flight job "
-                         f"({runner.running_keys()})")
+                         f"({server_mod.runner.running_keys()})")
 
 
 def test_cross_origin_origin_rejected_on_mutation_route(client):
