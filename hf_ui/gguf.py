@@ -42,7 +42,9 @@ from . import config
 log = logging.getLogger("hf_ui.gguf")
 
 # Per-link pattern tables (primary set, then fallback set — the
-# fallback is only consulted when NO primary pattern matched).
+# fallback is only consulted when NO primary pattern matched). Module
+# constants, compiled once at import into _COMPILED_SPECS (Perf
+# MEDIUM-2, themed project-wide review).
 LINK_SPECS: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
     ("model.gguf",
      ("*Q*_*.gguf", "*NVFP4.gguf", "*UD-Q*.gguf"),
@@ -87,17 +89,43 @@ def _compile_pattern(pattern: str) -> re.Pattern[str] | None:
     return re.compile("^" + regex + "$", re.DOTALL)
 
 
-def _find_first_match(dir_path: str, patterns: tuple[str, ...]) -> str | None:
-    """Relative path of the first (sorted) regular non-symlink file under
-    `dir_path` matching any pattern, or None.
+# One compiled entry per pattern: (compiled-regex-or-None, raw pattern).
+# A None regex marks a BARE pattern (no '/'), matched with fnmatch on
+# the basename — exactly as _compile_pattern documents.
+_CompiledPatterns = tuple[tuple[re.Pattern[str] | None, str], ...]
 
-    A pattern containing '/' matches against the path relative to
-    `dir_path` (anchored, like the script's -ipath); a bare pattern
-    matches against the basename at ANY depth (like -iname). Both are
-    case-insensitive; see _compile_pattern for the '*' vs '**'
-    segment semantics."""
+
+def _compile_patterns(patterns: tuple[str, ...]) -> _CompiledPatterns:
+    """Precompile a whole pattern set in one pass.
+
+    The LINK_SPECS tables are module constants, so compiling them on
+    every match call — the old per-call _compile_pattern() recost
+    inside _find_first_match — was pure waste (Perf MEDIUM-2, themed
+    project-wide review)."""
+    return tuple((_compile_pattern(p), p) for p in patterns)
+
+
+# Compiled ONCE at import time, parallel to LINK_SPECS:
+# (link_name, compiled primary set, compiled fallback set).
+_COMPILED_SPECS: tuple[tuple[str, _CompiledPatterns, _CompiledPatterns], ...] = tuple(
+    (name, _compile_patterns(primary), _compile_patterns(fallback))
+    for name, primary, fallback in LINK_SPECS
+)
+
+
+def _collect_candidates(dir_path: str) -> list[tuple[str, str]] | None:
+    """The ONE walk of `dir_path` (Perf MEDIUM-2, themed project-wide
+    review): the sorted [(rel, basename), ...] list of every regular
+    non-symlink file under it — exactly the candidate list the old
+    code rebuilt inside _find_first_match once PER pattern-set
+    consultation (up to six full recursive walks per model dir).
+
+    Returns None when the walk raises OSError mid-enumeration — no
+    candidates at all, so every link spec for that dir reports
+    "missing", the same observable result as the old per-call
+    `except OSError: return None`."""
+    entries: list[tuple[str, str]] = []
     try:
-        entries: list[tuple[str, str]] = []
         for root, dirs, files in os.walk(dir_path):
             dirs.sort()
             for f in sorted(files):
@@ -109,8 +137,20 @@ def _find_first_match(dir_path: str, patterns: tuple[str, ...]) -> str | None:
         entries.sort()
     except OSError:
         return None
-    for pattern in patterns:
-        rx = _compile_pattern(pattern)
+    return entries
+
+
+def _match_candidates(entries: list[tuple[str, str]],
+                      patterns: _CompiledPatterns) -> str | None:
+    """Relative path of the first (sorted) candidate matching any
+    pattern, or None.
+
+    Pattern-OUTER / entry-inner loop order, EXACTLY the old
+    _find_first_match nested loops: the first entry matching
+    patterns[0] wins over any entry matching patterns[1]. Each
+    pattern is (regex-or-None, raw-pattern): a None regex is a bare
+    pattern matched with fnmatch on the basename."""
+    for rx, pattern in patterns:
         for rel, base in entries:
             if rx is not None:
                 if rx.match(rel.lower()):
@@ -118,6 +158,24 @@ def _find_first_match(dir_path: str, patterns: tuple[str, ...]) -> str | None:
             elif fnmatch.fnmatchcase(base.lower(), pattern.lower()):
                 return rel
     return None
+
+
+def _find_first_match(dir_path: str, patterns: tuple[str, ...]) -> str | None:
+    """Relative path of the first (sorted) regular non-symlink file under
+    `dir_path` matching any pattern, or None.
+
+    Thin wrapper over the single-walk candidate list
+    (_collect_candidates + _match_candidates) — kept because
+    tests/unit/test_gguf_normalize.py imports and calls it directly.
+    A pattern containing '/' matches against the path relative to
+    `dir_path` (anchored, like the script's -ipath); a bare pattern
+    matches against the basename at ANY depth (like -iname). Both are
+    case-insensitive; see _compile_pattern for the '*' vs '**'
+    segment semantics."""
+    entries = _collect_candidates(dir_path)
+    if entries is None:
+        return None
+    return _match_candidates(entries, _compile_patterns(patterns))
 
 
 def _place_link(dir_path: str, link_name: str, rel_target: str) -> str:
@@ -154,9 +212,13 @@ def normalize_gguf_folders(root: str | None = None) -> dict:
          "dirs": [{"dir": <name>, "links": [{"name", "target", "action"}]}]}
 
     Synchronous by design (documented exception, same class as the
-    unhot route): a local one-level walk plus pattern matching — no
-    remote calls, no job queue needed. Safe to re-run any time
-    (idempotent: existing correct links are reported "unchanged")."""
+    unhot route): ONE recursive walk per model dir (the candidate
+    list) plus in-memory matching against the precompiled
+    _COMPILED_SPECS — Perf MEDIUM-2 (themed project-wide review)
+    removed the old per-pattern-set re-walks and per-call regex
+    recompilation — no remote calls, no job queue needed. Safe to
+    re-run any time (idempotent: existing correct links are reported
+    "unchanged")."""
     root = root or gguf_root()
     summary = {"root": root, "linked": 0, "unchanged": 0,
                "skipped": 0, "missing": 0, "dirs": []}
@@ -168,12 +230,21 @@ def normalize_gguf_folders(root: str | None = None) -> dict:
         if not os.path.isdir(d) or os.path.islink(d):
             continue
         entry = {"dir": name, "links": []}
-        for link_name, primary, fallback in LINK_SPECS:
-            rel = _find_first_match(d, primary)
+        # Perf MEDIUM-2 (themed project-wide review): the candidate
+        # list is collected ONCE per model dir (a single os.walk), then
+        # every link spec is matched against it in memory — the
+        # primary pattern set, and the fallback set only if primary
+        # matched nothing.
+        candidates = _collect_candidates(d)
+        for link_name, primary_rx, fallback_rx in _COMPILED_SPECS:
             used_fallback = False
-            if rel is None and fallback:
-                rel = _find_first_match(d, fallback)
-                used_fallback = True
+            if candidates is None:
+                rel = None   # walk failed -> every spec for this dir is "missing"
+            else:
+                rel = _match_candidates(candidates, primary_rx)
+                if rel is None and fallback_rx:
+                    rel = _match_candidates(candidates, fallback_rx)
+                    used_fallback = True
             if rel is None:
                 entry["links"].append(
                     {"name": link_name, "target": None, "action": "missing"})

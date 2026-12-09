@@ -20,7 +20,8 @@ Contract notes (carried over from stats.py):
   (Perf F10).
 - POLL_SIZE_TTL_SECONDS must stay strictly above the UI active-poll
   interval (pinned by
-  test_stats_extended.test_poll_size_ttl_exceeds_ui_active_poll_interval).
+  test_sizes_update_checks.test_poll_size_ttl_exceeds_ui_active_poll_interval
+  [Ponytail S4 (themed project-wide review)]).
 """
 import logging
 import threading

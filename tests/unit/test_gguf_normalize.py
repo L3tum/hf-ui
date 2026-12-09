@@ -5,7 +5,9 @@ Pins the shared semantics: case-insensitive matching, sorted-first
 determinism, symlink candidates excluded, relative targets, subdir
 patterns anchored at the model dir, embedding-as-fallback (the script
 overwrote a matched main-model link with the embedding link — fixed),
-real files at a destination never clobbered, idempotent re-runs.
+real files at a destination never clobbered, idempotent re-runs. Plus
+the Perf MEDIUM-2 (themed project-wide review) performance pin:
+exactly ONE os.walk per model dir during a normalize run.
 """
 import logging
 import os
@@ -176,3 +178,48 @@ def test_missing_root_and_non_dir_entries(gguf_root):
     os.symlink(".", gguf_root / "linkdir")
     out2 = normalize_gguf_folders()
     assert out2["dirs"] == []
+
+
+def test_single_walk_per_model_dir(gguf_root, monkeypatch, caplog):
+    """Perf MEDIUM-2 (themed project-wide review): normalize_gguf_folders
+    must os.walk each model dir EXACTLY ONCE — the candidate list is
+    collected once per dir and every link spec (primary + fallback
+    set) is matched against it in memory. The old code walked the whole
+    tree once per pattern-set consultation (up to six walks per dir).
+    The EmbedOnly dir forces the primary-miss arm: model.gguf's
+    primary set misses and the fallback set is consulted WITHOUT a
+    second walk."""
+    import hf_ui.gguf as gguf_mod
+    real_walk = os.walk
+    walked: list[str] = []
+
+    def counting_walk(top, *args, **kwargs):
+        walked.append(top)
+        return real_walk(top, *args, **kwargs)
+
+    monkeypatch.setattr(gguf_mod.os, "walk", counting_walk)
+
+    d1 = gguf_root / "QuantModel"
+    d1.mkdir()
+    (d1 / "Qwen-Q8_0.gguf").write_bytes(b"x")
+    # No primary-pattern markers (no Q..._ underscore pattern, no
+    # mmproj, no MTP): only the model.gguf FALLBACK set can match.
+    d2 = gguf_root / "EmbedOnly"
+    d2.mkdir()
+    (d2 / "Qwen3-Embedding-0.6B.gguf").write_bytes(b"e")
+
+    with caplog.at_level(logging.INFO, logger="hf_ui.gguf"):
+        out = normalize_gguf_folders()
+    # Both model.gguf links land (one via primary, one via fallback);
+    # mmproj + draft are missing in both dirs.
+    assert out["linked"] == 2 and out["missing"] == 4
+    entry2 = next(e for e in out["dirs"] if e["dir"] == "EmbedOnly")
+    assert entry2["links"][0]["action"] == "linked"
+    # The fallback log line proves the fallback SET was actually
+    # consulted (not merely present) — so its no-extra-walk claim is
+    # exercised, not vacuous.
+    assert "EmbedOnly: model.gguf via fallback pattern" in caplog.text
+
+    # Exactly ONE walk per model dir — the fallback consultation adds
+    # no second walk (the old code took 7 walks over this root).
+    assert sorted(walked) == sorted([str(d1), str(d2)])
