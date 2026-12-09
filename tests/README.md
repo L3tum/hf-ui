@@ -66,3 +66,13 @@ The coverage gate (`.coveragerc`, `fail_under=95`; branch-inclusive) runs at
 | `server.py:147-148` | `RequestValidationError` handler's non-dict error-entry branch (`if not isinstance(d, dict)`) | Pathological Pydantic error shape (an error entry that is not the standard dict) — defensive against a Pydantic version quirk. |
 | `server.py:80->87, 152->154` | Partial branch misses adjacent to the above | Same defensive class. |
 | `huggingface.py:38-39, 83-84, 95-96, 407, 524` + 4 branch misses | Config/import fallbacks and error-shape branches in the HF source | Defensive fallbacks (import-time config resolution, error-text shaping) — inspected individually in the round-13 pass; none reachable by a legitimate record flow. |
+
+## Subprocess-import tests (coverage note)
+
+`api/test_oidc_auth.py::TestStartupWarning` exercises the module-level
+import-time warning branches in `hf_ui/server.py` (the no-auth warning
+and the non-https-issuer warning) by importing `hf_ui.server` in fresh
+subprocesses with a controlled environment. Subprocess imports cannot,
+by definition, contribute to the in-process coverage run, so those
+lines read as "missing" in `coverage report` although they ARE
+exercised (Themed review, Tests P3).

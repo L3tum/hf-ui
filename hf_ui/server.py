@@ -779,9 +779,13 @@ def unhot(mid: str):
     # policy): unhot is a local rmtree of the hot copy only; queueing it would
     # require a 5th busy status mirrored in the JS poller for no real gain.
     # Review High #3: an unknown source value is a data-validity failure
-    # (400), not a server error (500).
+    # (400), not a server error (500). Themed review (Bugs LOW-2): a
+    # record missing the field entirely is the same class — rec["source"]
+    # raised an uncaught KeyError -> 500; rec.get("source") passes None
+    # to get_source, which raises ValueError("unknown source: None")
+    # -> clean 400.
     try:
-        src = get_source(rec["source"])
+        src = get_source(rec.get("source"))
     except ValueError as e:
         return JSONResponse(status_code=400,
                             content={"error": scrub_error(str(e))[:ERR_RESPONSE_MAX]})

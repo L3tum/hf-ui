@@ -13,8 +13,11 @@ abandoned and startup reconciliation (CRIT-2) marks their records
 import logging
 import queue
 import threading
+import traceback
 from collections.abc import Callable
 from concurrent.futures import Future
+
+from .util import scrub_error
 
 log = logging.getLogger("hf_ui.jobs")
 
@@ -46,8 +49,11 @@ class JobRunner:
                 # exception was otherwise swallowed silently. Workflow-layer
                 # jobs already log their own scrubbed tracebacks, so this
                 # line catches anything that escapes those wrappers.
-                log.exception("job %s raised an unhandled exception",
-                              getattr(fn, "__name__", "<fn>"))
+                # The last-resort line now routes through scrub_error()
+                # like the workflow wrappers (Themed review, Security L-1).
+                log.error("job %s raised an unhandled exception:\n%s",
+                          getattr(fn, "__name__", "<fn>"),
+                          scrub_error(traceback.format_exc()))
                 fut.set_exception(e)
             finally:
                 self._queue.task_done()

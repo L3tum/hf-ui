@@ -7,6 +7,7 @@ patterns anchored at the model dir, embedding-as-fallback (the script
 overwrote a matched main-model link with the embedding link — fixed),
 real files at a destination never clobbered, idempotent re-runs.
 """
+import logging
 import os
 
 import pytest
@@ -98,10 +99,14 @@ def test_subdir_pattern_anchored_at_model_dir(gguf_root):
     assert _find_first_match(str(d2), patterns) == "MTP/sub/mtp.gguf"
 
 
-def test_embedding_is_fallback_not_overwriter(gguf_root):
+def test_embedding_is_fallback_not_overwriter(gguf_root, caplog):
     """The script BUG this fixes: it linked embeddings to 'model.gguf'
     UNCONDITIONALLY, replacing a matched main-model link. Embeddings are
-    now a FALLBACK — only consulted when no primary pattern matched."""
+    now a FALLBACK — only consulted when no primary pattern matched.
+    The EmbedOnly fixture must match ONLY the fallback pattern (no
+    underscore, so '*Q*_*.gguf' cannot match) — a name matching a
+    primary pattern too would let this pin pass without the fallback
+    branch ever running."""
     d = gguf_root / "Both"
     d.mkdir()
     (d / "Qwen-Q8_0.gguf").write_bytes(b"m")
@@ -114,12 +119,17 @@ def test_embedding_is_fallback_not_overwriter(gguf_root):
     # Embedding-only folder still gets a usable model.gguf.
     d2 = gguf_root / "EmbedOnly"
     d2.mkdir()
-    (d2 / "Qwen3-Embedding-0.6B-Q8_0.gguf").write_bytes(b"e")
-    out2 = normalize_gguf_folders()
+    (d2 / "Qwen3-Embedding-0.6B.gguf").write_bytes(b"e")
+    with caplog.at_level(logging.INFO, logger="hf_ui.gguf"):
+        out2 = normalize_gguf_folders()
     entry = next(e for e in out2["dirs"] if e["dir"] == "EmbedOnly")
     links2 = {ln["name"]: ln for ln in entry["links"]}
     assert links2["model.gguf"]["action"] == "linked"
-    assert links2["model.gguf"]["target"].endswith("Embedding-0.6B-Q8_0.gguf")
+    assert links2["model.gguf"]["target"].endswith("Embedding-0.6B.gguf")
+    # Themed review (Tests P1): the fixture previously matched the
+    # primary pattern too, so this pin passed without the fallback
+    # branch ever running — the fallback log line proves it ran.
+    assert "EmbedOnly: model.gguf via fallback pattern" in caplog.text
 
 
 def test_real_file_at_destination_is_never_clobbered(gguf_root):

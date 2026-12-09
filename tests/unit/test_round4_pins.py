@@ -19,6 +19,7 @@ records sitting in busy statuses forever and wasted multi-GB downloads:
   the pin exercises start_download directly + local_dir
   re-validation).
 """
+import logging
 import os
 import threading
 import time
@@ -155,6 +156,43 @@ def test_runner_delivers_worker_exception_and_survives():
         "the worker must have survived the raising job to run the next one"
     assert ran == ["ran"]
     r.shutdown(wait=True)
+
+
+def test_worker_fallback_traceback_is_scrubbed(monkeypatch, caplog):
+    """Themed review (Security L-1): JobRunner._worker's LAST-RESORT line —
+    the path for an exception ESCAPING the workflow wrappers' own try
+    blocks (e.g. a NON-wrapped function submitted straight to the
+    runner) — must log its traceback through scrub_error(), not
+    log.exception()'s raw traceback: an escaped exception can carry
+    the container filesystem layout (and a request URL embedding
+    token=<key>) into docker logs. Workflow-layer jobs already scrub
+    their own tracebacks, so this pin exercises the escape path only."""
+    monkeypatch.setattr(config, "CIVITAI_API_KEY", "SEKRIT-WORKER-77")
+    secret = config.CIVITAI_API_KEY
+
+    def boom():
+        raise RuntimeError(
+            "GET https://civitai.com/api/download/models/7?token="
+            + config.CIVITAI_API_KEY + " failed")
+
+    r = JobRunner(max_workers=1)   # LOCAL runner — not the global server one
+    try:
+        with caplog.at_level(logging.ERROR, logger="hf_ui.jobs"):
+            assert r.submit("secret-key", boom)
+            fut = r._futures["secret-key"]   # private, but tests may reach it
+            deadline = time.time() + 5
+            while time.time() < deadline and not fut.done():
+                time.sleep(0.01)
+            assert fut.done(), "the Future must settle once the job raises"
+        exc = fut.exception()               # also marks it retrieved
+        assert isinstance(exc, RuntimeError)
+
+        assert "[REDACTED]" in caplog.text, \
+            "the last-resort line must log a SCRUBBED traceback"
+        assert secret not in caplog.text, \
+            "the CIVITAI_API_KEY value must never reach the worker log"
+    finally:
+        r.shutdown(wait=True)
 
 
 # -------------------------------------------------- M-1: HF update path

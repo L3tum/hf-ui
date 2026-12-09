@@ -424,8 +424,19 @@ class CivitaiSource(ModelSource):
 
     def _search(self, query: str) -> dict:
         data = self._api_get("/api/v1/models", params={"query": query, "limit": 5})
-        items = data.get("items", [])
+        # Themed review (Bugs LOW-3): upstream `items` elements are not
+        # guaranteed to be objects — a non-dict element used to raise
+        # TypeError/AttributeError -> 500 on the add route. Non-object
+        # entries are dropped; a list of PURE garbage is the
+        # malformed-upstream class (ValueError -> clean 400, the same
+        # class as the non-object JSON body in _api_get).
+        raw_items = data.get("items") or []
+        items = [m for m in raw_items if isinstance(m, dict)]
         if not items:
+            if raw_items:
+                raise ValueError(
+                    "malformed upstream response: items list contains "
+                    "non-object entries")
             raise ValueError(f"no Civitai model found for '{query}'")
         if len(items) == 1:
             return items[0]

@@ -33,6 +33,24 @@ def test_unhot_unknown_source_is_400_not_500(client):
         "the record must be left untouched on an unknown source"
 
 
+def test_unhot_record_missing_source_field_is_400_not_500(client):
+    """Themed review (Bugs LOW-2): a record dict with NO `source` key at
+    all used to raise an uncaught KeyError in the unhot route -> 500;
+    it is now the same data-validity class as an unknown source value ->
+    clean 400, and the record is left untouched (hot still True)."""
+    rec = state_mod.new_record(id="nosource--x", name="nosource",
+                               status="done", hot=True)
+    del rec["source"]
+    state_mod.store().upsert(rec)
+
+    r = client.post("/api/models/nosource--x/unhot")
+    assert r.status_code == 400, f"expected 400, got {r.status_code}: {r.text}"
+    assert "unknown source" in r.json()["error"], \
+        "the 400 body must say the source is unknown (None)"
+    assert state_mod.store().get("nosource--x")["hot"] is True, \
+        "the record must be left untouched on a missing source field"
+
+
 def test_unhot_busy_is_409(client):
     """While a download is in flight the hot copy must not be rmtree'd
     from under it."""

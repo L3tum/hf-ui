@@ -487,6 +487,44 @@ def test_search_multi_item_exact_top_name_returns_top(monkeypatch):
         "m3: exact top-name match must win even with multiple items"
 
 
+def test_search_non_dict_items_entries_filtered_or_malformed(monkeypatch):
+    """Themed review (Bugs LOW-3): upstream `items` elements are not
+    guaranteed to be objects — pre-fix a non-dict entry raised
+    TypeError/AttributeError inside _search -> 500 on the add route
+    (which maps only ValueError/RuntimeError/KeyError/CandidatesError/
+    RemoteLookupError to clean statuses). Pins all three arms: a list of
+    PURE garbage -> ValueError (the malformed-upstream class -> clean
+    400), a mixed list -> the surviving single dict is returned
+    directly by the len(items) == 1 arm, and an explicit "items": null
+    behaves like empty -> 'no Civitai model found' ValueError."""
+    import hf_ui.sources.civitai as civ
+
+    src = CivitaiSource("https://civitai.com")
+
+    # Arm 1: pure garbage (no dict entries at all).
+    monkeypatch.setattr(civ.session, "get",
+                        lambda *a, **k: _FakeApiResponse({"items": [123, "junk"]}))
+    with pytest.raises(ValueError, match="malformed upstream"):
+        src._search("anything")
+
+    # Arm 2: mixed garbage + one dict -> the surviving dict wins via the
+    # len(items) == 1 arm.
+    items = ["junk",
+             {"id": 7, "name": "Solo", "type": "Checkpoint",
+              "modelVersions": []}]
+    monkeypatch.setattr(civ.session, "get",
+                        lambda *a, **k: _FakeApiResponse({"items": items}))
+    result = src._search("solo")
+    assert result["id"] == 7, \
+        "Bugs LOW-3: non-dict entries are dropped, the surviving dict wins"
+
+    # Arm 3: explicit "items": null behaves like an empty list.
+    monkeypatch.setattr(civ.session, "get",
+                        lambda *a, **k: _FakeApiResponse({"items": None}))
+    with pytest.raises(ValueError, match="no Civitai model found"):
+        src._search("missing")
+
+
 # ---------------------------------------------------------------------------
 # m5: _api_get with non-dict JSON
 # ---------------------------------------------------------------------------

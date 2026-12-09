@@ -71,7 +71,6 @@ def test_record_size_failure_warns_once_per_episode(monkeypatch, caplog):
 
     src = _FlakySource()
     monkeypatch.setattr("hf_ui.sources.SOURCES", {"fake": src})
-    stats._size_fail_warned.clear()
     rec = state_mod.new_record(id="m2-branch-pin", source="fake",
                                name="m2/branch-pin")
     state_mod.store().upsert(rec)

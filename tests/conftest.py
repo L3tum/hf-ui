@@ -77,6 +77,16 @@ def _clean_ttl_cache():
         stats._discover_cache.clear()
 
 
+@pytest.fixture(autouse=True)
+def _clean_size_fail_cache():
+    """Themed review (Tests P5): sizes._size_fail_warned is module-global;
+    a parked id from one test would suppress the one-time warning in
+    the next."""
+    from hf_ui import sizes
+
+    sizes._size_fail_warned.clear()
+
+
 @pytest.fixture(scope="session", autouse=True)
 def _teardown():
     yield

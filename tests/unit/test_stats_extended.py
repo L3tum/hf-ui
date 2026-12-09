@@ -291,7 +291,6 @@ def test_poll_record_size_failure_negative_cached_and_warned_once(
                                name="org/bogus")
     st.upsert(rec)
 
-    stats._size_fail_warned.clear()   # module-global; deterministic start
     calls = {"n": 0}
     real_record_size = sizes_mod.record_size
 
@@ -339,7 +338,6 @@ def test_record_size_warns_again_after_recovery(monkeypatch, caplog):
             return 7
 
     monkeypatch.setattr("hf_ui.sources.SOURCES", {"fake": _FlakySource()})
-    stats._size_fail_warned.clear()
     rec = {"id": "m-flaky", "source": "fake"}
 
     # Round-13 (H-3): the warning now logs on the hf_ui.sizes logger.
