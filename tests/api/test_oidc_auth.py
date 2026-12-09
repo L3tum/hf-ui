@@ -236,7 +236,8 @@ class TestStatusShape:
 
 
 # ---------------------------------------------------------------------------
-# The auth gate in OIDC mode (oidc.auth_middleware registered on the app)
+# The auth gate in OIDC mode (auth.auth_middleware registered on the app —
+# Arch Major-1, themed project-wide review)
 # ---------------------------------------------------------------------------
 
 class TestOidcAuthGate:

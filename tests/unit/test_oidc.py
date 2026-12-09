@@ -1,5 +1,13 @@
 """Offline unit tests for hf_ui/oidc.py (wave-1 OIDC core).
 
+Arch Major-1 (themed project-wide review) split the former dual-role
+module: the app-wide AUTH GATE (auth_middleware / is_authenticated /
+_is_exempt / _basic_header_ok) now lives in hf_ui/auth.py — the
+gate-behavior tests (middleware accept/reject arms + gate backstop,
+the gate-issued `GET /` -> 302 pins) STAY in this file because the
+gate contract is part of the OIDC deployment story; they import the
+gate from hf_ui.auth. The OIDC-flow tests exercise hf_ui.oidc.
+
 No real network: requests.get/requests.post are monkeypatched (at the
 requests-module level — the same object hf_ui.oidc imports) wherever the
 module would reach an IdP: metadata discovery, JWKS fetch, and the
@@ -20,6 +28,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from starlette.requests import Request
 
+import hf_ui.auth as auth
 import hf_ui.oidc as oidc
 from hf_ui import config
 from hf_ui.oidc import (
@@ -175,14 +184,14 @@ def _router_client():
 
 
 def _build_auth_app():
-    """Throwaway app whose ONLY middleware is hf_ui.oidc.auth_middleware
-    (registered exactly the way wave 2 will register it in server.py) +
+    """Throwaway app whose ONLY middleware is hf_ui.auth.auth_middleware
+    (registered exactly the way server.py registers it) +
     a dummy protected route + the health route."""
     app = FastAPI()
 
     @app.middleware("http")
     async def _auth(request, call_next):
-        return await oidc.auth_middleware(request, call_next)
+        return await auth.auth_middleware(request, call_next)
 
     @app.get("/dummy")
     def dummy():
@@ -888,7 +897,7 @@ class TestAuthMiddleware:
                  "server": ("testserver", 80), "path": "/x",
                  "query_string": b"",
                  "headers": [(b"authorization", b"Basic x")], "client": None}
-        assert oidc._basic_header_ok(Request(scope)) is False
+        assert auth._basic_header_ok(Request(scope)) is False
 
     def test_oidc_mode_no_credentials_401_bearer_challenge(
             self, monkeypatch):
@@ -1123,8 +1132,8 @@ class TestGateBackstop:
 
         def boom(*args, **kwargs):
             raise RuntimeError("raw verification failure")
-        monkeypatch.setattr(oidc, "verify_id_token", boom)
-        assert oidc.is_authenticated(
+        monkeypatch.setattr(auth, "verify_id_token", boom)
+        assert auth.is_authenticated(
             self._request_with_cookie_and_basic()) is False
 
     def test_oidcerror_still_falls_through_to_basic_hatch(
@@ -1138,8 +1147,8 @@ class TestGateBackstop:
 
         def expected_failure(*args, **kwargs):
             raise OIDCError("invalid id_token")
-        monkeypatch.setattr(oidc, "verify_id_token", expected_failure)
-        assert oidc.is_authenticated(
+        monkeypatch.setattr(auth, "verify_id_token", expected_failure)
+        assert auth.is_authenticated(
             self._request_with_cookie_and_basic()) is True
 
     def test_middleware_401_not_500_on_raw_verify_exception(
@@ -1151,7 +1160,7 @@ class TestGateBackstop:
 
         def boom(*args, **kwargs):
             raise RuntimeError("raw verification failure")
-        monkeypatch.setattr(oidc, "verify_id_token", boom)
+        monkeypatch.setattr(auth, "verify_id_token", boom)
         c = TestClient(_build_auth_app())
         r = c.get("/dummy", cookies={COOKIE_NAME: "opaque-token"})
         assert r.status_code == 401
@@ -1262,7 +1271,7 @@ class TestForwardedProtoMultiValue:
 class TestMiddlewareRootRedirect:
     """The unauthenticated `GET /` 302 to /api/auth/login is now issued
     BY THE GATE (themed review): unit-level pins on a throwaway app
-    whose only middleware is oidc.auth_middleware and which has a / route
+    whose only middleware is auth.auth_middleware and which has a / route
     at all (the app-level pins in tests/api/test_oidc_auth.py stay as
     the wiring-layer regression)."""
 
@@ -1272,7 +1281,7 @@ class TestMiddlewareRootRedirect:
 
         @app.middleware("http")
         async def _auth(request, call_next):
-            return await oidc.auth_middleware(request, call_next)
+            return await auth.auth_middleware(request, call_next)
 
         @app.get("/")
         def root():

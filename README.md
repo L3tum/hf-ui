@@ -163,6 +163,14 @@ session cookie — the escape hatch that keeps curl/API clients working
 alongside OIDC (the browser UI always uses the cookie flow). See
 docs/SECURITY.md ("OIDC login") for the session-security details.
 
+Module layout (Arch Major-1, themed project-wide review): the
+app-wide auth gate — the middleware that guards every non-exempt
+request in every auth mode (open / Basic / OIDC / OIDC+Basic escape
+hatch) — lives in `hf_ui/auth.py`; the OIDC flow (issuer
+metadata/JWKS discovery, token verification, the state store, the
+`/api/auth` router) lives in `hf_ui/oidc.py`. The gate imports from
+the flow, never the reverse (acyclic).
+
 Note: **any authenticated user is treated as admin** — hf-ui
 deliberately performs no role/claim checking yet, so anyone your IdP
 lets through gets full control of the app. Use a dedicated IdP

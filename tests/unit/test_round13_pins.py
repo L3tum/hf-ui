@@ -85,10 +85,11 @@ def test_middleware_registration_order_is_pinned():
     error an unauthenticated oversized cross-origin request sees
     (401-vs-413 vs 403). Pin the order.
 
-    OIDC wave 2: the auth gate moved to hf_ui/oidc.py (single owner;
-    server.py now registers oidc.auth_middleware in the same slot —
-    the dispatch function's __name__ is therefore "auth_middleware",
-    ununderscored, since it lives in the oidc module now)."""
+    Arch Major-1 (themed project-wide review): the auth gate moved to
+    hf_ui/auth.py (single owner; server.py now registers
+    auth.auth_middleware in the same slot — the dispatch function's
+    __name__ is therefore "auth_middleware", ununderscored, since it
+    has always carried that name, now in its own module)."""
     from hf_ui.server import app
 
     names = [m.kwargs.get("dispatch").__name__

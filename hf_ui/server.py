@@ -15,7 +15,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from starlette.requests import Request
 from starlette.responses import Response
 
-from . import config, discovery, gguf, jobs, oidc
+from . import auth, config, discovery, gguf, jobs, oidc
 from . import state as state_mod
 from .reconcile import run_startup_reconciliation
 from .records import BUSY_STATUSES, MUTATING_STATUSES, NOTE_MAX_LENGTH, ModelRecord, record_id_for
@@ -287,15 +287,17 @@ async def _body_size_middleware(request: Request, call_next: Callable) -> Respon
 # unauthenticated oversized requests get 401, not 413, and the CSRF
 # origin guard below (registered last) stays outermost so a
 # cross-origin mutating request is refused before any auth logic.
-# The gate itself is oidc.auth_middleware (single owner = hf_ui/oidc.py;
-# the old Basic-only _auth_middleware was deleted here when the OIDC
-# core was wired in): three modes — open (nothing configured: pass
+# The gate itself is auth.auth_middleware (single owner =
+# hf_ui/auth.py — Arch Major-1, themed project-wide review; the old
+# Basic-only _auth_middleware was deleted here when the OIDC core
+# was wired in, and the gate later moved OUT of oidc.py into its own
+# module): three modes — open (nothing configured: pass
 # through), Basic (both HF_UI_USERNAME/HF_UI_PASSWORD set: header
 # compare), OIDC (all three HF_UI_OIDC_* vars set: verified id_token
 # cookie, plus the Basic header as an escape hatch when both
 # mechanisms are configured). The exemption set is its own:
 # /api/health + /api/auth/*.
-app.middleware("http")(oidc.auth_middleware)
+app.middleware("http")(auth.auth_middleware)
 
 
 @app.middleware("http")
@@ -475,7 +477,7 @@ def _enrich(record: ModelRecord) -> ModelRecord:
 @app.get("/")
 def index() -> FileResponse:
     # The OIDC-mode unauthenticated-browser 302 to /api/auth/login is
-    # issued by oidc.auth_middleware ITSELF (single owner of the gate —
+    # issued by auth.auth_middleware ITSELF (single owner of the gate —
     # themed review: the gate already ran the verification, so this
     # route used to run the SAME verification a second time). By the
     # time this route runs, the caller is either authenticated or the

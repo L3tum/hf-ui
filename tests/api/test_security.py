@@ -521,18 +521,19 @@ def test_auth_middleware_exception_path_yields_401_never_500(monkeypatch):
     non-ASCII Authorization values), so the middleware is called
     directly with a hand-built ASGI scope.
 
-    OIDC wave 2: the gate's single owner is hf_ui/oidc.py (server.
-    _auth_middleware was deleted and oidc.auth_middleware registered
-    in its slot), so this test now calls oidc.auth_middleware with
-    the OIDC vars explicitly cleared — the Basic-mode path is the
-    one under test."""
+    Arch Major-1 (themed project-wide review): the gate's single
+    owner is now hf_ui/auth.py (server._auth_middleware was deleted
+    when the OIDC core was wired in, and the gate moved out of
+    oidc.py into auth.py), so this test now calls auth.auth_middleware
+    with the OIDC vars explicitly cleared — the Basic-mode path is
+    the one under test."""
     import asyncio
     import json
 
     from starlette.requests import Request
     from starlette.responses import JSONResponse, PlainTextResponse
 
-    import hf_ui.oidc as oidc_mod
+    import hf_ui.auth as auth_mod
 
     monkeypatch.setattr(config, "HF_UI_USERNAME", "bad\ud800name")
     monkeypatch.setattr(config, "HF_UI_PASSWORD", "s3cret")
@@ -556,7 +557,7 @@ def test_auth_middleware_exception_path_yields_401_never_500(monkeypatch):
         "headers": [(b"host", b"testserver")],
     }
     request = Request(scope)
-    resp = asyncio.run(oidc_mod.auth_middleware(request, call_next))
+    resp = asyncio.run(auth_mod.auth_middleware(request, call_next))
 
     assert isinstance(resp, JSONResponse)
     assert resp.status_code == 401, \

@@ -267,9 +267,14 @@ documented so an operator can reason about worst-case request latency.
 
 When `HF_UI_OIDC_ISSUER` + `HF_UI_OIDC_CLIENT_ID` +
 `HF_UI_OIDC_CLIENT_SECRET` are ALL set (all-or-nothing), the auth gate
-switches from HTTP Basic to the OIDC session cookie. The design is in
-`hf_ui/oidc.py` (unit-pinned by `tests/unit/test_oidc.py`; the
-wiring-level mode matrix by `tests/api/test_oidc_auth.py`).
+switches from HTTP Basic to the OIDC session cookie. The OIDC flow's
+design is in `hf_ui/oidc.py`; the app-wide auth gate's design is in
+`hf_ui/auth.py` (Arch Major-1, themed project-wide review — the
+gate moved out of oidc.py into its own module). Both are
+unit-pinned by `tests/unit/test_oidc.py` (the gate-behavior pins
+stay in that file because the gate contract is part of the OIDC
+deployment story); the wiring-level mode matrix is pinned by
+`tests/api/test_oidc_auth.py`.
 
 - **Session cookie.** `hfui_oidc_token` carries the RAW id_token — the
   IdP's signature is the trust anchor, so there is no second session
@@ -388,7 +393,8 @@ wiring-level mode matrix by `tests/api/test_oidc_auth.py`).
   unchanged).
 - **`GET /` entry redirect.** In OIDC mode an unauthenticated browser
   hitting `/` gets a 302 to `/api/auth/login` ISSUED BY THE AUTH GATE
-  ITSELF — `oidc.auth_middleware` issues the redirect directly; the
+  ITSELF — `auth.auth_middleware` (hf_ui/auth.py, Arch Major-1) issues
+  the redirect directly; the
   page route no longer re-verifies (themed review: the gate already
   ran the verification for this request, so passing the path through
   would have paid for the SAME JWT verification twice on this hot
