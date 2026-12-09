@@ -18,6 +18,25 @@ from hf_ui import state as state_mod
 from hf_ui.sources.huggingface import HuggingFaceSource
 
 
+def _wait_runner_settled(mid, timeout=10):
+    """P1 (themed project-wide review): the worker thread does
+    post-status work (_persist_job_success / size persistence) after
+    the status wait returns — wait for the runner to settle so no
+    thread outlives the test and touches state after fixture teardown.
+
+    A Future completes exactly when the job-wrapper function has fully
+    returned (hf_ui/jobs.py), so `mid not in runner.running_keys()` is
+    the "worker settled" condition (same idiom as
+    tests/e2e/test_e2e_offline.py::_wait_runner_settled)."""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if mid not in server.runner.running_keys():
+            return
+        time.sleep(0.02)
+    raise AssertionError(f"{mid}: runner still holds an in-flight job "
+                         f"({server.runner.running_keys()})")
+
+
 # ------------------------------------------------------------------- open mode
 def test_health_open_mode(client):
     r = client.get("/api/health")
@@ -668,4 +687,12 @@ def test_add_model_note_at_cap_is_accepted(client, monkeypatch):
                     json={"source": "huggingface", "name": "org/cap-note",
                           "note": "n" * 1024})
     assert r.status_code == 202, r.text
+    # P1 (themed project-wide review): the worker thread does
+    # post-status work (_persist_job_success / size persistence) after
+    # the status wait returns — wait for the runner to settle so no
+    # thread outlives the test and touches state after fixture
+    # teardown. The 202 above proves the job was QUEUED, not that it
+    # ran — without this wait the test ended with the download job
+    # still in flight in the runner's worker pool.
+    _wait_runner_settled(r.json()["id"])
 

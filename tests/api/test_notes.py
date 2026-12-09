@@ -7,7 +7,10 @@ HF path only (offline-safe: HuggingFaceSource.resolve() is a pure
 local name parse, and the background download job's network boundary
 is faked the way tests/api/test_api_paths.py does it).
 """
+import time
+
 from hf_ui import state as state_mod
+from hf_ui.server import runner
 from hf_ui.sources.huggingface import HuggingFaceSource
 
 
@@ -20,6 +23,25 @@ def _fake_offline_download(monkeypatch):
 
     monkeypatch.setattr(HuggingFaceSource, "start_download",
                         fake_start_download)
+
+
+def _wait_runner_settled(mid, timeout=10):
+    """P1 (themed project-wide review): the worker thread does
+    post-status work (_persist_job_success / size persistence) after
+    the status wait returns — wait for the runner to settle so no
+    thread outlives the test and touches state after fixture teardown.
+
+    A Future completes exactly when the job-wrapper function has fully
+    returned (hf_ui/jobs.py), so `mid not in runner.running_keys()` is
+    the "worker settled" condition (same idiom as
+    tests/e2e/test_e2e_offline.py::_wait_runner_settled)."""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if mid not in runner.running_keys():
+            return
+        time.sleep(0.02)
+    raise AssertionError(f"{mid}: runner still holds an in-flight job "
+                         f"({runner.running_keys()})")
 
 
 def test_add_model_with_note_persists_it(client, monkeypatch):
@@ -35,6 +57,14 @@ def test_add_model_with_note_persists_it(client, monkeypatch):
     assert mid == "org--notes"
     assert state_mod.store().get(mid)["note"] == \
         "7B LoRA tuned for character RP"
+    # P1 (themed project-wide review): the worker thread does
+    # post-status work (_persist_job_success / size persistence) after
+    # the status wait returns — wait for the runner to settle so no
+    # thread outlives the test and touches state after fixture
+    # teardown. The 202 above proves the job was QUEUED, not that it
+    # ran — without this wait the test ended with the download job
+    # still in flight in the runner's worker pool.
+    _wait_runner_settled(mid)
 
 
 def test_add_model_without_note_defaults_to_none(client, monkeypatch):

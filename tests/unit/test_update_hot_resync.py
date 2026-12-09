@@ -6,26 +6,9 @@ the real routes, settle-to-error through the real job pool) live in
 tests/e2e/test_e2e_offline.py; these tests exercise `job_download`
 with updating=True directly — the real wrapper path, no routing.
 """
-import os
-import tempfile
-
-import pytest
-
 from hf_ui import state as state_mod
 from hf_ui import workflows
 from hf_ui.sources.huggingface import HuggingFaceSource
-
-
-@pytest.fixture()
-def temp_store(monkeypatch):
-    """Point the global state singleton at a throwaway file.
-
-    Round-13 (Test M2): monkeypatch.setattr replaces the manual
-    try/finally reset — the original singleton is restored at fixture
-    teardown even when an assertion fails mid-body (Tests P2-1)."""
-    path = os.path.join(tempfile.mkdtemp(), "s.json")
-    monkeypatch.setattr(state_mod, "_store", state_mod.StateStore(path))
-    yield state_mod.store()
 
 
 def test_update_hot_resync_failure_settles_error_and_keeps_hot(temp_store,

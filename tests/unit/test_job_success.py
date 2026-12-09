@@ -12,26 +12,9 @@ These tests pin the contract: after a successful job the STORE (not just
 the local record) must hold status="done", a cleared message, and the
 record must be actionable again.
 """
-import os
-import tempfile
-
-import pytest
-
 from hf_ui import server, workflows
 from hf_ui import state as state_mod
 from hf_ui.sources.huggingface import HuggingFaceSource
-
-
-@pytest.fixture()
-def temp_store(monkeypatch):
-    """Point the global state singleton at a throwaway file.
-
-    Round-13 (Test M2): monkeypatch.setattr replaces the manual
-    try/finally reset — the original singleton is restored at fixture
-    teardown even when an assertion fails mid-body (Tests P2-1)."""
-    path = os.path.join(tempfile.mkdtemp(), "s.json")
-    monkeypatch.setattr(state_mod, "_store", state_mod.StateStore(path))
-    yield state_mod.store()
 
 
 def test_update_on_done_record_settles_to_done_not_updating(temp_store, monkeypatch):

@@ -9,6 +9,7 @@ import tempfile
 import time
 
 from hf_ui import config
+from hf_ui.server import runner
 
 
 # ---------------------------------------------------------------- C1: civitai import/delete wipe
@@ -239,6 +240,28 @@ def _seed_record(client):
     return r.json()["id"]
 
 
+def _wait_runner_settled(rid, timeout=10):
+    """P1 (themed project-wide review): the worker thread does
+    post-status work (_persist_job_success / size persistence) after
+    the status wait returns — wait for the runner to settle so no
+    thread outlives the test and touches state after fixture teardown.
+
+    A Future completes exactly when the job-wrapper function has fully
+    returned (hf_ui/jobs.py), so `rid not in runner.running_keys()` is
+    the "worker settled" condition (same idiom as
+    tests/e2e/test_e2e_offline.py::_wait_runner_settled). Both jobs
+    these guard tests queue — the seed POST's download and, on the
+    pass-the-guard tests, the make-hot — run under key=rid, so one
+    key wait covers both."""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if rid not in runner.running_keys():
+            return
+        time.sleep(0.02)
+    raise AssertionError(f"{rid}: runner still holds an in-flight job "
+                         f"({runner.running_keys()})")
+
+
 def test_cross_origin_origin_rejected_on_mutation_route(client):
     """R8-SecF1: body-less POSTs to /hot are CORS-'simple' — a malicious
     page fires them cross-origin with NO preflight (empirically
@@ -250,6 +273,9 @@ def test_cross_origin_origin_rejected_on_mutation_route(client):
                     headers={"Origin": "https://evil.example"})
     assert r.status_code == 403
     assert "cross-origin" in r.json()["error"]
+    # P1 (themed project-wide review): settle the seed POST's download
+    # job before the test ends — see _wait_runner_settled.
+    _wait_runner_settled(rid)
 
 
 def test_null_origin_rejected_on_mutation_route(client):
@@ -257,6 +283,9 @@ def test_null_origin_rejected_on_mutation_route(client):
     rid = _seed_record(client)
     r = client.post(f"/api/models/{rid}/hot", headers={"Origin": "null"})
     assert r.status_code == 403
+    # P1 (themed project-wide review): settle the seed POST's download
+    # job before the test ends — see _wait_runner_settled.
+    _wait_runner_settled(rid)
 
 
 def test_same_host_wrong_port_rejected(client):
@@ -266,6 +295,9 @@ def test_same_host_wrong_port_rejected(client):
     r = client.post(f"/api/models/{rid}/hot",
                     headers={"Origin": "http://testserver:9999"})
     assert r.status_code == 403
+    # P1 (themed project-wide review): settle the seed POST's download
+    # job before the test ends — see _wait_runner_settled.
+    _wait_runner_settled(rid)
 
 
 def test_same_origin_origin_passes_guard(client):
@@ -277,6 +309,10 @@ def test_same_origin_origin_passes_guard(client):
     r = client.post(f"/api/models/{rid}/hot",
                     headers={"Origin": "http://testserver"})
     assert r.status_code != 403, r.text
+    # P1 (themed project-wide review): the request reached the route,
+    # so settle both queued jobs (seed download + make-hot) before the
+    # test ends — see _wait_runner_settled.
+    _wait_runner_settled(rid)
 
 
 def test_no_origin_passes_guard(client):
@@ -285,6 +321,10 @@ def test_no_origin_passes_guard(client):
     rid = _seed_record(client)
     r = client.post(f"/api/models/{rid}/hot")
     assert r.status_code != 403, r.text
+    # P1 (themed project-wide review): the request reached the route,
+    # so settle both queued jobs (seed download + make-hot) before the
+    # test ends — see _wait_runner_settled.
+    _wait_runner_settled(rid)
 
 
 def test_cross_origin_get_not_rejected(client):
@@ -302,6 +342,9 @@ def test_cross_origin_delete_rejected(client):
     r = client.delete(f"/api/models/{rid}",
                       headers={"Origin": "https://evil.example"})
     assert r.status_code == 403
+    # P1 (themed project-wide review): settle the seed POST's download
+    # job before the test ends — see _wait_runner_settled.
+    _wait_runner_settled(rid)
 
 
 def test_cross_origin_put_rejected(client):
@@ -315,6 +358,9 @@ def test_cross_origin_put_rejected(client):
                    headers={"Origin": "https://evil.example"})
     assert r.status_code == 403
     assert "cross-origin" in r.json()["error"]
+    # P1 (themed project-wide review): settle the seed POST's download
+    # job before the test ends — see _wait_runner_settled.
+    _wait_runner_settled(rid)
 
 
 # ----------------------------------- R11-SecL1: malformed-origin fail-closed
@@ -371,6 +417,10 @@ def test_origin_matches_x_forwarded_host_passes_guard(client):
                              "X-Forwarded-Host": "hf-ui.example.com",
                              "X-Forwarded-Proto": "https"})
     assert r.status_code != 403, r.text
+    # P1 (themed project-wide review): the request reached the route,
+    # so settle both queued jobs (seed download + make-hot) before the
+    # test ends — see _wait_runner_settled.
+    _wait_runner_settled(rid)
 
 
 def test_origin_mismatching_x_forwarded_host_rejected(client):
@@ -394,6 +444,10 @@ def test_x_forwarded_host_with_explicit_port(client):
                              "X-Forwarded-Host": "hf-ui.example.com:8443",
                              "X-Forwarded-Proto": "https"})
     assert r.status_code != 403, r.text
+    # P1 (themed project-wide review): the request reached the route,
+    # so settle both queued jobs (seed download + make-hot) before the
+    # test ends — see _wait_runner_settled.
+    _wait_runner_settled(rid)
 
 
 def test_x_forwarded_host_port_mismatch_rejected(client):
@@ -419,6 +473,10 @@ def test_x_forwarded_host_without_proto_defaults_to_http(client):
                      headers={"Origin": "https://hf-ui.example.com",
                               "X-Forwarded-Host": "hf-ui.example.com"})
     assert r2.status_code == 403, r2.text
+    # P1 (themed project-wide review): the first request reached the
+    # route, so settle both queued jobs (seed download + make-hot)
+    # before the test ends — see _wait_runner_settled.
+    _wait_runner_settled(rid)
 
 
 def test_comma_separated_x_forwarded_host_uses_rightmost(client):
@@ -433,6 +491,10 @@ def test_comma_separated_x_forwarded_host_uses_rightmost(client):
                              "evil.example,hf-ui.example.com",
                              "X-Forwarded-Proto": "https"})
     assert r.status_code != 403, r.text
+    # P1 (themed project-wide review): the request reached the route,
+    # so settle both queued jobs (seed download + make-hot) before the
+    # test ends — see _wait_runner_settled.
+    _wait_runner_settled(rid)
 
 
 def test_garbage_x_forwarded_host_fails_closed(client):

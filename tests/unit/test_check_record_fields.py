@@ -13,10 +13,7 @@ nested structures like record["files"] persists correctly too).
 import json
 import logging
 import os
-import tempfile
 import time
-
-import pytest
 
 import hf_ui.sources
 from hf_ui import discovery as discovery_mod
@@ -24,18 +21,6 @@ from hf_ui import sizes, update_checks
 from hf_ui import state as state_mod
 from hf_ui.sources.civitai import CivitaiSource
 from hf_ui.util import dir_size
-
-
-@pytest.fixture()
-def temp_store(monkeypatch):
-    """Point the global state singleton at a throwaway file.
-
-    Round-13 (Test M2): monkeypatch.setattr replaces the manual
-    try/finally reset — the original singleton is restored at fixture
-    teardown even when an assertion fails mid-body (Tests P2-1)."""
-    path = os.path.join(tempfile.mkdtemp(), "s.json")
-    monkeypatch.setattr(state_mod, "_store", state_mod.StateStore(path))
-    yield state_mod.store()
 
 
 def test_check_record_does_not_roll_back_concurrent_update_settle(temp_store,
@@ -334,13 +319,18 @@ def test_load_heals_idless_record_then_check_record_persists(tmp_path,
 
     # Security L-1: check_record on the healed record persists under
     # the healed id without KeyError (pre-fix: KeyError('id') -> 500).
-    state_mod._store = s
-    try:
-        monkeypatch.setitem(hf_ui.sources.SOURCES, "fakesrc-heal",
-                            _StubWriteSource())
-        update_checks.check_record(s.get("org--no-id"))
-        stored = s.get("org--no-id")
-        assert stored["last_update_check"] == "2024-03-01T00:00:00Z", \
-            "the check's changed field must persist under the healed id"
-    finally:
-        state_mod._store = None
+    # Tests P2 (themed project-wide review): monkeypatch.setattr
+    # replaces the direct `state_mod._store = s` / `= None` pair — the
+    # singleton now rides monkeypatch's undo stack, so an assertion
+    # failure mid-body can no longer leak the healed store into every
+    # later test. (The reset-to-None is kept for fidelity to the
+    # original end-state; the autouse _clean_state fixture re-points
+    # the singleton for the next test anyway.)
+    monkeypatch.setattr(state_mod, "_store", s)
+    monkeypatch.setitem(hf_ui.sources.SOURCES, "fakesrc-heal",
+                        _StubWriteSource())
+    update_checks.check_record(s.get("org--no-id"))
+    stored = s.get("org--no-id")
+    assert stored["last_update_check"] == "2024-03-01T00:00:00Z", \
+        "the check's changed field must persist under the healed id"
+    monkeypatch.setattr(state_mod, "_store", None)

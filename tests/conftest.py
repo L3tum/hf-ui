@@ -33,6 +33,7 @@ _setup_env()
 from fastapi.testclient import TestClient  # noqa: E402
 
 from hf_ui import config  # noqa: E402 (imported AFTER env setup)
+from hf_ui import state as state_mod  # noqa: E402 (imported AFTER env setup)
 from hf_ui.server import app, runner  # noqa: E402
 
 
@@ -40,6 +41,29 @@ from hf_ui.server import app, runner  # noqa: E402
 def client():
     with TestClient(app) as c:
         yield c
+
+
+@pytest.fixture()
+def temp_store(monkeypatch):
+    """Point the global state singleton at a throwaway file.
+
+    Tests P3 (themed project-wide review): consolidated from four
+    byte-identical copies in tests/unit/test_check_record_fields.py,
+    test_followup_pins.py, test_update_hot_resync.py, and
+    test_job_success.py — the bodies matched exactly (mkdtemp() path +
+    StateStore(path) + yield state_mod.store(), no per-file extra
+    setup, identical return), so the union of behaviors is the body
+    itself. Deliberately kept DISTINCT from the autouse `_clean_state`
+    fixture below: that one serves API/e2e tests (store bound to
+    config.STATE_FILE + wiped model roots); `temp_store` is the lighter
+    unit-test fixture whose tests never touch the API client.
+
+    Round-13 (Test M2): monkeypatch.setattr replaces the manual
+    try/finally reset — the original singleton is restored at fixture
+    teardown even when an assertion fails mid-body (Tests P2-1)."""
+    path = os.path.join(tempfile.mkdtemp(), "s.json")
+    monkeypatch.setattr(state_mod, "_store", state_mod.StateStore(path))
+    yield state_mod.store()
 
 
 @pytest.fixture(autouse=True)

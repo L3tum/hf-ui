@@ -10,9 +10,11 @@
   (and vice versa); the dedup scan now matches ANY Civitai host.
 """
 import os
+import time
 
 from hf_ui import config
 from hf_ui import state as state_mod
+from hf_ui.server import runner
 
 # ---------------------------------------------------------------------------
 # R11-SecL4: pydantic length caps on AddModelRequest
@@ -231,6 +233,25 @@ def test_add_civitai_com_dup_of_tracked_civitai_red_model_is_409(client,
     assert st.get("civitai-43-new-name") is None
 
 
+def _wait_runner_settled(mid, timeout=10):
+    """P1 (themed project-wide review): the worker thread does
+    post-status work (_persist_job_success / size persistence) after
+    the status wait returns — wait for the runner to settle so no
+    thread outlives the test and touches state after fixture teardown.
+
+    A Future completes exactly when the job-wrapper function has fully
+    returned (hf_ui/jobs.py), so `mid not in runner.running_keys()` is
+    the "worker settled" condition (same idiom as
+    tests/e2e/test_e2e_offline.py::_wait_runner_settled)."""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if mid not in runner.running_keys():
+            return
+        time.sleep(0.02)
+    raise AssertionError(f"{mid}: runner still holds an in-flight job "
+                         f"({runner.running_keys()})")
+
+
 def test_add_hf_record_does_not_trigger_civitai_dedup_scan(client, monkeypatch):
     """R11-BugsI1 control: an HF record is never in CIVITAI_BASES, so
     the widened scan condition must not treat HF records as civitai
@@ -260,3 +281,11 @@ def test_add_hf_record_does_not_trigger_civitai_dedup_scan(client, monkeypatch):
                     json={"source": "civitai.com", "name": "anything"})
     assert r.status_code == 202, r.text
     assert r.json()["id"] == "civitai-44-ctl-model"
+    # P1 (themed project-wide review): the worker thread does
+    # post-status work (_persist_job_success / size persistence) after
+    # the status wait returns — wait for the runner to settle so no
+    # thread outlives the test and touches state after fixture
+    # teardown. The 202 above proves the job was QUEUED, not that it
+    # ran — without this wait the test ended with the download job
+    # still in flight in the runner's worker pool.
+    _wait_runner_settled(r.json()["id"])

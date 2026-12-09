@@ -10,9 +10,6 @@ R8-T3b) — pure test additions, no source changes.
   `os.path.isdir(hot)` False branch must not raise.
 """
 import os
-import tempfile
-
-import pytest
 
 from hf_ui import state as state_mod
 from hf_ui import workflows
@@ -20,18 +17,6 @@ from hf_ui.config import CIVITAI_DIR_HOT
 from hf_ui.records import ModelRecord
 from hf_ui.sources.civitai import CivitaiSource
 from hf_ui.util import now_iso
-
-
-@pytest.fixture()
-def temp_store(monkeypatch):
-    """Point the global state singleton at a throwaway file.
-
-    Round-13 (Test M2): monkeypatch.setattr replaces the manual
-    try/finally reset — the original singleton is restored at fixture
-    teardown even when an assertion fails mid-body (Tests P2-1)."""
-    path = os.path.join(tempfile.mkdtemp(), "s.json")
-    monkeypatch.setattr(state_mod, "_store", state_mod.StateStore(path))
-    yield state_mod.store()
 
 
 def test_record_schema_owners_agree():
