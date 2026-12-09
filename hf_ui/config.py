@@ -89,7 +89,7 @@ CIVITAI_DIR_HOT = os.path.join(HOT_MODEL_ROOT, "civitai")
 # (REMOTE_LOOKUP_SEM in sources/base.py, also acquired by
 # discovery.import_one), and the check-all nested pool
 # (workflows.job_check_all) are each built at this width (worst case
-# ~3×width concurrent remote calls; each limiter enforces its own cap
+# ~3x width concurrent remote calls; each limiter enforces its own cap
 # independently). Deliberately NOT an env var: the width is a
 # documented accepted-risk decision
 # (docs/SECURITY.md "Synchronous update-check cap"), not a knob.

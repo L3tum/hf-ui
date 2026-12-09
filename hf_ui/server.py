@@ -71,7 +71,7 @@ ERR_RESPONSE_MAX = 300  # HTTP 400 response `error` fields
 # from the shared WIDTH constant config.MAX_CONCURRENT_REMOTE_CALLS —
 # THREE independent limiters (this _CHECK_SEM, the add/import
 # REMOTE_LOOKUP_SEM in sources/base.py, and workflows.job_check_all's
-# nested pool) are each built at that width (worst case ~3×width
+# nested pool) are each built at that width (worst case ~3x width
 # concurrent remote calls; each limiter enforces its own cap).
 _MAX_CONCURRENT_CHECKS = config.MAX_CONCURRENT_REMOTE_CALLS
 _CHECK_SEM = threading.Semaphore(_MAX_CONCURRENT_CHECKS)

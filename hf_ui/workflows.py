@@ -345,7 +345,7 @@ def job_check_all(force: bool = False) -> None:
         # Round-13 (Arch Medium-3) + themed review (Arch M1): pool
         # width from the shared WIDTH constant — this pool is its own
         # INDEPENDENT limiter (the third one, built at the same width
-        # as _CHECK_SEM and REMOTE_LOOKUP_SEM; worst case ~3×width
+        # as _CHECK_SEM and REMOTE_LOOKUP_SEM; worst case ~3x width
         # concurrent remote calls, each limiter enforcing its own cap).
         with ThreadPoolExecutor(
                 max_workers=config.MAX_CONCURRENT_REMOTE_CALLS,

@@ -445,9 +445,9 @@ function pickPollIntervalMs(changed) {
 }
 
 // R8-T1: the hot / not-hot / all filter predicate, pure.
-function filterModels(models, filter) {
+function filterModels(models, mode) {
   return models.filter((m) =>
-    filter === "hot" ? m.hot === true : filter === "not-hot" ? !m.hot : true);
+    mode === "hot" ? m.hot === true : mode === "not-hot" ? !m.hot : true);
 }
 
 // R8-T1: buildDeleteItems(m) — the confirm-modal file list. Pure over
