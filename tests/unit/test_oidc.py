@@ -140,12 +140,15 @@ def net(monkeypatch, rsa_key, jwks_doc):
 @pytest.fixture(autouse=True)
 def _clean_oidc_state():
     """hf_ui.oidc's module-level caches/state store are process-global —
-    clear them before every test so no minted state or aged cache entry
-    leaks across tests (same reasoning as conftest's _clean_ttl_cache)."""
+    clear them before every test so no minted state, aged cache entry,
+    or cached public key leaks across tests (same reasoning as
+    conftest's _clean_ttl_cache)."""
     with oidc._oidc_cache_lock:
         oidc._oidc_cache.clear()
     with oidc._state_store_lock:
         oidc._state_store.clear()
+    with oidc._public_key_cache_lock:
+        oidc._public_key_cache.clear()
     yield
 
 
@@ -399,6 +402,113 @@ class TestVerifyIdToken:
     def test_unsupported_jwk_kty_raises(self):
         with pytest.raises(OIDCError, match="kty"):
             oidc._jwk_to_public_key({"kty": "oct", "k": "abc"})
+
+    def test_token_use_access_claim_raises(self, net, monkeypatch,
+                                          rsa_key):
+        # L-1 (themed project-wide review): an IdP access token
+        # carrying correct iss/aud/exp/kid + signature (Keycloak puts
+        # "token_use": "access" on access tokens) passes EVERY PyJWT
+        # check above — the token_use claim must reject it.
+        now = int(time.time())
+        token = jwt.encode(
+            {"sub": "user-1", "aud": CLIENT_ID, "iss": ISSUER,
+             "iat": now, "exp": now + 3600, "token_use": "access"},
+            rsa_key, algorithm="RS256", headers={"kid": "test-rsa-key"})
+        with pytest.raises(OIDCError, match="token_use"):
+            verify_id_token(token, client_id=CLIENT_ID, issuer=ISSUER)
+
+    def test_token_use_nonconforming_claim_raises(self, net, monkeypatch,
+                                                  rsa_key):
+        # L-1: any non-conforming value (not just Keycloak's "access")
+        # is rejected the same way.
+        now = int(time.time())
+        token = jwt.encode(
+            {"sub": "user-1", "aud": CLIENT_ID, "iss": ISSUER,
+             "iat": now, "exp": now + 3600, "token_use": "something"},
+            rsa_key, algorithm="RS256", headers={"kid": "test-rsa-key"})
+        with pytest.raises(OIDCError, match="token_use"):
+            verify_id_token(token, client_id=CLIENT_ID, issuer=ISSUER)
+
+    def test_token_use_id_claim_verifies(self, net, monkeypatch, rsa_key):
+        # Control arm of the L-1 pin: token_use == "id" verifies fine
+        # (the existing battery already proves the no-claim case).
+        now = int(time.time())
+        token = jwt.encode(
+            {"sub": "user-1", "aud": CLIENT_ID, "iss": ISSUER,
+             "iat": now, "exp": now + 3600, "token_use": "id"},
+            rsa_key, algorithm="RS256", headers={"kid": "test-rsa-key"})
+        claims = verify_id_token(token, client_id=CLIENT_ID, issuer=ISSUER)
+        assert claims["sub"] == "user-1"
+        assert claims["token_use"] == "id"
+
+
+# ---------------------------------------------------------------------------
+# Perf MEDIUM-1: JWK -> public-key reconstruction cache
+# ---------------------------------------------------------------------------
+
+class TestPublicKeyCache:
+    """Perf MEDIUM-1 (themed project-wide review): the JWK -> public-key
+    reconstruction is cached per (jwks_uri, kid, entry-content), so a
+    repeated verification of the same token does not rebuild the key —
+    and an entry rotated under the SAME kid recomputes instead of
+    serving a stale key."""
+
+    def test_second_verification_does_not_rebuild_the_key(
+            self, net, monkeypatch, rsa_key):
+        calls = {"n": 0}
+        real = oidc._jwk_to_public_key
+
+        def counting(entry):
+            calls["n"] += 1
+            return real(entry)
+
+        monkeypatch.setattr(oidc, "_jwk_to_public_key", counting)
+        token = _make_token(rsa_key)
+        verify_id_token(token, client_id=CLIENT_ID, issuer=ISSUER)
+        assert calls["n"] == 1
+        verify_id_token(token, client_id=CLIENT_ID, issuer=ISSUER)
+        assert calls["n"] == 1   # cached key served — no rebuild
+        # The cache carries exactly the one (uri, kid, entry) tuple.
+        assert len(oidc._public_key_cache) == 1
+
+    def test_rotated_entry_same_kid_recomputes_and_uses_the_new_key(
+            self, net, monkeypatch, rsa_key, other_rsa_key):
+        # Same kid, DIFFERENT key material in a second JWKS document ->
+        # the entry's SHA-256 changes -> cache miss -> the NEW key is
+        # used (serving the old one would fail the signature check).
+        calls = {"n": 0}
+        real = oidc._jwk_to_public_key
+
+        def counting(entry):
+            calls["n"] += 1
+            return real(entry)
+
+        monkeypatch.setattr(oidc, "_jwk_to_public_key", counting)
+        token = _make_token(rsa_key)
+        verify_id_token(token, client_id=CLIENT_ID, issuer=ISSUER)
+        assert calls["n"] == 1
+
+        pub = other_rsa_key.public_key().public_numbers()
+        rotated_doc = {"keys": [
+            {"kty": "RSA", "kid": "test-rsa-key", "alg": "RS256",
+             "use": "sig", "n": _b64url(pub.n), "e": _b64url(pub.e)}]}
+
+        def fake_get(url, **kwargs):
+            if url == ISSUER + "/.well-known/openid-configuration":
+                return _FakeResp(_metadata_doc())
+            if url == JWKS_URI:
+                return _FakeResp(rotated_doc)
+            raise AssertionError(f"unexpected GET {url}")
+
+        monkeypatch.setattr(oidc.requests, "get", fake_get)
+        # Drop the metadata/JWKS TTL cache so fetch_jwks re-serves the
+        # rotated document instead of the 15-min-cached one.
+        with oidc._oidc_cache_lock:
+            oidc._oidc_cache.clear()
+        token2 = _make_token(other_rsa_key)
+        claims = verify_id_token(token2, client_id=CLIENT_ID, issuer=ISSUER)
+        assert claims["sub"] == "user-1"   # the NEW key verified it
+        assert calls["n"] == 2             # recomputed, not served stale
 
 
 # ---------------------------------------------------------------------------

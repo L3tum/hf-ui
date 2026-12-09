@@ -2,6 +2,7 @@
 import os
 import re
 import threading
+from abc import ABC, abstractmethod
 from collections.abc import Callable
 
 from .. import config
@@ -37,13 +38,18 @@ def is_safe_model_path(path: str) -> bool:
     Strict containment is deliberate: accepting the root itself would let
     start_delete() run rmtree($MODEL_ROOT), wiping every model + state.json.
     """
-    from .. import config
-
     return _is_strictly_inside(path, (config.MODEL_ROOT, config.HOT_MODEL_ROOT))
 
 
-class ModelSource:
+class ModelSource(ABC):
     """A model source (huggingface / civitai.<domain>).
+
+    Ponytail S3 (themed project-wide review): resolve / start_download /
+    make_hot / unhot / start_delete / record_size are @abstractmethod —
+    their old `raise NotImplementedError` default bodies were
+    documented-unreachable (both concrete sources override all six) —
+    while check_for_updates and hot_size keep reachable defaults for
+    sources without remote-state / hot-storage semantics.
 
     Job-function contract (called from server.py job wrappers):
       - start_download(record): mutate `record` in place; set status="done"
@@ -77,6 +83,7 @@ class ModelSource:
     not a persistence concern.)
     """
 
+    @abstractmethod
     def resolve(self, name: str) -> dict:
         """Resolve a user-supplied name to record metadata.
 
@@ -89,6 +96,7 @@ class ModelSource:
         """
         raise NotImplementedError
 
+    @abstractmethod
     def start_download(self, record: ModelRecord,
                        on_progress: Callable[[str], None] | None = None) -> None:
         """Download the record's remote model into the cold root.
@@ -106,22 +114,26 @@ class ModelSource:
         Bugs LOW-3 drift class)."""
         raise NotImplementedError
 
-    def check_for_updates(self, record: ModelRecord) -> None:
+    def check_for_updates(self, record: ModelRecord) -> None:  # noqa: B027 deliberate no-op
         # Arch Major 1/3: no remote update semantics by default — sources
         # without remote state inherit this no-op; the HF and Civitai
         # sources override. Mutates `record` in place, never raises
         # (see the class docstring contract).
         pass
 
+    @abstractmethod
     def make_hot(self, record: ModelRecord) -> None:
         raise NotImplementedError
 
+    @abstractmethod
     def unhot(self, record: ModelRecord) -> None:
         raise NotImplementedError
 
+    @abstractmethod
     def start_delete(self, record: ModelRecord) -> None:
         raise NotImplementedError
 
+    @abstractmethod
     def record_size(self, record: ModelRecord) -> int | None:
         # R12-SecL4: int | None — 'not yet measured' is a legitimate
         # result (see sizes.record_size's contract), not just an int.

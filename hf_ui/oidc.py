@@ -34,7 +34,9 @@ Design decisions (deliberate, documented per repo convention):
   defense in depth.
 """
 import base64
+import hashlib
 import hmac
+import json
 import logging
 import secrets
 import threading
@@ -272,15 +274,66 @@ def _jwk_to_public_key(entry: dict) -> RSAPublicKey | EllipticCurvePublicKey:
     raise OIDCError(f"unsupported JWK kty: {kty!r}")
 
 
+# JWK -> public-key cache (Perf MEDIUM-1, themed project-wide review):
+# verify_id_token runs on EVERY OIDC-authenticated request, and
+# reconstructing the cryptography key object from the JWK entry each
+# time was needless per-request work. Keyed by (jwks_uri, kid, stable
+# entry identity) where the stable identity is the SHA-256 hex of
+# json.dumps(entry, sort_keys=True): same entry content -> cached key;
+# an entry rotated under the SAME kid (different n/e or x/y) hashes
+# differently -> recomputed, so a kid ever reused with new key material
+# during rotation never serves a stale key (this codebase treats the
+# JWKS as the trust anchor and is careful about exactly this class of
+# drift). Only SUCCESSFUL conversions are cached — _jwk_to_public_key
+# raises OIDCError for malformed entries, and an entry that fails once
+# keeps failing (caching the failure would change the "error at the kid
+# requested" semantics). Unbounded growth is a non-concern: a JWKS
+# document carries a handful of keys, so the cache is bounded by the
+# distinct (uri, kid, entry-content) tuples ever seen — no eviction
+# machinery (Ponytail: no needless machinery).
+_public_key_cache: dict[tuple[str, str, str],
+                        RSAPublicKey | EllipticCurvePublicKey] = {}
+_public_key_cache_lock = threading.Lock()
+
+
+def _public_key_for(jwks_uri: str, kid: str, entry: dict
+                    ) -> RSAPublicKey | EllipticCurvePublicKey:
+    """JWKS entry -> cryptography public key, cached per
+    (jwks_uri, kid, entry-content) (Perf MEDIUM-1, themed project-wide
+    review). `_jwk_to_public_key` stays the contract owner for
+    malformed-entry handling — only its SUCCESSFUL results are cached
+    (an entry that fails once keeps failing, with the same "error at
+    the kid requested" semantics; see _public_key_cache)."""
+    entry_hash = hashlib.sha256(
+        json.dumps(entry, sort_keys=True).encode()
+    ).hexdigest()
+    cache_key = (jwks_uri, kid, entry_hash)
+    with _public_key_cache_lock:
+        cached = _public_key_cache.get(cache_key)
+    if cached is not None:
+        return cached
+    key = _jwk_to_public_key(entry)   # OIDCError propagates; not cached
+    with _public_key_cache_lock:
+        _public_key_cache[cache_key] = key
+    return key
+
+
 def verify_id_token(token: str, *, client_id: str, issuer: str) -> dict:
     """Verify a signed id_token against the issuer's JWKS.
 
     Resolves the signing key from the JWKS by the token's `kid` header
-    (RS256 or ES256), then PyJWT verifies the signature plus `exp`,
-    `aud` (== client_id) and `iss` (== issuer). Returns the claims dict
-    on success; raises OIDCError (a ValueError subclass) with a
-    SCRUBBED message on any failure — a malformed token or an unknown
-    kid is a clean error, never a 500-class crash."""
+    (RS256 or ES256, via the (jwks_uri, kid, entry-content) public-key
+    cache — Perf MEDIUM-1, themed project-wide review), then PyJWT
+    verifies the signature plus `exp`, `aud` (== client_id) and `iss`
+    (== issuer). After a successful decode, a PRESENT `token_use`
+    claim that is not "id" is rejected (L-1, themed project-wide
+    review — OIDC Core §3.1.3.12: an ID token's token_use, if present,
+    MUST be "id"; Keycloak puts "token_use": "access" on access tokens,
+    and one carrying the same iss/aud/key would pass every PyJWT check
+    above). Returns the claims dict on success; raises OIDCError (a
+    ValueError subclass) with a SCRUBBED message on any failure — a
+    malformed token, an unknown kid, or a non-id token_use is a clean
+    error, never a 500-class crash."""
     try:
         header = jwt.get_unverified_header(token)
     except jwt.exceptions.PyJWTError as e:
@@ -294,11 +347,31 @@ def verify_id_token(token: str, *, client_id: str, issuer: str) -> dict:
     if entry is None:
         raise OIDCError(_scrub(f"unknown signing key (kid {kid!r})"))
     try:
-        key = _jwk_to_public_key(entry)
-        return jwt.decode(token, key, algorithms=["RS256", "ES256"],
-                          audience=client_id, issuer=issuer)
+        # _public_key_for wraps _jwk_to_public_key in the (jwks_uri,
+        # kid, entry-content) cache (Perf MEDIUM-1, themed project-
+        # wide review). Its OIDCError for a malformed entry subclasses
+        # ValueError, so it is caught and wrapped here EXACTLY as the
+        # direct _jwk_to_public_key call used to be (single clean
+        # "id_token verification failed:" wrap, scrubbed message).
+        key = _public_key_for(meta["jwks_uri"], kid, entry)
+        claims = jwt.decode(token, key, algorithms=["RS256", "ES256"],
+                            audience=client_id, issuer=issuer)
     except (jwt.exceptions.PyJWTError, ValueError, TypeError) as e:
         raise OIDCError(_scrub(f"id_token verification failed: {e}")) from e
+    # L-1 (themed project-wide review): OIDC Core §3.1.3.12 — if
+    # present, token_use MUST be "id" on an ID token. This check runs
+    # AFTER the try/except ON PURPOSE: OIDCError subclasses ValueError,
+    # so raising it INSIDE the block would be caught by the except
+    # tuple and double-wrapped into another "id_token verification
+    # failed:" prefix. The single wrap below reads cleanly and keeps
+    # the function's existing failure-message style. A MISSING
+    # token_use stays accepted (most IdPs omit it on ID tokens).
+    token_use = claims.get("token_use")
+    if token_use is not None and token_use != "id":
+        raise OIDCError(_scrub(f"id_token verification failed: "
+                               f"token_use claim is {token_use!r}, "
+                               f"expected 'id'"))
+    return claims
 
 
 # ---------------------------------------------------------------------------

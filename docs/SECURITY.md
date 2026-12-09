@@ -285,7 +285,12 @@ wiring-level mode matrix by `tests/api/test_oidc_auth.py`).
   deployment, where a `Secure` cookie would never be sent back.
 - **Per-request verification.** Every non-exempt request verifies the
   cookie's id_token against the issuer's JWKS (RS256/ES256; signature
-  + `exp` + `aud` == client_id + `iss` == issuer). The issuer metadata
+  + `exp` + `aud` == client_id + `iss` == issuer, and a PRESENT
+  `token_use` claim that is not `"id"` is rejected outright — L-1,
+  themed project-wide review: OIDC Core §3.1.3.12 requires token_use
+  to be "id" on an ID token, and an IdP access token such as
+  Keycloak's `"token_use": "access"` would otherwise pass every other
+  check; a missing claim stays accepted). The issuer metadata
   (1 h) and JWKS (15 min) are TTL-cached in-process, so key rotation
   is picked up within the quarter-hour without per-request network
   calls. An invalid/expired/unknown-kid token is a clean 401, never a
