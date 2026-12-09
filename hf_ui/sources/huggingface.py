@@ -4,6 +4,7 @@ import logging
 import os
 import shutil
 from collections.abc import Callable
+from typing import TYPE_CHECKING
 
 from .. import config
 from ..records import ModelRecord
@@ -11,6 +12,9 @@ from ..records import ModelRecord
 # R6-Arch-1: now_iso() moved to util.py (leaf clock utility).
 from ..util import SHA_RE, dir_size, iso_value, now_iso, scrub_error, scrub_secrets
 from .base import ModelSource, is_safe_model_path, repo_dir_name
+
+if TYPE_CHECKING:  # annotation only — the real import happens lazily in _hf_api()
+    from huggingface_hub import HfApi
 
 log = logging.getLogger("hf_ui.huggingface")
 
@@ -173,7 +177,7 @@ def hf_repo_size(repo_dir: str, head_commit: str | None) -> int | None:
 _HF_API = None
 
 
-def _hf_api():
+def _hf_api() -> "HfApi":
     global _HF_API
     if _HF_API is None:
         from huggingface_hub import HfApi
@@ -181,7 +185,7 @@ def _hf_api():
     return _HF_API
 
 
-def _downloaded_commit_sha(repo_id: str, result) -> str | None:
+def _downloaded_commit_sha(repo_id: str, result: object) -> str | None:
     """Commit sha of what snapshot_download just wrote.
 
     Prefer the local refs head (authoritative for what we have on disk;
@@ -315,7 +319,7 @@ class HuggingFaceSource(ModelSource):
 
     # -- update check (Arch Major 1/3: moved from stats._check_hf) -------
 
-    def check_for_updates(self, record: ModelRecord):
+    def check_for_updates(self, record: ModelRecord) -> None:
         """Bugs HIGH-2 / Arch Major 1: the HF-side update check — remote
         head sha vs the recorded baseline (record.remote_sha, falling
         back to the local refs/main head).
@@ -360,7 +364,7 @@ class HuggingFaceSource(ModelSource):
 
     # -- make hot ---------------------------------------------------------
 
-    def make_hot(self, record: ModelRecord):
+    def make_hot(self, record: ModelRecord) -> None:
         repo_id = record["repo_id"]
         cold = os.path.join(config.HF_HOME_COLD, "hub", repo_dir_name(repo_id))
         hot = os.path.join(config.HF_HOME_HOT, "hub", repo_dir_name(repo_id))
@@ -417,7 +421,7 @@ class HuggingFaceSource(ModelSource):
         record["message"] = ""
         log.info("%s: hot copy complete", repo_id)
 
-    def _fix_shared_blob_links(self, hot_repo_dir: str):
+    def _fix_shared_blob_links(self, hot_repo_dir: str) -> None:
         """After copytree(symlinks=True), symlink targets that resolve OUTSIDE
         the repo dir (the Xet shared-blob-store case, e.g. ../../blobs/73/<hash>
         -> <hot_home>/hub/blobs/73/<hash>) don't exist yet. Copy the matching
@@ -454,7 +458,7 @@ class HuggingFaceSource(ModelSource):
                     shutil.copy2(src, abs_target)
                     log.info("hot cache: copied shared blob from cold: %s", rel)
 
-    def unhot(self, record: ModelRecord):
+    def unhot(self, record: ModelRecord) -> None:
         repo_id = record["repo_id"]
         hot = os.path.join(config.HF_HOME_HOT, "hub", repo_dir_name(repo_id))
         if not os.path.isdir(hot):
@@ -474,7 +478,7 @@ class HuggingFaceSource(ModelSource):
 
     # -- delete -----------------------------------------------------------
 
-    def start_delete(self, record: ModelRecord):
+    def start_delete(self, record: ModelRecord) -> None:
         # R11-BugsL1: a hand-edited state.json can carry repo_id=None (or
         # omit it) — `record["repo_id"]` then fed None into
         # repo_dir_name() -> AttributeError, the delete job settled

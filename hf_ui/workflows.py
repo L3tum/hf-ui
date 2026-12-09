@@ -42,7 +42,7 @@ IMPORT_RETRY_DELAY_SECONDS = 2
 # Job wrappers (run in the ThreadPoolExecutor; never crash the server)
 # ---------------------------------------------------------------------------
 
-def _persist_sizes(record_id: str):
+def _persist_sizes(record_id: str) -> None:
     """H6: persist size_bytes/hot_size_bytes on completion so the 5 s poll
     does not have to re-walk every model directory. A persisted 0 is a
     measured zero (genuinely empty model) and stops future re-walks (F10);
@@ -77,7 +77,7 @@ def _persist_sizes(record_id: str):
         log.exception("%s: size persistence failed", record_id)
 
 
-def _apply_job_changes(record_id: str, before: dict, after: dict):
+def _apply_job_changes(record_id: str, before: dict, after: dict) -> None:
     """Persist only the fields the job changed (Arch M1).
 
     A whole-record upsert written from the job-start snapshot would clobber
@@ -95,7 +95,8 @@ def _apply_job_changes(record_id: str, before: dict, after: dict):
         st.update(record_id, **changed)
 
 
-def _persist_job_success(record_id: str, record: dict, extra: dict | None = None):
+def _persist_job_success(record_id: str, record: dict,
+                         extra: dict | None = None) -> None:
     """Persist the job's terminal state explicitly (F1).
 
     The status/message a job settles to ("done" + cleared message) can be
@@ -116,7 +117,7 @@ def _persist_job_success(record_id: str, record: dict, extra: dict | None = None
     st.update(record_id, **fields)
 
 
-def _settle_error(record_id: str, message: str):
+def _settle_error(record_id: str, message: str) -> None:
     """R8-S1: the shared job error-settle tail (was triplicated across
     job_download/job_make_hot/job_delete, plus job_download's
     hot-resync settle). Writes status="error" + message + error in one
@@ -128,7 +129,7 @@ def _settle_error(record_id: str, message: str):
         st.update(record_id, status="error", message=message, error=message)
 
 
-def job_download(record_id: str, updating: bool = False):
+def job_download(record_id: str, updating: bool = False) -> None:
     st = state_mod.store()
     record = st.get(record_id)
     if not record:
@@ -155,7 +156,7 @@ def job_download(record_id: str, updating: bool = False):
         # store key (record_id), never record["id"]. The source layer
         # no longer touches the state singleton at all (see
         # ModelSource.start_download's contract).
-        def _report_progress(message: str):
+        def _report_progress(message: str) -> None:
             st.update(record_id, message=message)
 
         src.start_download(record, on_progress=_report_progress)
@@ -220,7 +221,7 @@ def job_download(record_id: str, updating: bool = False):
         _persist_sizes(record_id)
 
 
-def job_make_hot(record_id: str):
+def job_make_hot(record_id: str) -> None:
     st = state_mod.store()
     record = st.get(record_id)
     if not record:
@@ -252,7 +253,7 @@ def job_make_hot(record_id: str):
         _persist_sizes(record_id)   # Perf M-1 / Arch M1
 
 
-def job_delete(record_id: str):
+def job_delete(record_id: str) -> None:
     """F10 (review High #2) + R12-BugsL2 (round-12 review Bugs LOW-2):
     an unknown/corrupt `source` value in state is settled OUT instead
     of leaving the record stuck in status="deleting" forever — and
@@ -300,7 +301,7 @@ def job_delete(record_id: str):
     # (see _gc_orphaned_hot_blobs docstring).
 
 
-def job_check_all(force: bool = False):
+def job_check_all(force: bool = False) -> None:
     """F-6: run the all-models update check as a tracked background job
     instead of synchronously in a request thread (no per-model <=30 s remote
     calls blocking the API, no thread-pool pinning).
@@ -341,8 +342,11 @@ def job_check_all(force: bool = False):
         due.append((mid, dict(rec)))
     checked = 0
     if due:
-        # Round-13 (Arch Medium-3): pool width from the ONE shared
-        # budget (was a local literal — same width, a third owner).
+        # Round-13 (Arch Medium-3) + themed review (Arch M1): pool
+        # width from the shared WIDTH constant — this pool is its own
+        # INDEPENDENT limiter (the third one, built at the same width
+        # as _CHECK_SEM and REMOTE_LOOKUP_SEM; worst case ~3×width
+        # concurrent remote calls, each limiter enforcing its own cap).
         with ThreadPoolExecutor(
                 max_workers=config.MAX_CONCURRENT_REMOTE_CALLS,
                 thread_name_prefix="check") as pool:
@@ -357,7 +361,7 @@ def job_check_all(force: bool = False):
              checked, skipped)
 
 
-def job_import_all():
+def job_import_all() -> None:
     """F-6: import-everything runs as a tracked background job —
     never synchronously on the request path — because each Civitai
     item can cost up to ~30 s of remote metadata fetches.

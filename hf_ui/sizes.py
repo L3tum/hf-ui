@@ -25,6 +25,7 @@ Contract notes (carried over from stats.py):
 import logging
 import threading
 import time
+from typing import Any
 
 from . import sources
 from .records import ModelRecord
@@ -59,7 +60,7 @@ discover_cache: dict[tuple, tuple[float, int | str | None]] = {}
 discover_cache_lock = threading.Lock()
 
 
-def ttl_lookup(key: tuple, ttl_seconds: int):
+def ttl_lookup(key: tuple, ttl_seconds: int) -> Any:
     """Value if the entry exists and is younger than `ttl_seconds`, else
     TTL_MISS (round-13 H-2: the miss answer is a sentinel, not None —
     see the TTL_MISS comment above for the bug class this closes)."""

@@ -22,7 +22,7 @@ log = logging.getLogger("hf_ui.reconcile")
 # Startup reconciliation (CRIT-2)
 # ---------------------------------------------------------------------------
 
-def _reconcile_interrupted_jobs():
+def _reconcile_interrupted_jobs() -> None:
     """Mark records stuck in a busy status as `error` after a restart.
 
     status is persisted when a job starts; if the previous process died
@@ -39,7 +39,7 @@ def _reconcile_interrupted_jobs():
                       error="job interrupted by server restart")
 
 
-def _clean_stale_part_files():
+def _clean_stale_part_files() -> None:
     """Remove *.part files (and their .part.meta resume sidecars) left by
     an interrupted Civitai download.
 
@@ -94,7 +94,7 @@ def _clean_stale_part_files():
                 log.info("removed stale partial download: %s", p)
 
 
-def _clean_stale_state_tmp():
+def _clean_stale_state_tmp() -> None:
     """F8: `.state-*.tmp` are the temp files of atomic state writes; they
     only survive a SIGKILL between write and rename. At startup no write
     is in flight, so any leftover is garbage from a dead process."""
@@ -107,7 +107,7 @@ def _clean_stale_state_tmp():
             log.info("removed stale state temp file: %s", tmp)
 
 
-def _gc_orphaned_hot_blobs():
+def _gc_orphaned_hot_blobs() -> None:
     """Arch Minor 1: unhot/delete remove the hot repo dir but leave the
     shared content-addressed blobs under $HF_HOME_HOT/hub/blobs/ — a slow
     disk leak. GC pass: keep every blob still referenced by a symlink

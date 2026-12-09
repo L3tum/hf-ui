@@ -62,7 +62,7 @@ def gguf_root() -> str:
     return os.path.join(config.MODEL_ROOT, "gguf")
 
 
-def _compile_pattern(pattern: str):
+def _compile_pattern(pattern: str) -> re.Pattern[str] | None:
     """Compile one glob pattern against RELATIVE paths.
 
     A pattern containing '/' matches the path relative to the model dir;
@@ -87,7 +87,7 @@ def _compile_pattern(pattern: str):
     return re.compile("^" + regex + "$", re.DOTALL)
 
 
-def _find_first_match(dir_path: str, patterns) -> str | None:
+def _find_first_match(dir_path: str, patterns: tuple[str, ...]) -> str | None:
     """Relative path of the first (sorted) regular non-symlink file under
     `dir_path` matching any pattern, or None.
 

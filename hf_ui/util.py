@@ -91,7 +91,7 @@ def dir_size(path: str) -> int:
 PART_SUFFIXES = (".part", ".part.meta")
 
 
-def part_leftovers(names, recorded) -> list[str]:
+def part_leftovers(names: list[str], recorded: set[str]) -> list[str]:
     """Ponytail S3 (round-13 review): the `.part` leftover-vs-recorded
     rule in ONE place — which of `names` are Civitai download-temp
     leftovers rather than recorded completed files.
@@ -133,7 +133,7 @@ def env_int(name: str, default: int) -> tuple[int | None, str | None]:
         return None, raw
 
 
-def iso_value(v) -> str | None:
+def iso_value(v: datetime | None) -> str | None:
     """S2 (round 7): datetime -> ISO string; None passes through.
     Callers pass huggingface_hub datetimes only (repo_info's created_at
     / last_modified) — the old `str(v)` catch-all branch was unreachable
@@ -143,7 +143,7 @@ def iso_value(v) -> str | None:
     return v.isoformat()
 
 
-def scrub_secrets(s: str, secret_values) -> str:
+def scrub_secrets(s: str, secret_values: tuple[str, ...]) -> str:
     """Replace every truthy secret in `secret_values` with "[REDACTED]".
 
     Arch M3 / Ponytail N3: single owner of the replace loop —
@@ -221,7 +221,7 @@ def public_origin(request: "Request") -> tuple[str, str, int | None]:
     return scheme, host, port
 
 
-def scrub_error(msg) -> str:
+def scrub_error(msg: object) -> str:
     """Replace absolute container paths with $VAR names, then delegate the
     secret replacement to scrub_secrets (Arch M3 / Ponytail N3: the
     secret replace loop now lives in util — one owner). Error text sent to

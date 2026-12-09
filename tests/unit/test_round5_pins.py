@@ -11,8 +11,9 @@ duplicate sanitized names), Tests M4a-M4d (HuggingFace source
 behavior), m3 (_search multi-item exact-top arm), m5 (_api_get
 non-dict JSON), m7 (hf_repo_size non-sha head).
 
-Round-6 pins: R6-Sec-M1 (half-configured auth + H-1 refusal, via the
-real main() env-read path), R6-Lint-2 (HF_UI_PORT set-but-empty /
+Round-6 pins: R6-Sec-M1 (half-configured auth + H-1 refusal, via
+main()'s auth read — Maintainability M10's config.auth_configured()),
+R6-Lint-2 (HF_UI_PORT set-but-empty /
 malformed -> 8080 without crashing).
 """
 import os
@@ -40,11 +41,12 @@ def test_bind_refusal_reason_allow_and_refuse_cases():
     # loopback hosts are always allowed (open mode OK)
     for host in ("127.0.0.1", "localhost", "::1"):
         assert bind_refusal_reason(host, False, False) is None, host
-    # non-loopback in open mode -> refusal reason (a loud string,
-    # mentions the finding id so log greps find it)
+    # non-loopback in open mode -> refusal reason (a loud string; the
+    # round id stays dev-facing in the docstring — assert the
+    # operator-facing content instead)
     reason = bind_refusal_reason("0.0.0.0", False, False)
     assert reason is not None
-    assert "Security H-1" in reason
+    assert "refusing to bind 0.0.0.0" in reason
     # non-loopback is fine when auth is configured ...
     assert bind_refusal_reason("192.168.1.5", True, False) is None
     # ... or when the open bind is explicitly accepted ...
@@ -69,13 +71,14 @@ def test_cli_open_mode_non_loopback_bind_exits_2():
         env=env, capture_output=True, text=True, timeout=60, cwd=repo_root)
     assert proc.returncode == 2, \
         f"Security H-1: expected exit 2, got {proc.returncode}\n{proc.stderr}"
-    assert "Security H-1" in proc.stderr
+    assert "refusing to bind" in proc.stderr
 
 
 # ---------------------------------------------------------------------------
 # R6-Sec-M1: half-configured auth must not lift the H-1 open-bind refusal
-# (continuation of the H-1 CLI section above — pins the real main()
-# env-read path with a recorder uvicorn.run)
+# (continuation of the H-1 CLI section above — pins main()'s auth read
+# (config.auth_configured(), Maintainability M10) with a recorder
+# uvicorn.run)
 # ---------------------------------------------------------------------------
 
 def _main_with_env_and_argv(monkeypatch, env_updates, argv):
@@ -112,9 +115,16 @@ def test_username_only_does_not_lift_open_bind_refusal(monkeypatch,
     OIDC wired in) engages Basic auth only when BOTH HF_UI_USERNAME
     and HF_UI_PASSWORD are set, so a USERNAME-only env serves
     UNAUTHENTICATED on all interfaces, exactly the exposure the H-1
-    refusal exists to prevent. Pins the real env-read path in
-    main() (monkeypatched argv + env + recorder uvicorn.run, which
-    must never be called)."""
+    refusal exists to prevent. Pins config.auth_configured()'s single
+    read semantic (Maintainability M10: import-time constants — main()
+    no longer reads the Basic vars from the process env; the test
+    monkeypatches the constants, the same pattern as the OIDC pins
+    below); monkeypatched argv + env + recorder uvicorn.run, which
+    must never be called."""
+    from hf_ui import config as cfg
+
+    monkeypatch.setattr(cfg, "HF_UI_USERNAME", "admin")
+    monkeypatch.setattr(cfg, "HF_UI_PASSWORD", "")
     code, call = _main_with_env_and_argv(
         monkeypatch,
         {"HF_UI_USERNAME": "admin", "HF_UI_PASSWORD": None,
@@ -122,7 +132,7 @@ def test_username_only_does_not_lift_open_bind_refusal(monkeypatch,
         ["--host", "0.0.0.0"])
     assert code == 2, "USERNAME-only auth must still be refused (exit 2)"
     assert call is None, "uvicorn.run must never be reached"
-    assert "Security H-1" in capsys.readouterr().err
+    assert "refusing to bind" in capsys.readouterr().err
 
 
 def test_password_only_does_not_lift_open_bind_refusal(monkeypatch,
@@ -130,6 +140,10 @@ def test_password_only_does_not_lift_open_bind_refusal(monkeypatch,
     """R6-Sec-M1 (mirror pin): with ONLY HF_UI_PASSWORD set,
     `--host 0.0.0.0` must still refuse — the same half-configured
     state, other var first."""
+    from hf_ui import config as cfg
+
+    monkeypatch.setattr(cfg, "HF_UI_USERNAME", "")
+    monkeypatch.setattr(cfg, "HF_UI_PASSWORD", "hunter2")
     code, call = _main_with_env_and_argv(
         monkeypatch,
         {"HF_UI_USERNAME": None, "HF_UI_PASSWORD": "hunter2",
@@ -137,7 +151,7 @@ def test_password_only_does_not_lift_open_bind_refusal(monkeypatch,
         ["--host", "0.0.0.0"])
     assert code == 2, "PASSWORD-only auth must still be refused (exit 2)"
     assert call is None, "uvicorn.run must never be reached"
-    assert "Security H-1" in capsys.readouterr().err
+    assert "refusing to bind" in capsys.readouterr().err
 
 
 def test_both_auth_vars_set_lets_open_bind_through(monkeypatch):
@@ -145,10 +159,13 @@ def test_both_auth_vars_set_lets_open_bind_through(monkeypatch):
     HF_UI_PASSWORD set, `--host 0.0.0.0` must NOT refuse — the `and`
     semantics match the middleware (both set = auth configured), so
     uvicorn.run IS called."""
+    from hf_ui import config as cfg
+
+    monkeypatch.setattr(cfg, "HF_UI_USERNAME", "admin")
+    monkeypatch.setattr(cfg, "HF_UI_PASSWORD", "hunter2")
     code, call = _main_with_env_and_argv(
         monkeypatch,
-        {"HF_UI_USERNAME": "admin", "HF_UI_PASSWORD": "hunter2",
-         "HF_UI_ALLOW_OPEN_BIND": None},
+        {"HF_UI_ALLOW_OPEN_BIND": None},
         ["--host", "0.0.0.0"])
     assert code is None, "both vars set -> no refusal"
     assert call is not None, "uvicorn.run must be called"
@@ -194,7 +211,7 @@ def test_half_configured_oidc_does_not_lift_refusal(monkeypatch, capsys):
         ["--host", "0.0.0.0"])
     assert code == 2, "OIDC secret missing must still be refused"
     assert call is None, "uvicorn.run must never be reached"
-    assert "Security H-1" in capsys.readouterr().err
+    assert "refusing to bind" in capsys.readouterr().err
 
 
 def test_empty_hf_ui_port_env_falls_back_to_8080(monkeypatch):

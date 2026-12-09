@@ -7,6 +7,7 @@ import os
 import tempfile
 import threading
 import time
+from typing import Any
 
 from .records import KNOWN_STATUSES, ModelRecord
 
@@ -18,7 +19,7 @@ log = logging.getLogger("hf_ui.state")
 
 
 class StateStore:
-    def __init__(self, path: str):
+    def __init__(self, path: str) -> None:
         self.path = path
         self._lock = threading.RLock()
         self._data = {"version": 1, "models": {}}
@@ -30,7 +31,7 @@ class StateStore:
         self._committed_seq = 0   # last snapshot whose file replaced
         self._load()
 
-    def _load(self):
+    def _load(self) -> None:
         # Fresh-read semantics: reset to empty, then overlay file contents.
         self._data = {"version": 1, "models": {}}
         if os.path.exists(self.path):
@@ -235,7 +236,7 @@ class StateStore:
             with contextlib.suppress(OSError):
                 os.unlink(tmp)
 
-    def _save(self):
+    def _save(self) -> None:
         """One immediate durable write of the current state.
 
         CRIT-2 / Arch M-6: temp file + fsync + atomic rename, so a
@@ -284,14 +285,14 @@ class StateStore:
             # inside it) aliased between store and caller.
             return copy.deepcopy(r) if r else None
 
-    def upsert(self, record: ModelRecord):
+    def upsert(self, record: ModelRecord) -> None:
         with self._lock:
             # Arch M7: store a copy — dict(record) aliased the caller's
             # `files` list back INTO the store.
             self._data["models"][record["id"]] = copy.deepcopy(record)
         self._save()
 
-    def update(self, mid: str, **fields) -> ModelRecord | None:
+    def update(self, mid: str, **fields: Any) -> ModelRecord | None:
         """Update fields of one record; writes immediately and returns the
         new record or None.
 
@@ -349,7 +350,7 @@ def store() -> StateStore:
     return _store
 
 
-def new_record(**fields) -> ModelRecord:
+def new_record(**fields: Any) -> ModelRecord:
     """Build a record with all schema fields defaulted."""
     rec = {
         "id": None,

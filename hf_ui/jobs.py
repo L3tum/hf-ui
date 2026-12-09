@@ -16,6 +16,7 @@ import threading
 import traceback
 from collections.abc import Callable
 from concurrent.futures import Future
+from typing import Any
 
 from .util import scrub_error
 
@@ -23,7 +24,7 @@ log = logging.getLogger("hf_ui.jobs")
 
 
 class JobRunner:
-    def __init__(self, max_workers: int = 2):
+    def __init__(self, max_workers: int = 2) -> None:
         self._queue: queue.Queue = queue.Queue()
         self._futures: dict[str, Future] = {}
         self._lock = threading.Lock()
@@ -36,7 +37,7 @@ class JobRunner:
         for t in self._threads:
             t.start()
 
-    def _worker(self):
+    def _worker(self) -> None:
         while True:
             item = self._queue.get()
             if item is None:          # shutdown sentinel
@@ -58,7 +59,7 @@ class JobRunner:
             finally:
                 self._queue.task_done()
 
-    def submit(self, key: str, fn: Callable[..., None], *args, **kwargs) -> bool:
+    def submit(self, key: str, fn: Callable[..., None], *args: Any, **kwargs: Any) -> bool:
         """Run fn in the pool. Returns False (skipped) if a job with the
         same key is still running, or if the runner was shut down
         (the server is exiting; lifespan startup / reset() brings it

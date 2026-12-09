@@ -39,13 +39,17 @@ import logging
 import secrets
 import threading
 import time
+from collections.abc import Callable
 from urllib.parse import urlencode
 
 import anyio
 import jwt
 import requests
+from cryptography.hazmat.primitives.asymmetric.ec import EllipticCurvePublicKey
+from cryptography.hazmat.primitives.asymmetric.rsa import RSAPublicKey
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, RedirectResponse
+from starlette.responses import Response
 
 from . import config
 from .util import public_origin, scrub_error, scrub_secrets
@@ -103,7 +107,7 @@ _oidc_cache_lock = threading.Lock()
 _FAIL = object()
 
 
-def _cache_lookup(key: str, ttl: int):
+def _cache_lookup(key: str, ttl: int) -> tuple[object, bool]:
     """(value, hit) — hit is True iff the entry exists and is younger
     than its TTL. A cached failure (_FAIL) selects its own short
     NEGATIVE_TTL_SECONDS instead of the success `ttl` (discovery.py's
@@ -118,7 +122,7 @@ def _cache_lookup(key: str, ttl: int):
     return None, False
 
 
-def _cache_store(key: str, value) -> None:
+def _cache_store(key: str, value: object) -> None:
     with _oidc_cache_lock:
         _oidc_cache[key] = (time.time(), value)
 
@@ -127,7 +131,7 @@ def _cache_store(key: str, value) -> None:
 # Error scrubbing
 # ---------------------------------------------------------------------------
 
-def _scrub(msg) -> str:
+def _scrub(msg: object) -> str:
     """util.scrub_error + the OIDC client_secret. The secret is
     caller-supplied here (util.scrub_secrets' contract) because
     scrub_error's fixed list is owned by the leaf util module."""
@@ -222,7 +226,7 @@ def fetch_jwks(jwks_uri: str) -> dict:
 # Token verification
 # ---------------------------------------------------------------------------
 
-def _jwk_to_public_key(entry):
+def _jwk_to_public_key(entry: dict) -> RSAPublicKey | EllipticCurvePublicKey:
     """RFC 7517 JWK -> cryptography public key object (RS256 or ES256
     only — the only two algorithms this module verifies).
 
@@ -420,7 +424,7 @@ router = APIRouter(prefix="/api/auth")
 
 
 @router.get("/status")
-def status(request: Request):
+def status(request: Request) -> dict:
     """Auth-status probe: {"mode": "oidc"|"basic"|"open",
     "authenticated": bool, "user": {"sub","name","email"}|null}.
 
@@ -454,7 +458,7 @@ def status(request: Request):
 
 
 @router.get("/login")
-def login(request: Request):
+def login(request: Request) -> Response:
     """Start the authorization-code flow. 400 envelope when OIDC is not
     configured (the UI never links here in that mode, but the endpoint
     must refuse cleanly, not crash). Otherwise: mint + store `state`,
@@ -485,7 +489,7 @@ def login(request: Request):
 
 
 @router.get("/callback")
-def callback(request: Request):
+def callback(request: Request) -> Response:
     """End of the flow: validate `state` (unknown/expired -> 400
     envelope), exchange the code at the token endpoint (POST with
     grant_type/code/client_id/client_secret/redirect_uri), verify the
@@ -564,7 +568,7 @@ def callback(request: Request):
 
 
 @router.post("/logout")
-def logout(request: Request):
+def logout(request: Request) -> JSONResponse:
     """Delete the session cookie (same attributes, Max-Age=0) and return
     {"ok": true}. NO AUTH required, deliberately: logging out a session
     that is already invalid is harmless (the cookie simply does not
@@ -637,7 +641,7 @@ def is_authenticated(request: Request) -> bool:
                 and _basic_header_ok(request))
 
 
-async def auth_middleware(request, call_next):
+async def auth_middleware(request: Request, call_next: Callable) -> Response:
     """The complete auth gate (registered in server.py in the slot the
     old _auth_middleware used to occupy; last-registered = outermost
     order is pinned by tests/unit/test_round13_pins.py).

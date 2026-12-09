@@ -39,6 +39,7 @@ from .sources.huggingface import (
     hf_repo_dir_on_disk,
     hf_repo_size,
 )
+from .state import StateStore
 from .util import dir_size, scrub_error
 
 log = logging.getLogger("hf_ui.discovery")
@@ -168,7 +169,7 @@ def find_civitai_twin(models: dict, civitai_model_id: int) -> dict | None:
     return None
 
 
-def settle_imported(st, rec: ModelRecord, log_label: str) -> dict:
+def settle_imported(st: StateStore, rec: ModelRecord, log_label: str) -> dict:
     """Tail of import_discovered's HF + Civitai branches (nit: the
     size-set + upsert + log + return block was duplicated verbatim).
     `log_label` renders as "imported discovered <log_label>" — the
@@ -215,7 +216,7 @@ def _refuse(reason: str, status_code: int) -> tuple[None, ImportRefusal]:
     return None, ImportRefusal(reason, status_code)
 
 
-def import_one(st, source: str, *, repo_id: str | None = None,
+def import_one(st: StateStore, source: str, *, repo_id: str | None = None,
                model_dir: str | None = None) -> tuple[dict | None,
                                                      ImportRefusal | None]:
     """Import (track) ONE unmanaged on-disk model without downloading;

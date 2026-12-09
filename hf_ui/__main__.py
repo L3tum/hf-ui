@@ -38,7 +38,7 @@ def bind_refusal_reason(host: str, auth_configured: bool,
     the open bind is explicitly accepted."""
     if host in _LOOPBACK_HOSTS or auth_configured or allow_open:
         return None
-    return (f"Security H-1: refusing to bind {host}: hf-ui has no "
+    return (f"refusing to bind {host}: hf-ui has no "
             "authentication configured (neither HTTP Basic auth "
             "HF_UI_USERNAME/HF_UI_PASSWORD nor OIDC login "
             "HF_UI_OIDC_ISSUER/HF_UI_OIDC_CLIENT_ID/HF_UI_OIDC_CLIENT_SECRET "
@@ -56,7 +56,7 @@ def _port_default() -> int:
     update_checks._check_interval_seconds)."""
     value, raw = env_int("HF_UI_PORT", 8080)
     if raw is not None:
-        print(f"R6-Lint-2: HF_UI_PORT={raw!r} is not an integer; "
+        print(f"HF_UI_PORT={raw!r} is not an integer; "
               "using the default (8080)", file=sys.stderr)
         return 8080
     return value
@@ -71,8 +71,11 @@ def main() -> None:
                         help="port (default HF_UI_PORT env or 8080)")
     args = parser.parse_args()
 
-    # Security H-1: env read at call time so tests / wrappers can set
-    # it after process start.
+    # Maintainability M10 (themed review): the "is auth configured?"
+    # question now comes from config.auth_configured() — the single
+    # read semantic (config-module constants captured at import time,
+    # the same values the server gate and the auth middleware see);
+    # the CLI no longer reads the Basic vars from the process env.
     # R6-Sec-M1: Basic auth needs BOTH vars set (the auth gate engages
     # Basic only when both are set, so a half-configured env — e.g.
     # USERNAME only — is open mode and must not pass the non-loopback
@@ -80,9 +83,7 @@ def main() -> None:
     # HF_UI_OIDC_* vars set (config.oidc_configured() reads the
     # module constants captured at import, matching the real process
     # env the server sees).
-    basic_configured = bool(os.environ.get("HF_UI_USERNAME")
-                            and os.environ.get("HF_UI_PASSWORD"))
-    auth_configured = basic_configured or config.oidc_configured()
+    auth_configured = config.auth_configured()
     allow_open = os.environ.get("HF_UI_ALLOW_OPEN_BIND") == "1"
     reason = bind_refusal_reason(args.host, auth_configured, allow_open)
     if reason is not None:

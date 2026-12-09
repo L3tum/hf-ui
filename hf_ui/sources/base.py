@@ -19,7 +19,7 @@ from ..records import ModelRecord
 REMOTE_LOOKUP_SEM = threading.Semaphore(config.MAX_CONCURRENT_REMOTE_CALLS)
 
 
-def _is_strictly_inside(path: str, base_dirs) -> bool:
+def _is_strictly_inside(path: str, base_dirs: tuple[str, ...]) -> bool:
     """True when `path` (resolved) is STRICTLY inside one of `base_dirs`
     — never a base itself. Shared by is_safe_model_path() (this module)
     and civitai._is_safe_civitai_dir() (Ponytail S2: the two containment
@@ -142,7 +142,7 @@ class ModelSource:
 class CandidatesError(Exception):
     """Civitai search returned multiple plausible models."""
 
-    def __init__(self, candidates):
+    def __init__(self, candidates: list[dict]) -> None:
         self.candidates = candidates
         super().__init__(f"{len(candidates)} candidate models")
 

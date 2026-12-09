@@ -59,16 +59,39 @@ def oidc_configured() -> bool:
     return bool(HF_UI_OIDC_ISSUER and HF_UI_OIDC_CLIENT_ID
                 and HF_UI_OIDC_CLIENT_SECRET)
 
+
+def auth_configured() -> bool:
+    """Whether EITHER auth mechanism is fully configured — the single
+    read point for "is auth on?" (themed review, Maintainability M10:
+    the condition used to be duplicated across __main__ / server /
+    oidc with two different read semantics).
+
+    Read semantics: config-module constants (env captured at import
+    time) — the same values the server gate and the auth middleware
+    see. All-or-nothing per mechanism: Basic needs BOTH HF_UI_USERNAME
+    and HF_UI_PASSWORD set; OIDC needs ALL THREE HF_UI_OIDC_* vars
+    (oidc_configured()). A half-configured state of either kind counts
+    as NOT configured. In production the import-time constants equal
+    the process env; tests monkeypatch the constants (not the process
+    env) to change the answer — the same pattern the OIDC pins in
+    tests/unit/test_round5_pins.py already use."""
+    return bool(HF_UI_USERNAME and HF_UI_PASSWORD) or oidc_configured()
+
+
 STATE_FILE = _env("STATE_FILE", os.path.join(MODEL_ROOT, ".hf-ui", "state.json"))
 
 CIVITAI_DIR_COLD = os.path.join(MODEL_ROOT, "civitai")
 CIVITAI_DIR_HOT = os.path.join(HOT_MODEL_ROOT, "civitai")
 
-# Arch Medium-3 (round-13 review): the ONE concurrency budget for
-# synchronous remote-call paths — check_one's semaphore (server.py),
-# the add/import remote-lookup semaphore (server.py), and the check-all
-# nested pool (workflows.py) all use this width. Deliberately NOT an env
-# var: the width is a documented accepted-risk decision
+# Arch Medium-3 (round-13 review) + themed review (Arch M1): one shared
+# WIDTH constant, THREE independent limiters — check_one's semaphore
+# (_CHECK_SEM in server.py), the add/import remote-lookup semaphore
+# (REMOTE_LOOKUP_SEM in sources/base.py, also acquired by
+# discovery.import_one), and the check-all nested pool
+# (workflows.job_check_all) are each built at this width (worst case
+# ~3×width concurrent remote calls; each limiter enforces its own cap
+# independently). Deliberately NOT an env var: the width is a
+# documented accepted-risk decision
 # (docs/SECURITY.md "Synchronous update-check cap"), not a knob.
 MAX_CONCURRENT_REMOTE_CALLS = 4
 

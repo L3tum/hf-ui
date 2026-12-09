@@ -116,7 +116,7 @@ def version_meta_stamps(model: dict, version: dict) -> dict:
 
 
 def _stream_to(url: str, dest: str, expected_sha256: str | None = None,
-               identity: str | None = None):
+               identity: str | None = None) -> None:
     """Stream GET url -> dest (written to dest.part first, then os.replace).
 
     HP-1: on any failure the RuntimeError carries a redacted message and
@@ -192,7 +192,7 @@ def _stream_to(url: str, dest: str, expected_sha256: str | None = None,
             json.dump({"identity": identity,
                        "sha256": expected_sha256}, f)
 
-    def _fail(e: Exception):
+    def _fail(e: Exception) -> None:
         # Keep tmp + meta so a retry can Range-resume. (The F3-era
         # "unlink on failure" is superseded by Resume; startup
         # reconciliation still cleans stale .part at boot.)
@@ -343,7 +343,7 @@ def _is_safe_civitai_dir(path: str) -> bool:
         path, (config.CIVITAI_DIR_COLD, config.CIVITAI_DIR_HOT))
 
 
-def _prune_stale_files(dest_dir: str, expected_names: set[str]):
+def _prune_stale_files(dest_dir: str, expected_names: set[str]) -> None:
     """F5: after a successful (re-)download, delete regular files left
     over from an OLDER version whose file names changed — otherwise they
     inflate record size_bytes and ride into the next make_hot copytree.
@@ -385,12 +385,12 @@ def _prune_stale_files(dest_dir: str, expected_names: set[str]):
 
 
 class CivitaiSource(ModelSource):
-    def __init__(self, base_host: str):
+    def __init__(self, base_host: str) -> None:
         self.base_host = base_host.rstrip("/")
 
     # -- API helpers -------------------------------------------------------
 
-    def _api_get(self, path: str, params=None):
+    def _api_get(self, path: str, params: dict | None = None) -> dict:
         """GET `path` on the Civitai API; returns parsed JSON (dict).
 
         Arch Minor 3 / Tests M5: transport/HTTP failures surface as
@@ -508,7 +508,7 @@ class CivitaiSource(ModelSource):
 
     # -- update check (Bugs HIGH-2) -----------------------------------------
 
-    def check_for_updates(self, record: ModelRecord):
+    def check_for_updates(self, record: ModelRecord) -> None:
         """Bugs HIGH-2: real Civitai new-release detection.
 
         The dead predecessor (stats._check_civitai) re-fetched ONLY the
@@ -679,8 +679,8 @@ class CivitaiSource(ModelSource):
             if (host not in allowed_hosts
                     and not any(host.endswith("." + base)
                                 for base in allowed_hosts)):
-                log.warning("Security M-2: download host %r not in "
-                            "allowlist; falling back to %s", host, default_url)
+                log.warning("download host %r not in allowlist; "
+                            "falling back to %s", host, default_url)
                 candidate = default_url
             # R6-Sec-L1: the host allowlist above does not cover the PORT —
             # https://civitai.com:8443/... passes the hostname check and the
@@ -689,7 +689,7 @@ class CivitaiSource(ModelSource):
             # (None = default port, 443 = explicit default: both allowed).
             port = urlparse(candidate).port
             if port not in (None, 443):
-                log.warning("R6-Sec-L1: download port %d not allowed; "
+                log.warning("download port %d not allowed; "
                             "falling back to %s", port, default_url)
                 candidate = default_url
             url = candidate
@@ -735,7 +735,7 @@ class CivitaiSource(ModelSource):
 
     # -- make hot / delete ------------------------------------------------------
 
-    def make_hot(self, record: ModelRecord):
+    def make_hot(self, record: ModelRecord) -> None:
         cold = self._assert_safe(self._cold_dir(record))
         hot = self._assert_safe(self._hot_dir(record))
         if not os.path.isdir(cold):
@@ -762,7 +762,7 @@ class CivitaiSource(ModelSource):
                 f"(only *.part leftovers from a failed download): {cold}")
         os.makedirs(os.path.dirname(hot), exist_ok=True)
 
-        def _ignore_unrecorded_part_junk(_dir, names):
+        def _ignore_unrecorded_part_junk(_dir: str, names: list[str]) -> list[str]:
             # R11-BugsL2: copytree ignore callable (ignore(dir, names)
             # -> list) — skip exactly the util.part_leftovers(names,
             # recorded) set (ignore_patterns("*.part") used to exclude
@@ -786,14 +786,14 @@ class CivitaiSource(ModelSource):
         record["status"] = "done"
         record["message"] = ""
 
-    def unhot(self, record: ModelRecord):
+    def unhot(self, record: ModelRecord) -> None:
         hot = self._assert_safe(self._hot_dir(record))
         if os.path.isdir(hot):
             shutil.rmtree(hot)
         record["hot"] = False
         record["hot_size_bytes"] = 0
 
-    def start_delete(self, record: ModelRecord):
+    def start_delete(self, record: ModelRecord) -> None:
         for path in (self._cold_dir(record), self._hot_dir(record)):
             path = self._assert_safe(path)
             if os.path.isdir(path):

@@ -3,13 +3,17 @@ import logging
 import os
 import threading
 import traceback
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
+from typing import Any
 from urllib.parse import urlsplit
 
 from fastapi import FastAPI, HTTPException
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
+from starlette.requests import Request
+from starlette.responses import Response
 
 from . import config, discovery, gguf, jobs, oidc
 from . import state as state_mod
@@ -38,7 +42,7 @@ class _LogInjectionFilter(logging.Filter):
     'ERROR:' line in the docker logs is trivial otherwise. Escape newlines
     in the rendered message (only when present, so the common path is free)."""
 
-    def filter(self, record):
+    def filter(self, record: logging.LogRecord) -> bool:
         msg = record.getMessage()
         if "\n" in msg or "\r" in msg:
             record.msg = msg.replace("\r", "\\r").replace("\n", "\\n")
@@ -62,9 +66,12 @@ ERR_RESPONSE_MAX = 300  # HTTP 400 response `error` fields
 # THE REQUEST PATH; N parallel check-one calls would pin all ~40 anyio
 # worker threads. Bound the in-flight synchronous checks (same width as
 # the check-all nested pool below) and refuse with 429 past the cap.
-# Round-13 (Arch Medium-3): the width comes from the ONE shared budget
-# config.MAX_CONCURRENT_REMOTE_CALLS (was two local literals + a third
-# literal in workflows.py's check-all pool — same width, three owners).
+# Round-13 (Arch Medium-3) + themed review (Arch M1): the width comes
+# from the shared WIDTH constant config.MAX_CONCURRENT_REMOTE_CALLS —
+# THREE independent limiters (this _CHECK_SEM, the add/import
+# REMOTE_LOOKUP_SEM in sources/base.py, and workflows.job_check_all's
+# nested pool) are each built at that width (worst case ~3×width
+# concurrent remote calls; each limiter enforces its own cap).
 _MAX_CONCURRENT_CHECKS = config.MAX_CONCURRENT_REMOTE_CALLS
 _CHECK_SEM = threading.Semaphore(_MAX_CONCURRENT_CHECKS)
 
@@ -76,7 +83,10 @@ _CHECK_SEM = threading.Semaphore(_MAX_CONCURRENT_CHECKS)
 # otherwise starve polling and every other route by pinning all ~40
 # anyio worker threads. Same non-blocking acquire + 429 treatment as
 # _CHECK_SEM. (HF paths make no remote calls and stay unbounded.)
-# Round-13 (Arch Medium-3): same shared budget as _CHECK_SEM.
+# Round-13 (Arch Medium-3) + themed review (Arch M1): same WIDTH
+# constant as _CHECK_SEM, but an INDEPENDENT limiter — REMOTE_LOOKUP_SEM
+# enforces its own cap/429 posture separately from _CHECK_SEM (three
+# independent limiters, each built at that width).
 _MAX_CONCURRENT_REMOTE_LOOKUPS = config.MAX_CONCURRENT_REMOTE_CALLS
 # The shared remote-lookup budget is sources.base.REMOTE_LOOKUP_SEM
 # (imported above into this module's namespace); discovery.import_one()
@@ -87,8 +97,7 @@ _MAX_CONCURRENT_REMOTE_LOOKUPS = config.MAX_CONCURRENT_REMOTE_CALLS
 # configured: Basic auth needs BOTH HF_UI_USERNAME and HF_UI_PASSWORD
 # set, OIDC login needs ALL THREE HF_UI_OIDC_* vars (config.
 # oidc_configured()); a half-configured env of either kind is OFF.
-if not (config.HF_UI_USERNAME and config.HF_UI_PASSWORD) \
-        and not config.oidc_configured():
+if not config.auth_configured():
     log.warning(
         "hf-ui is running WITHOUT authentication. Set HF_UI_USERNAME and "
         "HF_UI_PASSWORD (HTTP Basic auth) or HF_UI_OIDC_ISSUER / "
@@ -112,7 +121,7 @@ if config.oidc_configured() \
 
 
 @asynccontextmanager
-async def _lifespan(_app):
+async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
     # Arch Major 2: the four startup passes now live in reconcile.py
     # (same order, one entry point).
     run_startup_reconciliation()
@@ -147,7 +156,7 @@ runner = jobs.JobRunner(max_workers=2)
 
 
 @app.exception_handler(HTTPException)
-def _http_exception_handler(request, exc):
+def _http_exception_handler(request: Request, exc: HTTPException) -> JSONResponse:
     """Arch M5: single error envelope {"error": ...} for every HTTPException
     (FastAPI's default renders {"detail"}); app-returned JSONResponses
     already use {"error"}."""
@@ -156,7 +165,8 @@ def _http_exception_handler(request, exc):
 
 
 @app.exception_handler(RequestValidationError)
-def _request_validation_exception_handler(request, exc):
+def _request_validation_exception_handler(
+        request: Request, exc: RequestValidationError) -> JSONResponse:
     """R12-TestsM3 (round-12 review, Tests Major-3): a NON-OBJECT JSON
     body (e.g. POST /api/models with [1,2,3]) fails pydantic's model
     validation and used to fall through to FastAPI's DEFAULT 422
@@ -194,7 +204,8 @@ def _request_validation_exception_handler(request, exc):
 
 
 @app.exception_handler(Exception)
-def _unhandled_exception_handler(request, exc):
+def _unhandled_exception_handler(
+        request: Request, exc: Exception) -> JSONResponse:
     """Round-7 Arch m-1: an unhandled (non-HTTPException) error used to fall
     through to Starlette's plain-text 'Internal Server Error' response, which
     broke the single {"error": ...} envelope. The real traceback goes to the
@@ -224,7 +235,7 @@ MAX_BODY_BYTES = 1024 * 1024   # L-NEW-6: every legitimate body is tiny JSON
 
 
 @app.middleware("http")
-async def _body_size_middleware(request, call_next):
+async def _body_size_middleware(request: Request, call_next: Callable) -> Response:
     """L-NEW-6: FastAPI has no built-in request-body size limit. A
     credential-less (open-mode) client could otherwise pin an anyio
     worker by uploading a multi-GB body — amplifying the accepted DoS
@@ -269,7 +280,8 @@ app.middleware("http")(oidc.auth_middleware)
 
 
 @app.middleware("http")
-async def _csrf_origin_middleware(request, call_next):
+async def _csrf_origin_middleware(
+        request: Request, call_next: Callable) -> Response:
     """R8-SecF1 (CSRF): a malicious web page can fire CORS-'simple'
     body-less POSTs at the mutating routes (/hot, /unhot, /update,
     check-one, check-all) with NO preflight — in open mode that is a
@@ -386,7 +398,7 @@ def _record_or_404(mid: str) -> dict:
     return rec
 
 
-def _queue_model_job(mid: str, job, *args) -> JSONResponse:
+def _queue_model_job(mid: str, job: Callable[..., None], *args: Any) -> JSONResponse:
     """Busy-guard + submit pattern shared by the delete / make-hot / update
     routes (Ponytail S1: the guard + submit block was repeated three
     times verbatim).
@@ -442,7 +454,7 @@ def _enrich(record: ModelRecord) -> ModelRecord:
 
 
 @app.get("/")
-def index():
+def index() -> FileResponse:
     # The OIDC-mode unauthenticated-browser 302 to /api/auth/login is
     # issued by oidc.auth_middleware ITSELF (single owner of the gate —
     # themed review: the gate already ran the verification, so this
@@ -471,7 +483,7 @@ def index():
 
 
 @app.get("/api/health")
-def health():
+def health() -> dict:
     return {"ok": True}
 
 
@@ -503,7 +515,7 @@ class AddModelRequest(BaseModel):
 
 
 @app.post("/api/models", status_code=202)
-def add_model(req: AddModelRequest):
+def add_model(req: AddModelRequest) -> Response:
     # R11-PonytailD4-API: the torrent special-case ('planned, not yet
     # implemented') is gone — source="torrent" is not a registered
     # source id, so it falls into the generic unknown-source 400 below
@@ -673,7 +685,7 @@ def add_model(req: AddModelRequest):
 
 
 @app.post("/api/normalize-gguf")
-def normalize_gguf():
+def normalize_gguf() -> dict:
     """Round-14 review (script parity): create the stable-name symlinks
     (model.gguf / mmproj.gguf / draft.gguf) in every directory under
     $MODEL_ROOT/gguf — the old download script's link_gguf_subfolders.
@@ -688,7 +700,7 @@ def normalize_gguf():
 
 
 @app.get("/api/models")
-def list_models():
+def list_models() -> dict:
     st = state_mod.store()
     models = []
     # Perf H1: st.models() does a full copy.deepcopy of every record on
@@ -707,7 +719,7 @@ def list_models():
 
 
 @app.get("/api/models/{mid}")
-def get_model(mid: str):
+def get_model(mid: str) -> ModelRecord:
     return _enrich(_record_or_404(mid))
 
 
@@ -719,7 +731,7 @@ class SetNoteRequest(BaseModel):
 
 
 @app.put("/api/models/{mid}/note")
-def set_note(mid: str, req: SetNoteRequest):
+def set_note(mid: str, req: SetNoteRequest) -> dict:
     """Set or clear the user's free-form note on a record.
 
     No busy guard on purpose (documented exception to the busy-guard
@@ -734,7 +746,7 @@ def set_note(mid: str, req: SetNoteRequest):
 
 
 @app.post("/api/models/{mid}/hot", status_code=202)
-def make_hot(mid: str):
+def make_hot(mid: str) -> Response:
     rec = _record_or_404(mid)
     # Perf M3: idempotency — an already-hot record must not re-copy the
     # entire model to the hot cache (O(model size) I/O) on a duplicate
@@ -769,7 +781,7 @@ def make_hot(mid: str):
 
 
 @app.post("/api/models/{mid}/unhot")
-def unhot(mid: str):
+def unhot(mid: str) -> Response:
     rec = _record_or_404(mid)
     if rec.get("status") in BUSY_STATUSES:
         return JSONResponse(status_code=409,
@@ -805,17 +817,17 @@ def unhot(mid: str):
 
 
 @app.post("/api/models/{mid}/update", status_code=202)
-def update_model(mid: str):
+def update_model(mid: str) -> JSONResponse:
     return _queue_model_job(mid, job_download, mid, True)
 
 
 @app.delete("/api/models/{mid}", status_code=202)
-def delete_model(mid: str):
+def delete_model(mid: str) -> JSONResponse:
     return _queue_model_job(mid, job_delete, mid)
 
 
 @app.post("/api/models/{mid}/check-updates")
-def check_one(mid: str):
+def check_one(mid: str) -> Response:
     """One-model update check.
 
     Deliberately synchronous (documented exception): a single bounded
@@ -850,7 +862,7 @@ class CheckAllBody(BaseModel):
 
 
 @app.post("/api/models/check-updates", status_code=202)
-def check_all(body: CheckAllBody):
+def check_all(body: CheckAllBody) -> Response:
     """F-6: the all-models check runs as a tracked background job, not
     synchronously in a request thread.
 
@@ -881,7 +893,7 @@ class ImportRequest(BaseModel):
 
 
 @app.post("/api/discovered/import")
-def import_discovered(req: ImportRequest):
+def import_discovered(req: ImportRequest) -> Response:
     """Track an existing on-disk model without downloading.
 
     Thin HTTP layer over ``discovery.import_one()`` — the per-model
@@ -925,7 +937,7 @@ def import_discovered(req: ImportRequest):
 
 
 @app.post("/api/discovered/import-all", status_code=202)
-def import_all_discovered():
+def import_all_discovered() -> Response:
     """Import EVERY unmanaged on-disk model as one tracked background
     job (F-6: multi-model operations run as tracked background jobs,
     not synchronously on the request path — a Civitai import can cost
