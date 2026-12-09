@@ -23,7 +23,11 @@ def _check_interval_seconds() -> int:
     """F7: a set-but-empty `HF_UI_CHECK_INTERVAL` (classic compose footgun:
     `HF_UI_CHECK_INTERVAL:` in an env block) used to crash the app at
     import time (`int('')` -> ValueError); malformed values log and fall
-    back to the default instead.
+    back to the default instead. F-C (themed project-wide review): a
+    parsed value <= 0 would otherwise silently disable the throttle
+    (`now - ts < CHECK_INTERVAL_SECONDS` is never true -> every record
+    due on EVERY check-all run -> unbounded remote-call fan-out), so it
+    is treated as malformed the same way: warn + default.
 
     Ponytail N2: the os.environ read is deliberate and call-time (not a
     config.py constant) so tests can monkeypatch the env — every other
@@ -36,6 +40,12 @@ def _check_interval_seconds() -> int:
     if raw is not None:
         log.warning("HF_UI_CHECK_INTERVAL=%r is not an integer; "
                     "using the default (6 h)", raw)
+        return _DEFAULT_CHECK_INTERVAL_SECONDS
+    if value <= 0:
+        # F-C (themed project-wide review): <= 0 would make the
+        # CHECK_INTERVAL_SECONDS throttle pass on every check-all.
+        log.warning("HF_UI_CHECK_INTERVAL=%r must be positive; "
+                    "using the default (6 h)", value)
         return _DEFAULT_CHECK_INTERVAL_SECONDS
     return value
 

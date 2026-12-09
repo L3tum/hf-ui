@@ -13,6 +13,7 @@ import os
 from . import config
 from . import state as state_mod
 from .records import BUSY_STATUSES
+from .sources.civitai import model_dirname
 from .util import part_leftovers
 
 log = logging.getLogger("hf_ui.reconcile")
@@ -53,28 +54,41 @@ def _clean_stale_part_files() -> None:
     _prune_stale_files — a remote file LEGITIMATELY named *.part (e.g.
     weights.bin.part, which _sanitize_filename allows) is a COMPLETED
     file recorded in some record's files[]; the startup sweep must not
-    unlink it. The recorded-file-name set is keyed by civitai dir:
-    a .part file whose basename appears in its own civitai dir's
-    recorded set is skipped entirely (no unlink of the file AND no
-    unlink of P + '.meta' — sidecars belong to temp files only; a
-    completed file named x.part has no resume sidecar). A genuine
-    temp file (X.part whose FINAL file would be X) is never in the
-    recorded set, so it and its sidecar are still deleted as before
-    (weights.bin.part is recorded, but weights.bin.part.part — the
-    temp file of a download of a file NAMED weights.bin.part — is
-    not, and is swept).
+    unlink it. The recorded-file-name set is keyed by the SAME on-disk
+    dir the download path resolves to — model_dirname(): the
+    record's civitai_dir when present, else the
+    {civitai_model_id}-{slugify(name)} fallback (F-A (themed
+    project-wide review): keying ONLY on civitai_dir left records
+    lacking that field — legacy or hand-edited state.json — out of
+    the index entirely, so their completed file legitimately named
+    *.part in the fallback dir was unlinked at every boot, silently).
+    A .part file whose basename appears in its own dir's recorded set
+    is skipped entirely (no unlink of the file AND no unlink of P +
+    '.meta' — sidecars belong to temp files only; a completed file
+    named x.part has no resume sidecar). A genuine temp file (X.part
+    whose FINAL file would be X) is never in the recorded set, so it
+    and its sidecar are still deleted as before (weights.bin.part is
+    recorded, but weights.bin.part.part — the temp file of a download
+    of a file NAMED weights.bin.part — is not, and is swept).
     """
     if not os.path.isdir(config.CIVITAI_DIR_COLD):
         return
-    # R11-BugsL2: per-civitai-dir set of recorded (completed) file
-    # names, from every record that has both a civitai_dir and a files
-    # list (a hand-edited state.json can hold anything else — skip it).
+    # R11-BugsL2 / F-A (themed project-wide review): per-on-disk-dir
+    # set of recorded (completed) file names — keyed by model_dirname()
+    # (civitai_dir when present, else the
+    # {civitai_model_id}-{slugify(name)} fallback the download path
+    # resolves to), from every record that CAN have a Civitai on-disk
+    # dir (civitai_dir or civitai_model_id — a plain HF record must
+    # not pollute the index with a bogus "None-<slug>" key) and a
+    # files list (a hand-edited state.json can hold anything else —
+    # skip it).
     recorded_by_dir: dict[str, set[str]] = {}
     for rec in state_mod.store().models().values():
-        civ_dir = rec.get("civitai_dir")
+        if not (rec.get("civitai_dir") or rec.get("civitai_model_id")):
+            continue
         files = rec.get("files")
-        if civ_dir and isinstance(files, list):
-            recorded_by_dir.setdefault(civ_dir, set()).update(
+        if isinstance(files, list):
+            recorded_by_dir.setdefault(model_dirname(rec), set()).update(
                 f.get("name") for f in files if isinstance(f, dict))
     for part in glob.glob(os.path.join(config.CIVITAI_DIR_COLD, "*", "*.part")):
         # The glob is <COLD>/<civitai-dir>/<name>.part — the civitai dir

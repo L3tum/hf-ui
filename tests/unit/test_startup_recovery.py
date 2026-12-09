@@ -73,6 +73,72 @@ def test_clean_stale_part_files_removes_parts_and_meta():
     assert os.path.isfile(good), "complete files must survive startup cleanup"
 
 
+def test_startup_sweep_keeps_recorded_part_in_fallback_dir():
+    """F-A (themed project-wide review): a record WITHOUT civitai_dir
+    (legacy / hand-edited state.json) resolves its on-disk dir to the
+    {civitai_model_id}-{slugify(name)} FALLBACK the download path uses
+    (model_dirname). Its completed file legitimately named *.part must
+    SURVIVE startup reconciliation — pre-fix such records contributed
+    no index key, so the file was unlinked at every boot (silent data
+    loss). Regression pin: this file MUST exist after the full
+    startup pass."""
+    st = state_mod.store()
+    st.upsert(state_mod.new_record(
+        id="civitai-99-fallback-dir-model", source="civitai.com",
+        name="Fallback Dir Model", civitai_model_id=99,
+        status="done",
+        files=[{"name": "weights.bin.part", "api_name": "weights.bin.part",
+                "size_bytes": 10, "sha256": None}]))
+    # slugify("Fallback Dir Model") == "fallback-dir-model" -> the
+    # download path writes into <COLD>/99-fallback-dir-model/.
+    model_dir = os.path.join(config.CIVITAI_DIR_COLD,
+                             "99-fallback-dir-model")
+    os.makedirs(model_dir, exist_ok=True)
+    completed = os.path.join(model_dir, "weights.bin.part")
+    with open(completed, "wb") as f:
+        f.write(b"x" * 10)
+
+    reconcile.run_startup_reconciliation()
+
+    assert os.path.isfile(completed), \
+        "a recorded completed file named *.part in the record's fallback " \
+        "dir must survive startup reconciliation"
+
+
+def test_startup_sweep_still_sweeps_unrecorded_part_in_fallback_dir():
+    """F-A (themed project-wide review): same fallback-dir record, but
+    the .part file is NOT in the record's files[] — a genuine
+    download-temp leftover (+ its .part.meta resume sidecar). It must
+    STILL be swept: protection is keyed per recorded file name, not per
+    dir (no over-protection of everything in a fallback dir)."""
+    st = state_mod.store()
+    st.upsert(state_mod.new_record(
+        id="civitai-99-fallback-dir-model", source="civitai.com",
+        name="Fallback Dir Model", civitai_model_id=99,
+        status="done",
+        files=[{"name": "weights.bin.part", "api_name": "weights.bin.part",
+                "size_bytes": 10, "sha256": None}]))
+    model_dir = os.path.join(config.CIVITAI_DIR_COLD,
+                             "99-fallback-dir-model")
+    os.makedirs(model_dir, exist_ok=True)
+    recorded = os.path.join(model_dir, "weights.bin.part")
+    temp = os.path.join(model_dir, "other.bin.part")
+    sidecar = temp + ".meta"
+    for p in (recorded, temp, sidecar):
+        with open(p, "wb") as f:
+            f.write(b"x" * 8)
+
+    reconcile.run_startup_reconciliation()
+
+    assert os.path.isfile(recorded), \
+        "the recorded completed file named *.part must survive"
+    assert not os.path.exists(temp), \
+        "an UNRECORDED .part in the same fallback dir is still a " \
+        "temp-file leftover and must be swept"
+    assert not os.path.exists(sidecar), \
+        "the unrecorded temp file's resume sidecar must be swept too"
+
+
 def test_clean_stale_state_tmp_removes_leaked_temp_files():
     """F8: `.state-*.tmp` only survive a SIGKILL between write and rename;
     startup must sweep them from the state dir."""

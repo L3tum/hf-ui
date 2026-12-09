@@ -258,7 +258,9 @@ def test_dir_size_ignores_unreadable_members(tmp_path):
 def test_check_interval_empty_env_uses_default(monkeypatch):
     """F7 regression: set-but-empty `HF_UI_CHECK_INTERVAL` (classic
     compose footgun) used to crash at import; malformed values log +
-    fall back instead."""
+    fall back instead. F-C (themed project-wide review): parsed values
+    <= 0 (would disable the check-all throttle entirely) are malformed
+    too and fall back to the default."""
     # Round-13 (H-3): the interval logic moved to update_checks.py.
     import hf_ui.update_checks as s
 
@@ -267,6 +269,11 @@ def test_check_interval_empty_env_uses_default(monkeypatch):
     monkeypatch.setenv("HF_UI_CHECK_INTERVAL", "   ")
     assert s._check_interval_seconds() == 6 * 3600
     monkeypatch.setenv("HF_UI_CHECK_INTERVAL", "not-a-number")
+    assert s._check_interval_seconds() == 6 * 3600
+    # F-C arms: 0 / negative used to pass through unchanged (throttle off).
+    monkeypatch.setenv("HF_UI_CHECK_INTERVAL", "0")
+    assert s._check_interval_seconds() == 6 * 3600
+    monkeypatch.setenv("HF_UI_CHECK_INTERVAL", "-5")
     assert s._check_interval_seconds() == 6 * 3600
     monkeypatch.setenv("HF_UI_CHECK_INTERVAL", "123")
     assert s._check_interval_seconds() == 123
