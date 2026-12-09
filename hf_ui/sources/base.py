@@ -122,7 +122,12 @@ class ModelSource(ABC):
         pass
 
     @abstractmethod
-    def make_hot(self, record: ModelRecord) -> None:
+    def make_hot(self, record: ModelRecord,
+                 on_progress: Callable[[str], None] | None = None) -> None:
+        # `on_progress` (same sink protocol as start_download): optional
+        # phase/progress messages the JOB layer persists via
+        # st.update(record_id, message=...). Sources never touch the
+        # state singleton themselves (Arch M3).
         raise NotImplementedError
 
     @abstractmethod

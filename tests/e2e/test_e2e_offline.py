@@ -35,7 +35,8 @@ SHA = "a" * 40
 
 
 def _fake_snapshot_download(repo_id, token=None, local_dir=None,
-                            allow_patterns=None, cache_dir=None):
+                            allow_patterns=None, cache_dir=None,
+                            tqdm_class=None):
     """Creates a minimal valid HF cache layout under `cache_dir` (the
     hot-cache validation path) or under the cold home (default)."""
     hub = cache_dir if cache_dir else os.path.join(config.HF_HOME_COLD, "hub")
@@ -161,7 +162,8 @@ def _install_versioned_remote(monkeypatch):
     remote = {"sha": SHA, "content": b"weights" * 100}
 
     def _snapshot_download(repo_id, token=None, local_dir=None,
-                           allow_patterns=None, cache_dir=None):
+                           allow_patterns=None, cache_dir=None,
+                           tqdm_class=None):
         """Writes the snapshot dir named by `remote["sha"]` + refs/main
         pointing at it, under `cache_dir` (hot-cache validation path)
         or the cold home (default)."""

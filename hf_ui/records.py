@@ -39,6 +39,13 @@ class ModelRecord(TypedDict, total=False):
     last_update_check: str | None
     update_available: bool | None
     error: str | None
+    # Which job settled the current error ("download" / "make_hot" /
+    # "delete"); None = no error, or a legacy/hand-edited record without
+    # the tag. Lets the make-hot route re-allow make-hot after a
+    # MAKE-HOT failure (a retry is safe — both sources re-validate the
+    # cold copy themselves) while still refusing it after a DOWNLOAD
+    # failure (Bugs MEDIUM-1's partial-download concern).
+    error_op: str | None
     # Added by server._enrich for the UI (Ponytail N1), not persisted.
     busy: bool
 

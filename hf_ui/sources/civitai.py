@@ -735,7 +735,8 @@ class CivitaiSource(ModelSource):
 
     # -- make hot / delete ------------------------------------------------------
 
-    def make_hot(self, record: ModelRecord) -> None:
+    def make_hot(self, record: ModelRecord,
+                 on_progress: Callable[[str], None] | None = None) -> None:
         cold = self._assert_safe(self._cold_dir(record))
         hot = self._assert_safe(self._hot_dir(record))
         if not os.path.isdir(cold):
@@ -761,6 +762,8 @@ class CivitaiSource(ModelSource):
                 f"cold civitai dir has no completed files "
                 f"(only *.part leftovers from a failed download): {cold}")
         os.makedirs(os.path.dirname(hot), exist_ok=True)
+        if on_progress:
+            on_progress("copying cold dir to hot root...")
 
         def _ignore_unrecorded_part_junk(_dir: str, names: list[str]) -> list[str]:
             # R11-BugsL2: copytree ignore callable (ignore(dir, names)
@@ -797,6 +800,8 @@ class CivitaiSource(ModelSource):
         for path in (self._cold_dir(record), self._hot_dir(record)):
             path = self._assert_safe(path)
             if os.path.isdir(path):
+                log.info("%s: removing civitai dir %s",
+                         record.get("civitai_model_id") or "?", path)
                 shutil.rmtree(path)
         record["hot"] = False
 

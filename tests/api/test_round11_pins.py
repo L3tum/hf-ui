@@ -48,11 +48,16 @@ def test_add_model_local_dir_over_1024_chars_is_422(client):
 def test_add_model_at_cap_lengths_is_not_rejected_by_caps(client):
     """R11-SecL4 control: EXACT-cap values (256-char name, 1024-char
     local_dir) must pass the caps themselves — the 400 comes from the
-    route-level containment check (the 1024-char local_dir is outside
-    the managed roots), NOT from a 422."""
+    route-level containment check, NOT from a 422.
+
+    (The local_dir fixture is ABSOLUTE + outside the managed roots:
+    a relative path is resolved against $MODEL_ROOT before the
+    containment check, so a bare 1024-char relative name would now land
+    INSIDE $MODEL_ROOT and pass containment — the refusal this pin
+    guards moved to genuinely-out-of-root paths.)"""
     r = client.post("/api/models",
                     json={"source": "huggingface", "name": "a" * 256,
-                          "local_dir": "y" * 1024})
+                          "local_dir": "/" + "y" * 1023})
     assert r.status_code == 400, r.text
     assert "local_dir must resolve" in r.json()["error"]
 

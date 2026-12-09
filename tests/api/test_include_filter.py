@@ -34,7 +34,8 @@ def _make_fakes(calls):
     (up-to-date remote: same sha as what we just 'downloaded')."""
 
     def fake_snapshot_download(repo_id, token=None, local_dir=None,
-                               allow_patterns=None, cache_dir=None):
+                               allow_patterns=None, cache_dir=None,
+                               tqdm_class=None):
         calls.append({"repo_id": repo_id,
                       "allow_patterns": allow_patterns,
                       "cache_dir": cache_dir})

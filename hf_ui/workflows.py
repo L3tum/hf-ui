@@ -111,22 +111,30 @@ def _persist_job_success(record_id: str, record: dict,
     if st.get(record_id) is None:
         return  # removed mid-job — nothing to settle
     fields = {"status": "done", "message": record.get("message", ""),
-              "error": None}
+              "error": None, "error_op": None}
     if extra:
         fields.update(extra)
     st.update(record_id, **fields)
 
 
-def _settle_error(record_id: str, message: str) -> None:
+def _settle_error(record_id: str, message: str,
+                  op: str | None = None) -> None:
     """R8-S1: the shared job error-settle tail (was triplicated across
     job_download/job_make_hot/job_delete, plus job_download's
     hot-resync settle). Writes status="error" + message + error in one
     update; no-ops when the record was removed mid-job (H5: no
     resurrecting stale copies). Callers pass the ALREADY-scrubbed +
-    truncated message."""
+    truncated message.
+
+    `op` tags WHICH job failed (error_op: "download" / "make_hot" /
+    "delete") so the make-hot route can distinguish a failed make-hot
+    (safe to retry — the sources re-validate the cold copy) from a
+    failed download (must retry the download first — Bugs MEDIUM-1).
+    Job-start updates and _persist_job_success clear the tag."""
     st = state_mod.store()
     if st.get(record_id) is not None:
-        st.update(record_id, status="error", message=message, error=message)
+        st.update(record_id, status="error", message=message, error=message,
+                  error_op=op)
 
 
 def job_download(record_id: str, updating: bool = False) -> None:
@@ -140,7 +148,8 @@ def job_download(record_id: str, updating: bool = False) -> None:
     # hand-edited state.json) must end in status="error", not silently
     # leave the record "pending"/busy forever.
     status = "updating" if updating else "downloading"
-    st.update(record_id, status=status, message=f"{status}...", error=None)
+    st.update(record_id, status=status, message=f"{status}...", error=None,
+              error_op=None)
     # R6-Arch-3: deepcopy — a shallow `dict(record)` leaves nested
     # structures (record["files"]) aliased between before/after, so a
     # source that mutates them in place makes the delta comparison see
@@ -190,7 +199,10 @@ def job_download(record_id: str, updating: bool = False) -> None:
                     log.error("%s: hot resync failed:\n%s", label,
                               scrub_error(traceback.format_exc()))
                     # R8-S1: shared error-settle tail (msg is already
-                    # scrubbed + truncated above).
+                    # scrubbed + truncated above). No op tag: the record
+                    # is hot=True here, so the make-hot route can never
+                    # be reached for it — the recovery path is re-running
+                    # the update.
                     _settle_error(record_id, msg)
                     _persist_sizes(record_id)
                     return
@@ -214,7 +226,8 @@ def job_download(record_id: str, updating: bool = False) -> None:
                   scrub_error(traceback.format_exc()))
         # R8-S1: shared error-settle tail (arg already scrubbed +
         # truncated).
-        _settle_error(record_id, scrub_error(e)[:ERR_MESSAGE_MAX])
+        _settle_error(record_id, scrub_error(e)[:ERR_MESSAGE_MAX],
+                      op="download")
         # Perf M-1 / Arch M1: persist the (partial) size on the failure
         # path too — otherwise size_bytes stays None and every 5 s poll
         # re-walks the model directory forever.
@@ -228,12 +241,22 @@ def job_make_hot(record_id: str) -> None:
         return
     label = record.get("repo_id") or record.get("name") or record_id
     # F10: get_source() inside the try (same rationale as job_download).
-    st.update(record_id, status="making_hot", message="making hot...", error=None)
+    st.update(record_id, status="making_hot", message="making hot...",
+              error=None, error_op=None)
     # R6-Arch-3: same deepcopy rationale as job_download.
     before = copy.deepcopy(record)
     try:
         src = get_source(record["source"])
-        src.make_hot(record)
+
+        # Progress sink (UI request: more status messages): the source
+        # reports make-hot phase/progress events ('copying cold cache...',
+        # '<file>: N%' during the hot-cache download pass) straight into
+        # the record's poll-visible message — same protocol as
+        # job_download's _report_progress.
+        def _report_progress(message: str) -> None:
+            st.update(record_id, message=message)
+
+        src.make_hot(record, on_progress=_report_progress)
         _apply_job_changes(record_id, before, record)
         # MEDIUM-2: measure + persist sizes BEFORE settling status=done —
         # _persist_sizes() re-reads the record via st.get() and no-ops if
@@ -249,7 +272,9 @@ def job_make_hot(record_id: str) -> None:
                   scrub_error(traceback.format_exc()))
         # R8-S1: shared error-settle tail (message already scrubbed +
         # truncated).
-        _settle_error(record_id, f"make hot failed: {scrub_error(e)}"[:ERR_MESSAGE_MAX])
+        _settle_error(record_id,
+                      f"make hot failed: {scrub_error(e)}"[:ERR_MESSAGE_MAX],
+                      op="make_hot")
         _persist_sizes(record_id)   # Perf M-1 / Arch M1
 
 
@@ -268,7 +293,8 @@ def job_delete(record_id: str) -> None:
     if not record:
         return
     label = record.get("repo_id") or record.get("name") or record_id
-    st.update(record_id, status="deleting", message="deleting...", error=None)
+    st.update(record_id, status="deleting", message="deleting...",
+              error=None, error_op=None)
     try:
         # F10: get_source() inside the try (sibling-wrapper contract).
         # R12-BugsL2: .get() — a record MISSING the key entirely
@@ -292,9 +318,16 @@ def job_delete(record_id: str) -> None:
                   scrub_error(traceback.format_exc()))
         # R8-S1: shared error-settle tail (message already scrubbed +
         # truncated).
-        _settle_error(record_id, f"delete failed: {scrub_error(e)}"[:ERR_MESSAGE_MAX])
+        _settle_error(record_id,
+                      f"delete failed: {scrub_error(e)}"[:ERR_MESSAGE_MAX],
+                      op="delete")
         return
     st.remove(record_id)
+    # Discovery-listing invalidation: without it the deleted model kept
+    # showing in the UI's 'unmanaged on disk' panel for up to 30 s (the
+    # DISCOVER_LIST_TTL window) — indistinguishable from 'delete didn't
+    # remove everything'. Bust the cache so the next poll re-lists disk.
+    discovery.invalidate_discover_listing()
     log.info("%s: deleted", label)
     # Arch M2 / F9: mid-operation GC removed here (unlocked race +
     # worker-thread cost) — orphaned hot blobs wait for the startup pass

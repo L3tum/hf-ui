@@ -19,6 +19,76 @@ if TYPE_CHECKING:  # annotation only — the real import happens lazily in _hf_a
 log = logging.getLogger("hf_ui.huggingface")
 
 
+def _progress_tqdm_class(on_progress: Callable[[str], None]):
+    """Build a tqdm subclass that reports per-file progress events through
+    `on_progress` (UI request: 'operations should have more status
+    messages'). huggingface_hub creates one bar per downloaded file with
+    desc=<relative file path> (plus one aggregate bar per snapshot run),
+    so overriding update() gives us: one event when a file STARTS
+    downloading and one every ~10% it advances — a handful of events per
+    gigabyte file, never per chunk (each event becomes a durable
+    state.json write via the job layer's progress sink).
+
+    Returns None when no sink was supplied (callers then keep the stock
+    bar behavior byte-identical). Events NEVER break the download: the
+    sink is wrapped, a raising/crashing sink is swallowed.
+
+    Subtlety that makes the override actually work in a server: hf's bar
+    factory resolves `disable=None` to TTY auto-detection, and a server's
+    stderr is never a TTY — a disabled bar never sets `desc` and its
+    update() early-returns (the counter never moves). The subclass
+    therefore forces the bar ENABLED but renders it to /dev/null: the bar
+    exists only to drive our events, no stderr bar spam, and a user's
+    HF_HUB_DISABLE_PROGRESS_BARS=1 (an anti-stderr-spam setting) stays
+    honored in spirit. Subclasses hf's own tqdm so the `name=` kwarg its
+    factory injects is handled (vanilla tqdm rejects it)."""
+    if on_progress is None:
+        return None
+    from huggingface_hub.utils import tqdm as hf_tqdm
+
+    class _ReportingTqdm(hf_tqdm):
+        def __init__(self, *args, **kwargs):
+            kwargs.pop("name", None)   # vanilla tqdm rejects it
+            kwargs["disable"] = False
+            kwargs["file"] = _devnull_sink()
+            super().__init__(*args, **kwargs)
+
+        def update(self, n=1):
+            try:
+                if n:
+                    desc = getattr(self, "desc", "") or ""
+                    if desc:
+                        # Own counter: a disabled bar never advances .n.
+                        seen = getattr(self, "_hfui_n", 0) + n
+                        self._hfui_n = seen
+                        pct = int(seen * 100 / self.total) if self.total else 0
+                        # -1 = nothing reported yet (report immediately —
+                        # the file-start event), then each 10% bucket.
+                        last = getattr(self, "_hfui_pct", -1)
+                        if last < 0 or (pct // 10) > (last // 10):
+                            self._hfui_pct = pct
+                            on_progress(f"{desc}: {pct}%")
+            except Exception:   # never let reporting break a download
+                pass
+            return super().update(n)
+
+    return _ReportingTqdm
+
+
+_DEVNULL_SINK = None
+
+
+def _devnull_sink():
+    """Module-level /dev/null writer the forced-alive bars render into
+    (one fd for the process; tqdm never closes the file it is given)."""
+    global _DEVNULL_SINK
+    if _DEVNULL_SINK is None:
+        # Process-lifetime fd, deliberately never closed (the sink exists
+        # exactly as long as the process does) — hence the noqa.
+        _DEVNULL_SINK = open(os.devnull, "w")  # noqa: SIM115
+    return _DEVNULL_SINK
+
+
 # ---------------------------------------------------------------------------
 # Cache-layout helpers
 # (Arch Major 1: moved from stats.py — the HF cache layout is HF-source
@@ -224,9 +294,10 @@ class HuggingFaceSource(ModelSource):
     def start_download(self, record: ModelRecord,
                        on_progress: Callable[[str], None] | None = None) -> None:
         # Arch M3 (round-12 review): protocol symmetry with
-        # CivitaiSource.start_download — HF emits no per-file progress
-        # (huggingface_hub's snapshot_download exposes no progress
-        # hook), so the sink is accepted but never called here.
+        # CivitaiSource.start_download. HF has no callback API, but the
+        # tqdm_class hook (UI request: more status messages) reports
+        # per-file '<file>: N%' events through the sink — see
+        # _progress_tqdm_class.
         from huggingface_hub import snapshot_download
 
         repo_id = record["repo_id"]
@@ -274,6 +345,12 @@ class HuggingFaceSource(ModelSource):
             local_dir=local_dir,
             allow_patterns=record.get("include") or None,
         )
+        # Per-file download progress (UI request): a tqdm subclass reports
+        # '<file>: N%' events through the job layer's progress sink. None
+        # sink -> stock behavior, byte-identical to the pre-progress shape.
+        bar_cls = _progress_tqdm_class(on_progress)
+        if bar_cls is not None:
+            dl_kwargs["tqdm_class"] = bar_cls
         # Conditional (not revision=None) so a revision-less call stays
         # byte-identical to the pre-revision API shape.
         if revision:
@@ -364,7 +441,20 @@ class HuggingFaceSource(ModelSource):
 
     # -- make hot ---------------------------------------------------------
 
-    def make_hot(self, record: ModelRecord) -> None:
+    def make_hot(self, record: ModelRecord,
+                 on_progress: Callable[[str], None] | None = None) -> None:
+        """Populate the HOT cache for this repo.
+
+        Mechanism (UI request: make-hot must behave like
+        'HF_HOME=$HOT_MODEL_ROOT hf download <repo>'): copy the cold
+        cache into the hot root as an instant base, then run a REAL
+        snapshot_download against the hot cache — that pass HEAD-checks
+        every file's etag and downloads anything missing or changed,
+        exactly what `hf download` does; unchanged blobs are skipped by
+        hf itself (a full re-download of terabytes would be pure waste).
+        Only when the download pass fails (offline / rate-limited) does
+        the make-hot settle on the copied files — with the failure said
+        OUT LOUD in the record message instead of hiding in the log."""
         repo_id = record["repo_id"]
         cold = os.path.join(config.HF_HOME_COLD, "hub", repo_dir_name(repo_id))
         hot = os.path.join(config.HF_HOME_HOT, "hub", repo_dir_name(repo_id))
@@ -377,6 +467,8 @@ class HuggingFaceSource(ModelSource):
                 raise RuntimeError(f"cold cache dir missing: {cold}")
             cold = on_disk
         os.makedirs(os.path.dirname(hot), exist_ok=True)
+        if on_progress:
+            on_progress("copying cold cache to hot root...")
         log.info("%s: copying %s -> %s", repo_id, cold, hot)
         shutil.copytree(cold, hot, symlinks=True, dirs_exist_ok=True)
         self._fix_shared_blob_links(hot)
@@ -409,16 +501,31 @@ class HuggingFaceSource(ModelSource):
         # pre-revision call shape).
         if record.get("revision"):
             hot_kwargs["revision"] = record["revision"]
+        # Same per-file progress sink as the cold download.
+        bar_cls = _progress_tqdm_class(on_progress)
+        if bar_cls is not None:
+            hot_kwargs["tqdm_class"] = bar_cls
         try:
+            if on_progress:
+                on_progress("verifying hot cache against huggingface.co "
+                            "(downloads missing/changed files)...")
             snapshot_download(**hot_kwargs)
         except Exception as e:
             # HF exceptions can embed the token — scrub before logging.
+            scrubbed = scrub_secrets(str(e), (config.HF_TOKEN,))
             log.warning("%s: hot-cache validation failed (offline? rate "
                         "limit?); settling done on the local copy: %s",
-                        repo_id, scrub_secrets(str(e), (config.HF_TOKEN,)))
+                        repo_id, scrubbed)
+            # Say it in the record too (UI request: more status messages) —
+            # the old code hid this fallback in the log only, so the UI
+            # claimed a verified hot copy that was never checked.
+            record["message"] = ("hot cache populated from the local cold "
+                                 "copy; live verification failed: "
+                                 + scrub_error(scrubbed))[:200]
         record["hot"] = True
         record["status"] = "done"
-        record["message"] = ""
+        if not record.get("message"):
+            record["message"] = ""
         log.info("%s: hot copy complete", repo_id)
 
     def _fix_shared_blob_links(self, hot_repo_dir: str) -> None:
@@ -503,6 +610,7 @@ class HuggingFaceSource(ModelSource):
                     f"refusing to delete {local_dir}: reserved hf-ui "
                     "infrastructure path")
             if os.path.isdir(local_dir):
+                log.info("%s: deleting local_dir %s", repo_id or "?", local_dir)
                 shutil.rmtree(local_dir)
         # R10-H1: remove EVERY case variant on both sides — the
         # lowercased-only rmtree left orphaned bytes next to the
@@ -510,9 +618,32 @@ class HuggingFaceSource(ModelSource):
         # truthy (repo_dir_name(None) raises; nothing to remove when
         # the record carries no repo id).
         if repo_id:
-            for home in (config.HF_HOME_COLD, config.HF_HOME_HOT):
+            # Hot side FIRST: if the hot rmtree fails (EACCES on a
+            # root-owned/read-only hot volume — the same failure class
+            # as the make-hot permission-denied reports), the COLD copy
+            # is still intact and a later retry can succeed. The old
+            # cold-then-hot order removed the cold copy and THEN failed,
+            # destroying the only complete copy on a recoverable error.
+            for home in (config.HF_HOME_HOT, config.HF_HOME_COLD):
                 for d in hf_repo_dirs_on_disk(home, repo_id):
+                    log.info("%s: removing cache dir %s", repo_id, d)
                     shutil.rmtree(d)
+            # The repo's lock-file sidecar (hub/.locks/models--org--repo)
+            # is part of 'delete everything': hf leaves per-file .lock
+            # entries behind, and a same-repo re-import would share
+            # stale locks with the deleted generation. Non-critical —
+            # a failure here must not fail the delete.
+            for home in (config.HF_HOME_HOT, config.HF_HOME_COLD):
+                locks_root = os.path.join(home, "hub", ".locks")
+                if not os.path.isdir(locks_root):
+                    continue
+                target = repo_dir_name(repo_id).lower()
+                for entry in os.listdir(locks_root):
+                    if entry.lower() != target:
+                        continue
+                    p = os.path.join(locks_root, entry)
+                    log.info("%s: removing lock dir %s", repo_id, p)
+                    shutil.rmtree(p, ignore_errors=True)
         record["hot"] = False
 
     # -- size -------------------------------------------------------------

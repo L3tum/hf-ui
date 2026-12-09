@@ -388,6 +388,9 @@ def new_record(**fields: Any) -> ModelRecord:
         "last_update_check": None,
         "update_available": None,
         "error": None,
+        # Which operation settled the current error (see records.py) —
+        # None on a fresh/healthy record.
+        "error_op": None,
     }
     rec.update(fields)
     return rec

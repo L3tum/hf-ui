@@ -54,7 +54,7 @@ def test_make_hot_on_done_record_settles_to_done(temp_store, monkeypatch):
         id="org--hot", source="huggingface", name="org/hot",
         repo_id="org/hot", status="done"))
 
-    def fake_make_hot(_self, record):
+    def fake_make_hot(_self, record, on_progress=None):
         record["hot"] = True
         record["status"] = "done"
         record["message"] = ""

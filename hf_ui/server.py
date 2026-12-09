@@ -16,7 +16,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from starlette.requests import Request
 from starlette.responses import Response
 
-from . import auth, config, discovery, gguf, jobs, oidc
+from . import auth, config, discovery, gguf, jobs, logbuf, oidc
 from . import state as state_mod
 from .reconcile import run_startup_reconciliation
 from .records import BUSY_STATUSES, MUTATING_STATUSES, NOTE_MAX_LENGTH, ModelRecord, record_id_for
@@ -35,6 +35,13 @@ from .workflows import job_check_all, job_delete, job_download, job_import_all, 
 
 logging.basicConfig(level=logging.INFO,
                     format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+
+# Logs tab backend (UI request): mirror every hf_ui.* record into an
+# in-memory ring buffer served by GET /api/logs. Attached at import so
+# startup reconciliation + every job's output is captured. The
+# log-injection filter below is attached to this handler too — the UI
+# renders log lines as text, but defense in depth is free here.
+_ring_handler = logbuf.install()
 
 
 class _LogInjectionFilter(logging.Filter):
@@ -55,6 +62,9 @@ class _LogInjectionFilter(logging.Filter):
 # a logger filter would not see records from the hf_ui.* child loggers.
 for _handler in logging.getLogger().handlers:
     _handler.addFilter(_LogInjectionFilter())
+_ring_handler.addFilter(_LogInjectionFilter())
+_ring_handler = logbuf.install()
+_ring_handler.addFilter(_LogInjectionFilter())
 
 log = logging.getLogger("hf_ui.server")
 
@@ -618,6 +628,17 @@ def add_one(*, source: str, name: str | None, local_dir: str | None,
     # applies no sandboxing to local_dir, and the remote repo controls file
     # names + content, so only paths inside the managed roots are allowed.
     local_dir = (local_dir or "").strip() or None
+    # A RELATIVE local_dir is resolved against $MODEL_ROOT instead of
+    # erroring out (UI request): the process CWD is an arbitrary
+    # container path, so a bare "gguf/my-model" was previously refused
+    # by the containment check (realpath(CWD-relative) is under neither
+    # root). The natural reading of a relative destination is "under the
+    # models root" — normalize here, at the single entry point, so the
+    # record stores an absolute path and every downstream consumer
+    # (snapshot_download local_dir=, start_delete's rmtree guard) sees
+    # the same resolved location.
+    if local_dir is not None and not os.path.isabs(local_dir):
+        local_dir = os.path.join(config.MODEL_ROOT, local_dir)
     # R11-BugsL3: a local_dir sent with a non-Hugging-Face source was
     # silently ignored (CivitaiSource.start_download never reads
     # local_dir) — the record would track a model whose files land in
@@ -824,6 +845,20 @@ def get_model(mid: str) -> ModelRecord:
     return _enrich(_record_or_404(mid))
 
 
+@app.get("/api/logs")
+def get_logs(after: int = 0) -> dict:
+    """Log-tab backend: the hf_ui.* log ring buffer, incrementally.
+
+    `after` is the client's cursor (the highest seq it has seen);
+    entries with a HIGHER seq are returned oldest-first plus `last`,
+    the buffer's high-water seq (returned even when the entry list is
+    empty so the cursor always advances). Auth: covered by the standard
+    /api middleware like every other route — log lines can carry
+    scrubbed-but-sensitive paths, so no exemption."""
+    entries, last = logbuf.snapshot(after)
+    return {"entries": entries, "last": last}
+
+
 class SetNoteRequest(BaseModel):
     # NOTE_MAX_LENGTH matches AddModelRequest.note (one constant, one
     # contract for the same field — records.py owns the cap, Ponytail
@@ -854,15 +889,23 @@ def make_hot(mid: str) -> Response:
     # click; answer success with no job queued.
     if rec.get("hot"):
         return {"hot": True}
-    # Bugs MEDIUM-1: a status="error" record's download (or last
-    # operation) failed. Settling make-hot over it would write
-    # status="done" + hot=True and erase the failure signal — for
-    # Civitai (make-hot is a pure local copytree with no repair pass)
-    # a failed/partial download would then be served "complete" from
-    # the hot location. Refuse; the user retries the download first.
+    # Bugs MEDIUM-1: a status="error" record whose last failure was the
+    # DOWNLOAD (error_op="download", or a legacy record without the tag)
+    # must not be make-hottable — settling make-hot over it would write
+    # status="done" + hot=True and erase the failure signal (a partial
+    # download would then be served "complete" from the hot location).
+    # Refuse; the user retries the download first.
+    # A record whose last failure was MAKE-HOT itself (error_op=
+    # "make_hot" — e.g. the hot volume was read-only / wrongly owned at
+    # the time) is allowed through: the model is already downloaded, and
+    # both sources re-validate the cold copy inside make_hot (HF raises
+    # "cold cache dir missing"; Civitai refuses a cold dir with no
+    # completed files), so a retry can never serve a partial download.
+    # Blocking it dead-ended the record: the only routes out of error
+    # were a wasteful re-download or delete + re-add.
     # The record's own text is re-scrubbed + truncated (unhot-route
     # idiom) because a hand-edited state.json can carry anything.
-    if rec.get("status") == "error":
+    if rec.get("status") == "error" and rec.get("error_op") != "make_hot":
         detail = scrub_error(
             rec.get("error") or rec.get("message") or "unknown failure")
         return JSONResponse(status_code=409, content={

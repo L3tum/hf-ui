@@ -8,6 +8,7 @@ reserved local_dir sub-paths (L-NEW-2), and the API-level F1 regression
 """
 import base64
 import json
+import logging
 import os
 import time
 
@@ -696,3 +697,84 @@ def test_add_model_note_at_cap_is_accepted(client, monkeypatch):
     # still in flight in the runner's worker pool.
     _wait_runner_settled(r.json()["id"])
 
+
+
+# ---------------------------------------------------------------------------
+# Relative local_dir normalization (UI request): a bare relative path is
+# assumed to live under $MODEL_ROOT instead of failing the containment
+# refusal (realpath of a relative name resolves against the process CWD
+# — an arbitrary container path — and lands under neither managed root).
+# ---------------------------------------------------------------------------
+def test_add_model_relative_local_dir_resolves_under_model_root(client,
+                                                               monkeypatch):
+    """A RELATIVE local_dir must be accepted and persisted as an absolute
+    path under $MODEL_ROOT. Normalized at the single entry point (the add
+    route), so every downstream consumer (snapshot_download local_dir=,
+    start_delete's rmtree guard) sees the same resolved location."""
+    def fake_snapshot_download(*args, **kwargs):
+        raise RuntimeError("offline pin: the test network is closed")
+
+    monkeypatch.setattr(huggingface_hub, "snapshot_download",
+                        fake_snapshot_download)
+
+    r = client.post("/api/models",
+                    json={"source": "huggingface",
+                          "name": "hfui-pin-rel/rel-dir",
+                          "local_dir": "gguf/my-model"})
+    assert r.status_code == 202, r.text
+    rec = state_mod.store().get("hfui-pin-rel--rel-dir")
+    assert rec is not None
+    assert rec["local_dir"] == os.path.join(config.MODEL_ROOT,
+                                            "gguf/my-model"), \
+        ("a relative local_dir must be persisted as an absolute path "
+         "under $MODEL_ROOT")
+    _wait_runner_settled(rec["id"])
+
+
+# ---------------------------------------------------------------------------
+# /api/logs (Logs tab backend, UI request): the hf_ui.* ring buffer,
+# incrementally polled with a seq cursor.
+# ---------------------------------------------------------------------------
+def test_api_logs_returns_entries_and_advances_cursor(client):
+    from hf_ui import logbuf
+
+    logbuf.clear()
+    logging.getLogger("hf_ui.test").info("logs-pin: hello %d", 42)
+
+    entries, last = logbuf.snapshot(0)
+    assert any("logs-pin: hello 42" in e["msg"] for e in entries), \
+        "the ring buffer must carry records from hf_ui.* loggers"
+    assert last >= (entries[-1]["seq"] if entries else 0)
+
+    r = client.get("/api/logs?after=0")
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert "entries" in body and "last" in body
+    assert any("logs-pin" in e["msg"] for e in body["entries"])
+
+    # Incremental: with after=<high-water> the SAME log line must not
+    # come back a second time, and the cursor still advances.
+    r2 = client.get(f"/api/logs?after={body['last']}")
+    body2 = r2.json()
+    assert all("logs-pin" not in e["msg"] for e in body2["entries"]), \
+        "the seq cursor must dedupe the poll"
+    assert body2["last"] >= body["last"]
+
+
+def test_api_logs_scrub_paths_and_secrets(client):
+    """The ring handler applies the same $VAR path + secret scrubbing
+    as every error text that reaches the API surface (the Logs tab is a
+    browser-visible surface). The auth matrix itself is pinned by the
+    middleware suites — /api/logs is a standard /api route with no
+    exemption, so it inherits those pins automatically."""
+    from hf_ui import logbuf
+
+    logbuf.clear()
+    logging.getLogger("hf_ui.test").info(
+        "poison at %s", os.path.join(config.MODEL_ROOT, "x.bin"))
+    r = client.get("/api/logs?after=0")
+    body = r.json()
+    joined = " ".join(e["msg"] for e in body["entries"])
+    assert config.MODEL_ROOT not in joined, \
+        "raw container paths must not reach the logs API ($VAR scrubbing)"
+    assert "$MODEL_ROOT" in joined

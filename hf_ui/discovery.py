@@ -176,11 +176,30 @@ def settle_imported(st: StateStore, rec: ModelRecord, log_label: str) -> dict:
     per-branch wording ("HF model: org/repo" / "Civitai model dir: 42-x")
     stays byte-identical to the old branch-local log calls.
 
-    (Was server._settle_imported — R12-ArchM2 move.)"""
+    (Was server._settle_imported — R12-ArchM2 move.)
+
+    Invalidate the listing cache on import too: the dir just became
+    tracked, and a stale 30 s listing would keep offering it as
+    importable (a 409 on click)."""
     rec["size_bytes"] = record_size(rec)
     st.upsert(rec)
+    invalidate_discover_listing()
     log.info("imported discovered %s", log_label)
     return st.get(rec["id"])
+
+
+def invalidate_discover_listing() -> None:
+    """Drop the TTL-cached root listings ("discover-listing" keys in
+    sizes.discover_cache) so the NEXT poll re-lists the roots live.
+
+    Without this, a just-deleted model kept showing up in the UI's
+    'unmanaged on disk' panel for up to DISCOVER_LIST_TTL_SECONDS (30 s)
+    after a successful delete — indistinguishable from 'delete didn't
+    remove everything'. Called by the delete job and the import tail."""
+    with discover_cache_lock:
+        stale = [k for k in discover_cache if k[0] == "discover-listing"]
+        for k in stale:
+            discover_cache.pop(k, None)
 
 
 # ---------------------------------------------------------------------------

@@ -645,3 +645,48 @@ test("R11-M1: pollAccepts — 200 + error-envelope body (no models array) -> rej
     false,
   );
 });
+
+// ------------------------------------------------------------- search (UI request)
+// filterModels' third argument: a free-text query matched
+// case-insensitively against name / repo_id / id / note.
+const searchFixture = [
+  { name: "Daisy Rose 27B", repo_id: "radixark/daisyrose-27b-nvfp4", note: "main coder" },
+  { name: "qwen-coder", repo_id: "qwen/qwen3-coder-30b", note: null },
+  { id: "civitai-99-sdxl", name: "sdxl", hot: true },
+];
+
+test("search: empty/absent query behaves like no filter (all modes)", () => {
+  assert.equal(filterModels(searchFixture, "all", "").length, 3);
+  assert.equal(filterModels(searchFixture, "all").length, 3);
+  assert.equal(filterModels(searchFixture, "hot", "").length, 1);
+});
+
+test("search: matches name / repo_id / id / note case-insensitively", () => {
+  assert.deepEqual(
+    filterModels(searchFixture, "all", "DAISY").map((m) => m.name),
+    ["Daisy Rose 27B"]);
+  assert.deepEqual(
+    filterModels(searchFixture, "all", "qwen3").map((m) => m.name),
+    ["qwen-coder"]);
+  assert.deepEqual(
+    filterModels(searchFixture, "all", "civitai-99").map((m) => m.name),
+    ["sdxl"]);
+  assert.deepEqual(
+    filterModels(searchFixture, "all", "main coder").map((m) => m.name),
+    ["Daisy Rose 27B"]);
+});
+
+test("search: no match -> empty; combines with the hot/not-hot filter", () => {
+  assert.deepEqual(filterModels(searchFixture, "all", "nope-nowhere"), []);
+  assert.deepEqual(
+    filterModels(searchFixture, "not-hot", "sdxl").map((m) => m.name),
+    [], "sdxl is hot -> excluded by the not-hot filter even on a match");
+  assert.deepEqual(
+    filterModels(searchFixture, "hot", "sdxl").map((m) => m.name),
+    ["sdxl"]);
+});
+
+test("search: non-string query is ignored (defensive)", () => {
+  assert.equal(filterModels(searchFixture, "all", undefined).length, 3);
+  assert.equal(filterModels(searchFixture, "all", null).length, 3);
+});

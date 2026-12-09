@@ -5,7 +5,9 @@ The HF source previously had no direct tests at all — every path
 record_size) was only exercised indirectly.
 """
 import os
+import shutil
 import types
+import unittest.mock
 
 import pytest
 
@@ -593,3 +595,129 @@ def test_hf_make_hot_verify_passes_revision(monkeypatch):
     # First (and only) hot-side snapshot_download call carries the revision.
     assert hot_calls and hot_calls[0].get("revision") == "main-gs128"
     assert hot_calls[0]["cache_dir"] == os.path.join(config.HF_HOME_HOT, "hub")
+
+
+def test_hf_start_delete_removes_locks_sidecar_and_survives_hot_failure():
+    """UI request ('delete doesn't delete everything'): start_delete must
+    also remove the repo's hub/.locks/models--* sidecar dir, and the
+    removal order must be HOT first then COLD — so a hot-side rmtree
+    failure (EACCES on a root-owned/read-only hot volume, the same
+    failure class as the make-hot permission-denied reports) leaves the
+    cold copy intact for a later retry instead of destroying it and then
+    failing."""
+    src = HuggingFaceSource()
+    record = state_mod.new_record(id="org--locks", source="huggingface",
+                                  name="org/locks", repo_id="org/locks")
+    record["hot"] = True
+
+    for home in (config.HF_HOME_HOT, config.HF_HOME_COLD):
+        repo_dir = os.path.join(home, "hub", repo_dir_name("org/locks"))
+        os.makedirs(os.path.join(repo_dir, "snapshots", "a" * 40),
+                    exist_ok=True)
+        locks = os.path.join(home, "hub", ".locks",
+                             repo_dir_name("org/locks"))
+        os.makedirs(locks, exist_ok=True)
+        with open(os.path.join(locks, "model.bin.lock"), "w") as f:
+            f.write("0")
+
+    hot_dir = os.path.join(config.HF_HOME_HOT, "hub",
+                           repo_dir_name("org/locks"))
+    real_rmtree = shutil.rmtree
+
+    def failing_rmtree(path, *args, **kwargs):
+        if os.path.realpath(str(path)) == os.path.realpath(hot_dir):
+            raise PermissionError(13, "hot volume not writable")
+        return real_rmtree(path, *args, **kwargs)
+
+    with pytest.raises(PermissionError), unittest.mock.patch("shutil.rmtree", failing_rmtree):
+        src.start_delete(record)
+
+    # Hot-first: the hot failure must abort BEFORE the cold copy dies.
+    cold_dir = os.path.join(config.HF_HOME_COLD, "hub",
+                            repo_dir_name("org/locks"))
+    assert os.path.isdir(cold_dir), \
+        "a hot-side failure must leave the cold copy intact (retryable)"
+    # Now succeed and verify everything (dirs + .locks) disappears.
+    src.start_delete(record)
+    assert not os.path.isdir(hot_dir)
+    assert not os.path.isdir(cold_dir)
+    for home in (config.HF_HOME_HOT, config.HF_HOME_COLD):
+        locks = os.path.join(home, "hub", ".locks",
+                             repo_dir_name("org/locks"))
+        assert not os.path.isdir(locks), \
+            "the .locks sidecar must be removed on a successful delete"
+    assert record["hot"] is False
+
+
+# -------------------------------------------------------------------- progress
+def test_progress_tqdm_reports_file_and_percent_events():
+    """The tqdm subclass behind the per-file download progress (UI
+    request: more status messages) reports the file-start event and then
+    only ~10%-bucket crossings — never per chunk (each event becomes a
+    durable state.json write via the job layer's sink)."""
+    from hf_ui.sources.huggingface import _progress_tqdm_class
+
+    events = []
+    cls = _progress_tqdm_class(events.append)
+    assert _progress_tqdm_class(None) is None, \
+        "no sink -> stock bar behavior (None class)"
+
+    bar = cls(desc="model.safetensors", total=100)   # bar forced alive
+    bar.update(5)     # first update -> immediate file event (5%)
+    bar.update(5)     # 10% bucket
+    bar.update(1)     # 11% -> same bucket, no event
+    bar.update(49)    # 60% bucket
+    bar.close()
+
+    assert events == ["model.safetensors: 5%",
+                      "model.safetensors: 10%",
+                      "model.safetensors: 60%"], events
+
+
+def test_progress_tqdm_swallows_sink_crashes():
+    """A raising sink must never break a download (reporting is a UI
+    nicety; the download is the job)."""
+    from hf_ui.sources.huggingface import _progress_tqdm_class
+
+    def bad_sink(_msg):
+        raise RuntimeError("sink exploded")
+
+    cls = _progress_tqdm_class(bad_sink)
+    bar = cls(desc="f.bin", total=10)
+    bar.update(1)   # must not raise
+    bar.close()
+
+
+def test_make_hot_reports_phases_and_sets_fallback_message(monkeypatch):
+    """The HF make-hot phases reach the job's progress sink ('copying...',
+    'verifying hot cache...'), and a FAILED verification download leaves
+    the reason in record['message'] instead of hiding it in the log (UI
+    request: make-hot must visibly behave like an hf download into the
+    hot cache, and a degraded local-copy-only result must say so)."""
+    import huggingface_hub
+
+    src = HuggingFaceSource()
+    record = state_mod.new_record(id="org--hotprog", source="huggingface",
+                                  name="org/hotprog", repo_id="org/hotprog")
+    cold = os.path.join(config.HF_HOME_COLD, "hub",
+                        repo_dir_name("org/hotprog"))
+    os.makedirs(os.path.join(cold, "snapshots", "b" * 40), exist_ok=True)
+
+    events = []
+
+    def failing_download(**kwargs):
+        raise ConnectionError("no network in this pin")
+
+    monkeypatch.setattr(huggingface_hub, "snapshot_download",
+                        failing_download)
+
+    src.make_hot(record, on_progress=events.append)
+
+    assert any("copying" in e for e in events), events
+    assert any("verifying" in e for e in events), events
+    assert record["hot"] is True and record["status"] == "done"
+    assert "verification failed" in record["message"], record["message"]
+    assert "no network" in record["message"], \
+        "the failure reason must be user-visible, scrubbed into the message"
+    if config.HF_TOKEN:
+        assert config.HF_TOKEN not in record["message"]

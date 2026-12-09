@@ -62,12 +62,12 @@
 
   /* add form */
   .add-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
-  input, select {
+  input, select, .add-row textarea {
     background: var(--panel2); border: 1px solid var(--border); color: var(--text);
     border-radius: 6px; padding: 8px 10px; font-size: 13px; outline: none;
   }
-  input:focus, select:focus { border-color: var(--accent-dim); }
-  input::placeholder { color: #55617a; }
+  input:focus, select:focus, .add-row textarea:focus { border-color: var(--accent-dim); }
+  input::placeholder, .add-row textarea::placeholder { color: #55617a; }
   textarea {
     background: var(--panel2); border: 1px solid var(--border); color: var(--text);
     border-radius: 6px; padding: 8px 10px; font-size: 13px; outline: none;
@@ -76,6 +76,10 @@
   textarea:focus { border-color: var(--accent-dim); }
   #add-name { flex: 2 1 320px; }
   #add-dir, #add-include { flex: 1 1 180px; }
+  /* UI request: the include-patterns + note fields are cramped single
+     lines — textareas (resize: vertical) so users can grow them. */
+  .add-row textarea { width: auto; resize: vertical; min-height: 2.6em; }
+  #add-note { flex: 1 1 240px; }
   button {
     background: #1b2433; color: var(--text); border: 1px solid var(--border);
     border-radius: 6px; padding: 8px 14px; font-size: 13px; cursor: pointer;
@@ -92,6 +96,15 @@
   /* filter row */
   .filter-row { display: flex; gap: 8px; margin-bottom: 12px; }
   .filter-row button.active { background: var(--accent-dim); border-color: var(--accent-dim); color: #ffe6b3; }
+
+  /* Logs tab: monospace mirror of the server's log buffer */
+  #logs-toggle.active { background: var(--accent-dim); border-color: var(--accent-dim); color: #ffe6b3; }
+  #logs-out {
+    background: var(--panel2); border: 1px solid var(--border); border-radius: 6px;
+    padding: 10px 12px; margin: 0; max-height: 320px; overflow: auto;
+    font-family: var(--mono); font-size: 12px; line-height: 1.45;
+    white-space: pre-wrap; word-break: break-word; color: var(--text);
+  }
 
   /* table */
   table { width: 100%; border-collapse: collapse; }
@@ -198,6 +211,7 @@
   <h1>hf<span class="dot">-</span>ui</h1>
   <span class="sub">model download manager &mdash; Hugging Face + Civitai</span>
   <span class="spacer"></span>
+  <button class="small" id="logs-toggle" title="Show/hide the server log">Logs</button>
   <span id="auth-area"></span>
 </header>
 
@@ -217,9 +231,9 @@
       </select>
       <input id="add-name" placeholder="Paste a model name, org/repo, or Civitai URL" title="Paste a model name, org/repo, or Civitai URL">
       <input id="add-dir" placeholder="destination dir (HF local_dir, optional)" title="destination dir (HF local_dir, optional)">
-      <input id="add-include" placeholder="include patterns, comma-separated (HF only)" title="include patterns, comma-separated (HF only)">
+      <textarea id="add-include" rows="2" placeholder="include patterns, comma-separated (HF only)" title="include patterns, comma-separated (HF only)"></textarea>
       <input id="add-revision" placeholder="revision (HF branch/tag, optional)" title="revision (HF branch/tag, optional)">
-      <input id="add-note" placeholder="note (what it's for / what makes it special)" title="note (what it's for / what makes it special)">
+      <textarea id="add-note" rows="2" placeholder="note (what it's for / what makes it special)" title="note (what it's for / what makes it special)"></textarea>
       <button class="primary" id="add-btn">Add</button>
     </div>
     <div class="hint">Hugging Face: <code>org/repo</code>. Civitai: model name, numeric id, or <code>https://civitai.com/models/12345/...</code></div>
@@ -231,6 +245,7 @@
       <button data-filter="all" class="active">All</button>
       <button data-filter="hot">Hot</button>
       <button data-filter="not-hot">Not hot</button>
+      <input type="search" id="model-search" placeholder="search models..." title="Filter by name, repo id, id, or note" style="width:220px">
       <span style="flex:1"></span>
       <label class="hint" style="display:flex;align-items:center;gap:5px;margin:0">
         <input type="checkbox" id="check-force"> force (ignore 6&nbsp;h throttle)
@@ -256,6 +271,18 @@
       <button class="small primary" id="import-all-btn" disabled>Import all</button>
     </div>
     <div id="discovered"><span class="disc-empty">none</span></div>
+  </div>
+
+  <!-- Logs tab (UI request): incremental mirror of the server's
+       hf_ui.* log output via GET /api/logs (a seq cursor dedupes the
+       poll). Hidden by default; the header button toggles it. -->
+  <div class="panel" id="logs-panel" hidden>
+    <div class="disc-head">
+      <h2>Server log</h2>
+      <span style="flex:1"></span>
+      <button class="small" id="logs-clear" title="Clear the view (the server buffer keeps filling)">Clear view</button>
+    </div>
+    <pre id="logs-out"></pre>
   </div>
 
 </main>
@@ -309,6 +336,7 @@ const $ = (id) => document.getElementById(id);
 let lastData = { models: [], discovered: [] };
 let lastRenderKey = null;
 let filter = "all";
+let searchQuery = "";   // #model-search value (lowercased at the source)
 let candPayload = null;   // {source, include, local_dir} from the add form
 let candListData = [];    // candidate objects from the 409 response
 let candChoice = null;
@@ -444,10 +472,19 @@ function pickPollIntervalMs(changed) {
   return changed ? POLL_ACTIVE_MS : POLL_IDLE_MS;
 }
 
-// R8-T1: the hot / not-hot / all filter predicate, pure.
-function filterModels(models, mode) {
-  return models.filter((m) =>
-    mode === "hot" ? m.hot === true : mode === "not-hot" ? !m.hot : true);
+// R8-T1 + UI-request search: the hot / not-hot / all filter predicate
+// plus a free-text search — query matches name / repo_id / id / note as
+// a case-insensitive substring (null/undefined fields are skipped).
+// Pure.
+function filterModels(models, mode, query) {
+  const q = (typeof query === "string" ? query : "").toLowerCase();
+  return models.filter((m) => {
+    if (mode === "hot" && m.hot !== true) return false;
+    if (mode === "not-hot" && m.hot === true) return false;
+    if (!q) return true;
+    return [m.name, m.repo_id, m.id, m.note]
+      .some((v) => typeof v === "string" && v.toLowerCase().includes(q));
+  });
 }
 
 // R8-T1: buildDeleteItems(m) — the confirm-modal file list. Pure over
@@ -767,7 +804,7 @@ async function probeAuthStatus() {
 // hf-ui:begin/end-pure-helpers block above so the node --test suite can
 // execute them against hostile records.
 function render() {
-  const models = filterModels(lastData.models, filter);  // R8-T1
+  const models = filterModels(lastData.models, filter, searchQuery);
   $("rows").innerHTML = models.length
     ? models.map(rowHtml).join("")
     : '<tr class="empty"><td colspan="8">No models tracked yet. Add one above.</td></tr>';
@@ -1054,6 +1091,68 @@ document.querySelectorAll(".filter-row button[data-filter]").forEach((b) => {
     render();
   };
 });
+
+// UI request: basic search over the models overview — free-text filter
+// (name / repo_id / id / note, case-insensitive) combined with the
+// hot/not-hot buttons inside filterModels().
+$("model-search").addEventListener("input", (e) => {
+  searchQuery = e.target.value.trim().toLowerCase();
+  render();
+});
+
+// --------------------------------------------------------------- logs tab
+// Incremental mirror of GET /api/logs (the server's hf_ui.* ring
+// buffer): a seq cursor dedupes the 4 s poll, the view caps at ~2000
+// lines, and auto-scroll only follows when the user is already at the
+// bottom (reading history must not be yanked around). Started lazily on
+// first toggle so the node --test evaluation of this script block never
+// schedules a real timer.
+let lastLogSeq = 0;
+let logsTimer = null;
+let logsOut = null;
+
+function appendLogEntries(entries) {
+  logsOut = logsOut || $("logs-out");
+  const nearBottom = logsOut.scrollHeight - logsOut.scrollTop - logsOut.clientHeight < 40;
+  // textContent is the XSS-safe sink — log lines are data, no escaping
+  // (esc() here would render literal &amp; entities).
+  const parts = entries.map((e) => `${e.ts} ${e.level} ${e.src}: ${e.msg}`);
+  logsOut.textContent += (logsOut.textContent ? "\n" : "") + parts.join("\n");
+  const lines = logsOut.textContent.split("\n");
+  if (lines.length > 2000) logsOut.textContent = lines.slice(-2000).join("\n");
+  if (nearBottom) logsOut.scrollTop = logsOut.scrollHeight;
+}
+
+async function pollLogs() {
+  if (!logsTimer || $("logs-panel").hidden) return;   // panel closed -> idle
+  const resync = lastLogSeq < 0;   // clear-view marker: skip, just re-sync
+  const { status, body } = await api(`/api/logs?after=${lastLogSeq}`);
+  if (status !== 200 || !body || !Array.isArray(body.entries)) return;
+  if (!resync && body.entries.length) appendLogEntries(body.entries);
+  lastLogSeq = body.last || lastLogSeq;
+}
+
+$("logs-toggle").onclick = () => {
+  const panel = $("logs-panel");
+  panel.hidden = !panel.hidden;
+  $("logs-toggle").classList.toggle("active", !panel.hidden);
+  if (!panel.hidden) {
+    pollLogs();                          // catch up immediately
+    if (!logsTimer) logsTimer = setInterval(pollLogs, 4000);
+  }
+  // Deliberately keep the interval running after hide: it idles out via
+  // the hidden-panel guard above, and re-showing keeps the live tail.
+};
+
+$("logs-clear").onclick = () => {
+  // Clears the VIEW only (the server ring buffer keeps filling); the
+  // cursor marker (-1) makes the next poll re-sync without replaying.
+  logsOut = logsOut || $("logs-out");
+  logsOut.textContent = "";
+  lastLogSeq = -1;
+  pollLogs();
+};
+
 probeAuthStatus();   // OIDC wave 2: mode probe, in parallel with refresh()
 refresh();
 </script>

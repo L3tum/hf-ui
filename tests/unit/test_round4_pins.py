@@ -63,6 +63,11 @@ def test_make_hot_failure_settles_error_not_making_hot(monkeypatch):
         f"message must name the failed operation, got {rec['message']!r}"
     assert rec["error"], "the error field must carry the failure reason"
     assert "boom" in rec["error"]
+    # error_op tag (make-hot retry pin): the failure must be tagged as a
+    # make-hot failure so the route layer can allow a retry — the model
+    # itself may be fully downloaded (e.g. the hot volume was read-only).
+    assert rec["error_op"] == "make_hot", \
+        f"make-hot failure must tag error_op='make_hot', got {rec['error_op']!r}"
 
 
 # -------------------------------------------------- R6-T1: exception propagation
@@ -200,3 +205,57 @@ def test_hf_update_delegates_to_start_download(monkeypatch):
     # fallback for exactly this case.
     assert record["status"] == "done"
     assert record["remote_sha"] == sha
+
+
+# ------------------------------------------------- make-hot progress sink + ghost
+def test_job_make_hot_wires_progress_sink_to_state(monkeypatch):
+    """The make-hot job must give its source a progress sink that writes
+    the poll-visible record message (UI request: more status messages) —
+    same protocol as job_download's _report_progress."""
+    st = state_mod.store()
+    st.upsert(state_mod.new_record(
+        id="civitai-46-prog", source="civitai.com", name="prog",
+        civitai_model_id=46, civitai_dir="46-prog", status="done"))
+
+    seen = []
+
+    def fake_make_hot(_self, record, on_progress=None):
+        assert on_progress is not None, \
+            "job_make_hot must pass a progress sink to the source"
+        on_progress("copying cold cache to hot root...")
+        seen.append(state_mod.store().get("civitai-46-prog")["message"])
+        record["hot"] = True
+        record["status"] = "done"
+        record["message"] = ""
+
+    monkeypatch.setattr(CivitaiSource, "make_hot", fake_make_hot)
+    workflows.job_make_hot("civitai-46-prog")
+    assert seen == ["copying cold cache to hot root..."], \
+        "the sink must write the phase message into the live record"
+
+
+def test_job_delete_invalidates_discover_listing_cache():
+    """After a successful delete the 'unmanaged on disk' listing cache
+    must be dropped — a stale 30 s listing kept showing the deleted model
+    as importable (indistinguishable from 'delete removed nothing')."""
+    import hf_ui.config as cfg
+    from hf_ui.discovery import (
+        DISCOVER_LIST_TTL_SECONDS,
+        discover_listing,
+        invalidate_discover_listing,
+    )
+
+    cold_hub = os.path.join(cfg.HF_HOME_COLD, "hub")
+    ghost = os.path.join(cold_hub, "models--org--ghost")
+    os.makedirs(ghost, exist_ok=True)
+    # Warm the cache, then remove the dir behind its back (what a delete
+    # used to leave visible for up to DISCOVER_LIST_TTL_SECONDS).
+    assert discover_listing(cold_hub, os.path.join(cfg.HF_HOME_HOT, "hub"))
+    os.rmdir(ghost)
+    assert discover_listing(cold_hub, os.path.join(cfg.HF_HOME_HOT, "hub")), \
+        "precondition: the stale listing still shows the deleted dir"
+
+    invalidate_discover_listing()
+    assert discover_listing(cold_hub, os.path.join(cfg.HF_HOME_HOT, "hub")) == [], \
+        "post-delete invalidation must re-list the roots live"
+    assert DISCOVER_LIST_TTL_SECONDS > 0   # the TTL itself is unchanged

@@ -47,6 +47,39 @@ def test_make_hot_error_record_refused_409(client):
     assert rec["error"] == "download failed: connection reset"
 
 
+def test_make_hot_retry_allowed_after_make_hot_failure(client, monkeypatch):
+    """Regression (error_op tag): a record whose last failure was
+    MAKE-HOT itself (error_op="make_hot" — e.g. the hot volume was
+    read-only / wrongly owned at the time) is allowed to retry
+    make-hot. The old guard 409'd every status="error" record with
+    'retry the download before making it hot', dead-ending an already-
+    downloaded model whose download had succeeded. The retry is safe:
+    the sources re-validate the cold copy inside make_hot."""
+    state_mod.store().upsert(
+        state_mod.new_record(id="civitai-45-hotfail", source="civitai.com",
+                             name="hotfail", civitai_model_id=45,
+                             civitai_dir="45-hotfail", status="error",
+                             error_op="make_hot",
+                             message="make hot failed: permission denied",
+                             error="make hot failed: permission denied"))
+
+    captured = {"fn": None}
+    real_submit = server.runner.submit
+
+    def capturing_submit(key, fn, *args, **kwargs):
+        captured["fn"] = fn
+        return real_submit(key, fn, *args, **kwargs)
+
+    monkeypatch.setattr(server.runner, "submit", capturing_submit)
+
+    r = client.post("/api/models/civitai-45-hotfail/hot")
+    assert r.status_code == 202, r.text
+    assert r.json().get("queued") is True, r.text
+    from hf_ui.workflows import job_make_hot
+    assert captured["fn"] is job_make_hot, \
+        "the retry must queue the make-hot job, not something else"
+
+
 def test_make_hot_error_refusal_scrubs_poisoned_record_text(client):
     """Bugs MEDIUM-1 (defense depth): a hand-edited state.json can put
     anything in error/message — the refusal text is re-scrubbed (the
