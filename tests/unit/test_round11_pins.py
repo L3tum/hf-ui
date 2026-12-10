@@ -22,7 +22,6 @@
 """
 import json
 import os
-import tempfile
 import threading
 import time
 
@@ -310,14 +309,15 @@ def test_state_load_missing_id_only_heals_with_single_write(tmp_path, monkeypatc
 # R11-TestsM1-blob: _fix_shared_blob_links early-exit branches
 # ---------------------------------------------------------------------------
 
-def test_fix_shared_blob_links_skips_internal_repo_symlink(monkeypatch):
+def test_fix_shared_blob_links_skips_internal_repo_symlink(monkeypatch,
+                                                           tmp_path):
     """R11-TestsM1-blob(a): a symlink inside a hot repo whose target
     RESOLVES INSIDE that repo's own dir is skipped (the
     `if abs_target == hot_repo_dir or abs_target.startswith(prefix):
     continue` branch) — no cold-side repair copy is performed. The
     cold-side file at the would-be copy source carries DIFFERENT
     content, so any accidental repair would be observable."""
-    tmp = tempfile.mkdtemp()
+    tmp = str(tmp_path)
     cold_home, hot_home = os.path.join(tmp, "cold"), os.path.join(tmp, "hot")
     cold_hub, hot_hub = os.path.join(cold_home, "hub"), os.path.join(hot_home, "hub")
     hot_repo = os.path.join(hot_hub, "models--org--r11int")
@@ -347,13 +347,14 @@ def test_fix_shared_blob_links_skips_internal_repo_symlink(monkeypatch):
     assert os.path.islink(link)
 
 
-def test_fix_shared_blob_links_skips_existing_destination(monkeypatch):
+def test_fix_shared_blob_links_skips_existing_destination(monkeypatch,
+                                                          tmp_path):
     """R11-TestsM1-blob(b): a symlink resolving OUTSIDE the repo dir
     whose target ALREADY EXISTS at the destination is skipped (the
     `if os.path.exists(abs_target): continue` branch) — no repair copy
     overwrites the existing file. The cold-side source file carries
     DIFFERENT content, so any accidental repair would be observable."""
-    tmp = tempfile.mkdtemp()
+    tmp = str(tmp_path)
     cold_home, hot_home = os.path.join(tmp, "cold"), os.path.join(tmp, "hot")
     cold_hub, hot_hub = os.path.join(cold_home, "hub"), os.path.join(hot_home, "hub")
     hot_repo = os.path.join(hot_hub, "models--org--r11exists")

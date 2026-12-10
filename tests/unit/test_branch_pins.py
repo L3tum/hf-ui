@@ -19,7 +19,6 @@ Fully offline; monkeypatch only — no manual save/restore.
 import json
 import logging
 import os
-import tempfile
 
 from hf_ui import config, reconcile, sizes, workflows
 from hf_ui import state as state_mod
@@ -28,13 +27,14 @@ from tests.fakes import FakeStreamResponse
 
 
 # ------------------------------------------------------------------ Tests m-1
-def test_job_wrappers_noop_when_record_gone_before_start(monkeypatch, caplog):
+def test_job_wrappers_noop_when_record_gone_before_start(monkeypatch, caplog,
+                                                         tmp_path):
     """Tests m-1: with an EMPTY state store, all three job wrappers on
     an unknown id return quietly — no raise, no record created,
     nothing persisted (the record-gone-before-job-start race)."""
     import hf_ui.state as s_mod
 
-    path = os.path.join(tempfile.mkdtemp(), "s.json")
+    path = os.path.join(str(tmp_path), "s.json")
     # Round-13 (Test M2): monkeypatch.setattr replaces the manual
     # try/finally reset (restoration at teardown survives mid-body
     # assertion failures — Tests P2-1).
@@ -51,6 +51,25 @@ def test_job_wrappers_noop_when_record_gone_before_start(monkeypatch, caplog):
              if "record gone before job start" in r.getMessage()]
     assert len(warns) == 1, \
         "only job_download logs the gone-record warning"
+
+
+def test_settle_error_noop_when_record_gone_before_settle(monkeypatch, tmp_path):
+    """Tests m-1 class (workflows.py L147): _settle_error() on a record
+    REMOVED mid-job is a silent no-op — no exception, no resurrected
+    record, nothing persisted (H5: never resurrect stale copies). The
+    record-present side of the branch is pinned by
+    test_job_download_persists_error_status_on_failure."""
+    import hf_ui.state as s_mod
+
+    path = os.path.join(str(tmp_path), "s.json")
+    # Round-13 (Test M2): monkeypatch.setattr replaces the manual
+    # try/finally reset.
+    monkeypatch.setattr(s_mod, "_store", state_mod.StateStore(path))
+    workflows._settle_error("no-such-id", "boom", "download")
+    assert state_mod.store().models() == {}, \
+        "a settled-on-gone record must not be created"
+    assert not os.path.exists(path), \
+        "nothing may be persisted for a record that no longer exists"
 
 
 # ------------------------------------------------------------------ Tests m-2
@@ -102,22 +121,24 @@ def test_dir_size_excludes_broken_symlink(tmp_path):
 
 
 # ------------------------------------------------------------------ Tests m-5
-def test_gc_orphaned_hot_blobs_no_blobs_dir_early_return(monkeypatch, caplog):
+def test_gc_orphaned_hot_blobs_no_blobs_dir_early_return(monkeypatch, caplog,
+                                                         tmp_path):
     """Tests m-5: $HF_HOME_HOT/hub/blobs ABSENT ->
     _gc_orphaned_hot_blobs() returns early — no raise, no log."""
-    monkeypatch.setattr(config, "HF_HOME_HOT", tempfile.mkdtemp())
+    monkeypatch.setattr(config, "HF_HOME_HOT", str(tmp_path))
     with caplog.at_level(logging.INFO, logger="hf_ui.reconcile"):
         reconcile._gc_orphaned_hot_blobs()
     assert "GC: removed" not in caplog.text
 
 
-def test_gc_orphaned_hot_blobs_removes_only_unreferenced(monkeypatch, caplog):
+def test_gc_orphaned_hot_blobs_removes_only_unreferenced(monkeypatch, caplog,
+                                                          tmp_path):
     """Tests m-5: a full pass — a blob referenced by a live hot repo's
     symlink survives; an unreferenced regular file under hub/blobs is
     removed with a single log.info 'GC: removed'. The repo walk also
     sees a regular (non-symlink) file (the line-102 continue) and a
     symlink resolving OUTSIDE hub/blobs (branch 104->99)."""
-    hot_home = os.path.join(tempfile.mkdtemp(), "hot")
+    hot_home = os.path.join(str(tmp_path), "hot")
     hub = os.path.join(hot_home, "hub")
     blobs_root = os.path.join(hub, "blobs")
     sub = os.path.join(blobs_root, "73")
@@ -151,10 +172,11 @@ def test_gc_orphaned_hot_blobs_removes_only_unreferenced(monkeypatch, caplog):
         f"GC: removed 1 orphaned blob(s) from {blobs_root}"
 
 
-def test_gc_orphaned_hot_blobs_no_orphans_is_silent(monkeypatch, caplog):
+def test_gc_orphaned_hot_blobs_no_orphans_is_silent(monkeypatch, caplog,
+                                                    tmp_path):
     """Tests m-5 (branch 116->exit): a pass with NO orphans (every blob
     referenced) removes nothing and logs nothing."""
-    hot_home = os.path.join(tempfile.mkdtemp(), "hot")
+    hot_home = os.path.join(str(tmp_path), "hot")
     hub = os.path.join(hot_home, "hub")
     blobs_root = os.path.join(hub, "blobs")
     os.makedirs(blobs_root)
@@ -184,14 +206,14 @@ def test_scrub_error_skips_falsy_path_constant(monkeypatch):
 
 # ------------------------------------------------------------ civitai branch
 def test_stream_to_empty_part_with_matching_meta_restarts_without_range(
-        monkeypatch):
+        monkeypatch, tmp_path):
     """Optional civitai pin (branch 150->152): an EMPTY .part with a
     matching .part.meta sidecar resumes from offset 0 — NO Range header
     is sent (resume_from == 0 skips the Range setup). Read-only: this
     pin exercises civitai.py without editing it."""
     import hf_ui.sources.civitai as civ
 
-    tmp = tempfile.mkdtemp()
+    tmp = str(tmp_path)
     dest = os.path.join(tmp, "model.bin")
     part = dest + ".part"
     identity = "civitai:42:7:m.safetensors"

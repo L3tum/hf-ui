@@ -5,7 +5,6 @@ Run:  python3 -m pytest tests/api/test_security.py -v
 import base64
 import os
 import shutil
-import tempfile
 import time
 
 # Arch Major-3 + Ponytail D1 (themed project-wide review): the runner
@@ -164,12 +163,13 @@ def test_check_all_returns_202_queued(client, monkeypatch):
 
 # ---------------------------------------------------------------- symlink escape (Tests B4)
 
-def test_import_discovered_rejects_symlink_escape(client):
+def test_import_discovered_rejects_symlink_escape(client, tmp_path):
     """A model_dir that is a symlink pointing outside the civitai root must
     be refused — string checks cannot catch this; the realpath containment
     guard is the only defense, and model_dir feeds rmtree later."""
 
-    outside = tempfile.mkdtemp(prefix="hf-ui-outside-")
+    outside = str(tmp_path / "outside")
+    os.makedirs(outside)
     link = os.path.join(config.CIVITAI_DIR_COLD, "999-evil-link")
     os.makedirs(config.CIVITAI_DIR_COLD, exist_ok=True)
     try:

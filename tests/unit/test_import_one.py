@@ -94,6 +94,33 @@ def test_import_one_hf_already_tracked():
     assert refusal.status_code == 409
 
 
+def test_import_one_hf_blank_local_dir_is_required_field_refusal():
+    """defensive-branch pin (discovery.py L373): a BLANK local_dir
+    ("" or whitespace — what a client sends instead of omitting the
+    field) passes import_one's `if local_dir is not None` dispatch
+    into the destination-dir branch, where the
+    `(local_dir or "").strip() or None` normalization turns it back
+    into None -> the exact required-field refusal. (local_dir=None is
+    NOT a refusal — it means cache-mode import; that idiom is pinned
+    in tests/unit/test_dest_dirs.py.) No record is written."""
+    st = state_mod.store()
+    rec, refusal = discovery.import_one(st, "huggingface",
+                                        repo_id="org/blank", local_dir="   ")
+    assert rec is None
+    assert refusal.reason == \
+        "local_dir is required to import a destination dir"
+    assert refusal.status_code == 400
+    assert st.get("org--blank") is None
+    # The same guard is the direct-call shape (local_dir=None):
+    # _import_hf_local_dir() is defensive even though import_one's
+    # dispatch only routes non-None local_dir values at it.
+    _, refusal2 = discovery._import_hf_local_dir(st, "org/blank", None)
+    assert refusal2.reason == \
+        "local_dir is required to import a destination dir"
+    assert refusal2.status_code == 400
+    assert st.get("org--blank") is None
+
+
 @pytest.mark.parametrize("bad_dir",
                          ["/abs/path", "sub/dir", "..", ".", "4040-ghost"])
 def test_import_one_civitai_model_dir_rejections(bad_dir):

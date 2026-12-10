@@ -12,7 +12,6 @@ a restart clears it (the docker logs remain the durable copy).
 """
 import logging
 import threading
-import time
 from collections import deque
 
 from .util import scrub_error
@@ -95,8 +94,3 @@ def clear() -> None:
     with _lock:
         _buf.clear()
         _seq = 0
-
-
-def now_hms() -> str:
-    """Shared timestamp format for anyone formatting outside logging."""
-    return time.strftime("%H:%M:%S")
