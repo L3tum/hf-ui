@@ -8,11 +8,12 @@ from collections.abc import Callable
 from typing import TYPE_CHECKING
 
 from .. import config
+from ..local_dir import check_local_dir
 from ..records import ModelRecord
 
 # R6-Arch-1: now_iso() moved to util.py (leaf clock utility).
 from ..util import SHA_RE, dir_size, iso_value, now_iso, scrub_error, scrub_secrets
-from .base import ModelSource, is_safe_model_path, repo_dir_name
+from .base import ModelSource, repo_dir_name
 
 if TYPE_CHECKING:  # annotation only — the real import happens lazily in _hf_api()
     from huggingface_hub import HfApi
@@ -329,21 +330,24 @@ class HuggingFaceSource(ModelSource):
         # materializes THAT revision, and to repo_info so remote_sha is the
         # revision's head (not main's).
         revision = record.get("revision") or None
-        if local_dir and not is_safe_model_path(local_dir):
-            # L-3: the add-route validated this once; re-check at download
-            # time so a record written/imported with a poisoned local_dir
-            # cannot bypass the route check.
-            raise RuntimeError(f"local_dir {local_dir} is not inside a "
-                               "managed root")
-        if local_dir and config.is_reserved_model_path(local_dir):
-            # R8-ArchM2: the route check is bypassed by a poisoned
-            # state.json — this is the job-time last line of defense
-            # (L-3's containment re-check alone would pass a local_dir
-            # INSIDE $MODEL_ROOT, e.g. hf-ui's own civitai root).
-            # Fires BEFORE snapshot_download is invoked.
-            raise RuntimeError(
-                f"local_dir {local_dir} is a reserved hf-ui "
-                "infrastructure path")
+        # L-3: the add-route validated this once; re-check at download
+        # time so a record written/imported with a poisoned local_dir
+        # cannot bypass the route check. R8-ArchM2: the route check is
+        # bypassed by a poisoned state.json — this is the job-time last
+        # line of defense (L-3's containment re-check alone would pass
+        # a local_dir INSIDE $MODEL_ROOT, e.g. hf-ui's own civitai
+        # root). Fires BEFORE snapshot_download is invoked.
+        # H1 (themed project-wide review): the re-check is the shared
+        # policy function (local_dir.check_local_dir); this site raises
+        # RuntimeError from the verdict.
+        if local_dir:
+            verdict = check_local_dir(local_dir)
+            if not verdict.ok:
+                if verdict.kind == "containment":
+                    raise RuntimeError(f"local_dir {local_dir} is not "
+                                       "inside a managed root")
+                raise RuntimeError(f"local_dir {local_dir} is a reserved "
+                                   "hf-ui infrastructure path")
         log.info("%s: starting snapshot_download (local_dir=%s include=%s)",
                  repo_id, local_dir, record.get("include"))
         # R10-H1: the lowercased id would make snapshot_download create
@@ -558,13 +562,19 @@ class HuggingFaceSource(ModelSource):
         can carry a poisoned local_dir, and this copy would propagate it
         into the hot cache."""
         repo_id = record["repo_id"]
-        if not is_safe_model_path(local_dir):
-            raise RuntimeError(f"local_dir {local_dir} is not inside a "
-                               "permitted model root")
-        if config.is_reserved_model_path(local_dir):
-            raise RuntimeError(f"local_dir {local_dir} is a reserved hf-ui "
-                               "infrastructure path")
-        if not os.path.isdir(local_dir):
+        # H1 (themed project-wide review): the shared policy check
+        # (containment + reserved + existence) raised from this site's
+        # verdict — the docstring's re-validation paranoia (a
+        # hand-edited state.json can carry a poisoned local_dir) now
+        # applies to the same shared check as every other site.
+        verdict = check_local_dir(local_dir, require_existing=True)
+        if not verdict.ok:
+            if verdict.kind == "containment":
+                raise RuntimeError(f"local_dir {local_dir} is not inside a "
+                                   "permitted model root")
+            if verdict.kind == "reserved":
+                raise RuntimeError(f"local_dir {local_dir} is a reserved "
+                                   "hf-ui infrastructure path")
             raise RuntimeError(f"local_dir missing: {local_dir}")
         sha = record.get("remote_sha") or ""
         if not SHA_RE.match(sha):
@@ -735,15 +745,18 @@ class HuggingFaceSource(ModelSource):
         repo_id = record.get("repo_id")
         local_dir = record.get("local_dir")
         if local_dir:
-            if not is_safe_model_path(local_dir):
-                raise RuntimeError(
-                    f"refusing to delete {local_dir}: not under MODEL_ROOT or HOT_MODEL_ROOT")
-            if config.is_reserved_model_path(local_dir):
-                # R8-ArchM2: a poisoned state.json record could otherwise
-                # rmtree hf-ui's own infrastructure dirs — a local_dir
-                # INSIDE $MODEL_ROOT passes the containment check above.
-                # Containment-first keeps the existing error message for
-                # outside-root paths unchanged.
+            # R8-ArchM2: a poisoned state.json record could otherwise
+            # rmtree hf-ui's own infrastructure dirs — a local_dir
+            # INSIDE $MODEL_ROOT passes the containment check below.
+            # Containment-first (inside check_local_dir) keeps the
+            # existing error message for outside-root paths unchanged.
+            # H1 (themed project-wide review): the re-check is the
+            # shared policy function, raised BEFORE rmtree.
+            verdict = check_local_dir(local_dir)
+            if not verdict.ok:
+                if verdict.kind == "containment":
+                    raise RuntimeError(
+                        f"refusing to delete {local_dir}: not under MODEL_ROOT or HOT_MODEL_ROOT")
                 raise RuntimeError(
                     f"refusing to delete {local_dir}: reserved hf-ui "
                     "infrastructure path")

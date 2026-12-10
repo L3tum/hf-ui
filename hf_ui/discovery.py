@@ -20,6 +20,7 @@ from dataclasses import dataclass
 
 from . import config
 from . import state as state_mod
+from .local_dir import check_local_dir, find_local_dir_owner
 from .records import ModelRecord, record_id_for
 from .sizes import (
     TTL_MISS,
@@ -30,7 +31,7 @@ from .sizes import (
     ttl_store,
 )
 from .sources import get_source
-from .sources.base import CIVITAI_BASES, REMOTE_LOOKUP_SEM, is_safe_model_path, slugify
+from .sources.base import CIVITAI_BASES, REMOTE_LOOKUP_SEM, slugify
 from .sources.civitai import version_files_as_records, version_meta_stamps
 from .sources.huggingface import (
     hf_head_commit,
@@ -371,36 +372,37 @@ def _import_hf_local_dir(st: StateStore, repo_id: str,
     (check_for_updates adopts the remote head as the baseline)."""
     local_dir = (local_dir or "").strip() or None
     if local_dir is None:
+        # Import-branch-specific semantics (kept HERE, not in the policy
+        # function — H1): local_dir=None is routed to the cache-mode
+        # branch by import_one's dispatch, so this guard is reachable
+        # via blank-string input only.
         return _refuse("local_dir is required to import a destination dir",
                        400)
-    if not os.path.isabs(local_dir):
-        local_dir = os.path.join(config.MODEL_ROOT, local_dir)
-    if not is_safe_model_path(local_dir):
-        return _refuse("local_dir must resolve to a path under "
-                       "$MODEL_ROOT or $HOT_MODEL_ROOT", 400)
-    if config.is_reserved_model_path(local_dir):
-        return _refuse("local_dir must not be under hf-ui's own "
-                       "state/civitai/cache sub-paths", 400)
-    if not os.path.isdir(local_dir):
-        return _refuse(f"destination dir not found: {local_dir}", 400)
-    try:
-        with os.scandir(local_dir) as it:
-            empty = next(it, None) is None
-    except OSError:
-        empty = True
-    if empty:
+    # H1 (themed project-wide review): the policy check is ONE function
+    # now (normalize + containment + reserved + existence + non-empty,
+    # the same hand-edited-request paranoia as the add route); this
+    # branch renders the verdict with its own wording.
+    verdict = check_local_dir(local_dir, require_existing=True,
+                              require_nonempty=True)
+    local_dir = verdict.path
+    if not verdict.ok:
+        if verdict.kind == "containment":
+            return _refuse("local_dir must resolve to a path under "
+                           "$MODEL_ROOT or $HOT_MODEL_ROOT", 400)
+        if verdict.kind == "reserved":
+            return _refuse("local_dir must not be under hf-ui's own "
+                           "state/civitai/cache sub-paths", 400)
+        if verdict.kind == "missing":
+            return _refuse(f"destination dir not found: {local_dir}", 400)
         return _refuse(f"destination dir is empty: {local_dir}", 400)
     mid = record_id_for("huggingface", repo_id=repo_id)
     if st.get(mid):
         return _refuse(f"model already tracked: {mid}", 409)
     # Single owner: two records sharing a local_dir would make either
     # record's delete/update rmtree/re-download the other's files.
-    rp = os.path.realpath(local_dir)
-    for other in st.models(strip_files=True).values():
-        if other.get("local_dir") \
-                and os.path.realpath(other["local_dir"]) == rp:
-            return _refuse(f"destination dir already tracked by "
-                           f"{other['id']}", 409)
+    owner = find_local_dir_owner(st, local_dir)
+    if owner is not None:
+        return _refuse(f"destination dir already tracked by {owner}", 409)
     rec = state_mod.new_record(
         id=mid, source="huggingface", name=repo_id, repo_id=repo_id,
         local_dir=local_dir, status="done",
