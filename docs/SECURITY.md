@@ -213,6 +213,21 @@ accepted by design; everything else was hardened.
   `HF_UI_ALLOW_OPEN_BIND=1` is set explicitly. The Docker entrypoint
   is unaffected: the container binds `0.0.0.0` internally, and
   host-side port mapping is the exposure control (see README).
+  **Accepted asymmetry (ratified in writing — themed project-wide
+  review, decision D1):** the refusal above is CLI-path-only by
+  design. `entrypoint.sh` — the Docker deployment path — binds
+  `0.0.0.0` inside the container with **no** refusal: inside a
+  container `0.0.0.0` is the ordinary bind, and the exposure control
+  is host-side port mapping plus network scope (an unpublished port
+  is unreachable). This asymmetry is a documented, accepted policy
+  decision under the same LAN threat model as every other accepted
+  risk in this document — not an oversight. If exposure beyond a
+  trusted LAN is ever contemplated, close the unit together:
+  TLS-terminating reverse proxy in front, Basic or OIDC auth
+  enabled, `HF_UI_OIDC_REDIRECT_URI` set explicitly when the proxy
+  presents a different public URL, and Civitai API key rotation as a
+  standing habit (the key rides `?token=…` on redirect hops — see
+  the Civitai bullets above).
 
 - **Cross-origin mutation (CSRF) in open mode (R8-SecF1).** Body-less
   POSTs to the mutating routes (`/hot`, `/unhot`, `/update`,
@@ -442,7 +457,21 @@ deployment story); the wiring-level mode matrix is pinned by
   (`pollAccepts()` — accept ONLY an HTTP 200 whose body carries a
   `models` array; the path where a 401 error envelope used to
   dead-end the UI on stale data) is now extracted into that block and
-  pinned. Accepted at LAN scale.
+  pinned. **Accepted in writing (ratified — themed project-wide
+  review, decision D2):** the larger residual is the same shape:
+  `render()` and the ~20 interaction handlers in the single-file UI
+  have no execution coverage at all, and there are zero DOM tests
+  (~45% of the frontend JS never runs). This is accepted as a
+  deliberate trade-off consistent with the zero-JS-dependency,
+  no-build-step design (the file is served verbatim from
+  `hf_ui/static/`), at the LAN threat model scale documented here.
+  XSS containment rests on the `esc()` discipline, which is verified
+  and test-pinned (`tests/frontend/helpers.test.mjs`); the CSP's
+  `script-src 'unsafe-inline'` makes CSP defense-in-depth only, not
+  an XSS blocker. Recorded alternative (not adopted): extract
+  `callOp`'s status→action decision into a marked pure block
+  testable with the existing `node --test` harness — revisit if the
+  frontend grows beyond this single file. Accepted at LAN scale.
 - **Civitai update checks (Bugs HIGH-1 / HIGH-2).** The check fetches
   the model and picks the LATEST version (newest `createdAt`); a new
   RELEASE is now detectable (previously only in-place mutation of the
