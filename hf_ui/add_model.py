@@ -10,19 +10,18 @@ lifespan-scoped runner slot, exactly like
 discovery.import_one(st, ...) receives its StateStore).
 """
 import logging
-import os
 from dataclasses import dataclass
 
-from . import config, discovery
+from . import discovery
 from . import state as state_mod
 from .jobs import JobRunner
+from .local_dir import check_local_dir
 from .records import record_id_for
 from .sources import CIVITAI_BASES, get_source
 from .sources.base import (
     REMOTE_LOOKUP_SEM,
     CandidatesError,
     RemoteLookupError,
-    is_safe_model_path,
     slugify,
 )
 from .util import ERR_RESPONSE_MAX, scrub_error
@@ -110,21 +109,11 @@ def add_one(*, source: str, name: str | None, local_dir: str | None,
     # like omitting the field.
     include = [p.strip() for p in (include or "").split(",") if p.strip()] or None
 
-    # H1: containment check on the client-supplied destination. huggingface_hub
-    # applies no sandboxing to local_dir, and the remote repo controls file
-    # names + content, so only paths inside the managed roots are allowed.
+    # H1: the client-supplied destination is policy-checked below
+    # (local_dir.check_local_dir): huggingface_hub applies no sandboxing
+    # to local_dir, and the remote repo controls file names + content, so
+    # only paths inside the managed roots are allowed.
     local_dir = (local_dir or "").strip() or None
-    # A RELATIVE local_dir is resolved against $MODEL_ROOT instead of
-    # erroring out (UI request): the process CWD is an arbitrary
-    # container path, so a bare "gguf/my-model" was previously refused
-    # by the containment check (realpath(CWD-relative) is under neither
-    # root). The natural reading of a relative destination is "under the
-    # models root" — normalize here, at the single entry point, so the
-    # record stores an absolute path and every downstream consumer
-    # (snapshot_download local_dir=, start_delete's rmtree guard) sees
-    # the same resolved location.
-    if local_dir is not None and not os.path.isabs(local_dir):
-        local_dir = os.path.join(config.MODEL_ROOT, local_dir)
     # R11-BugsL3: a local_dir sent with a non-Hugging-Face source was
     # silently ignored (CivitaiSource.start_download never reads
     # local_dir) — the record would track a model whose files land in
@@ -154,15 +143,22 @@ def add_one(*, source: str, name: str | None, local_dir: str | None,
         return None, AddRefusal(
             reason="revision is only supported for Hugging Face models",
             status_code=400)
-    if local_dir and not is_safe_model_path(local_dir):
-        return None, AddRefusal(
-            reason="local_dir must resolve to a path under "
-                   "$MODEL_ROOT or $HOT_MODEL_ROOT", status_code=400)
-    if local_dir and config.is_reserved_model_path(local_dir):
-        # L-NEW-2: reserved infrastructure sub-paths are not model dirs.
-        return None, AddRefusal(
-            reason="local_dir must not be under hf-ui's own "
-                   "state/civitai/cache sub-paths", status_code=400)
+    # H1 (themed project-wide review): the policy is ONE function now —
+    # check_local_dir normalizes (strip; relative -> under $MODEL_ROOT,
+    # the UI-request relative idiom) and applies strict containment +
+    # the L-NEW-2 reserved-path refusal. This route renders the
+    # verdict's kind as the add-route's HTTP wording. Called AFTER the
+    # source-specific refusals above — behaviorally identical, since
+    # those depend only on `local_dir is not None`.
+    verdict = check_local_dir(local_dir)
+    local_dir = verdict.path
+    if not verdict.ok:
+        reason = ("local_dir must resolve to a path under "
+                  "$MODEL_ROOT or $HOT_MODEL_ROOT"
+                  if verdict.kind == "containment" else
+                  "local_dir must not be under hf-ui's own "
+                  "state/civitai/cache sub-paths")
+        return None, AddRefusal(reason=reason, status_code=400)
 
     name = (name or "").strip()
     if not name:

@@ -89,6 +89,34 @@ def test_scan_depth_cap():
     assert discovery.discover_destination_dirs(set()) == []
 
 
+def test_scan_prunes_symlink_escape_from_root(tmp_path):
+    """The `realpath escape from the root` branch of
+    discover_destination_dirs: a symlinked dir under $MODEL_ROOT whose
+    target sits OUTSIDE the root is pruned from the scan (same
+    paranoia class as is_safe_model_path) — the outside dir's files
+    are never reported through the escape."""
+    real_model = _make_dest_dir("real-model")
+    outside = tmp_path / "outside-model"
+    outside.mkdir()
+    with open(outside / "model.gguf", "wb") as f:
+        f.write(b"x" * 8)
+    link = os.path.join(config.MODEL_ROOT, "escape-link")
+    os.symlink(str(outside), link)
+    try:
+        found = discovery.discover_destination_dirs(set())
+    finally:
+        # MODEL_ROOT is shared process-global in this suite — drop our
+        # symlink so it cannot leak into a sibling test (the autouse
+        # _clean_state fixture wipes the root before each test too).
+        if os.path.islink(link):
+            os.unlink(link)
+    assert real_model in found
+    assert link not in found
+    # The outside dir (and its files) must not be reachable through the
+    # pruned symlink — nothing from it may appear in the scan result.
+    assert not any(str(outside) in p for p in found)
+
+
 def test_discover_untracked_emits_dest_rows():
     d = _make_dest_dir("gguf/row-model")
     discovery.invalidate_discover_listing()

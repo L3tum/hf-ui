@@ -18,11 +18,11 @@ from starlette.responses import Response
 from . import auth, config, discovery, gguf, jobs, logbuf, oidc
 from . import state as state_mod
 from .add_model import add_one
+from .local_dir import check_local_dir, find_local_dir_owner
 from .reconcile import run_startup_reconciliation
 from .records import BUSY_STATUSES, MUTATING_STATUSES, NOTE_MAX_LENGTH, ModelRecord
 from .sizes import poll_hot_size, poll_record_size
 from .sources import get_source
-from .sources.base import is_safe_model_path
 from .update_checks import check_record
 from .util import ERR_RESPONSE_MAX, public_origin, scrub_error
 from .workflows import job_check_all, job_delete, job_download, job_import_all, job_make_hot
@@ -744,26 +744,32 @@ def set_local_dir(mid: str, req: LocalDirRequest) -> Response:
                                  "operation finishes")
     val = (req.local_dir or "").strip() or None
     if val is not None:
-        # Same relative-path idiom as the add route: a bare relative
-        # path means 'under $MODEL_ROOT'.
-        if not os.path.isabs(val):
-            val = os.path.join(config.MODEL_ROOT, val)
-        if not is_safe_model_path(val):
-            raise HTTPException(400, "local_dir must resolve to a path "
-                                     "under $MODEL_ROOT or "
-                                     "$HOT_MODEL_ROOT")
-        if config.is_reserved_model_path(val):
-            raise HTTPException(400, "local_dir must not be under hf-ui's "
-                                     "own state/civitai/cache sub-paths")
-        if not os.path.isdir(val):
+        # H1 (themed project-wide review): the policy check is ONE
+        # function now (check_local_dir: normalize + containment +
+        # reserved + existence); this route renders the verdict as HTTP
+        # with the route's own wording. The relative-path idiom (a bare
+        # relative path means 'under $MODEL_ROOT') lives inside it.
+        verdict = check_local_dir(val, require_existing=True)
+        val = verdict.path
+        if not verdict.ok:
+            if verdict.kind == "containment":
+                raise HTTPException(400, "local_dir must resolve to a path "
+                                         "under $MODEL_ROOT or "
+                                         "$HOT_MODEL_ROOT")
+            if verdict.kind == "reserved":
+                raise HTTPException(400, "local_dir must not be under hf-ui's "
+                                         "own state/civitai/cache sub-paths")
             raise HTTPException(400, "local_dir must be an existing "
                                      "directory")
-        rp = os.path.realpath(val)
-        for other in state_mod.store().models(strip_files=True).values():
-            if other["id"] != mid and other.get("local_dir") \
-                    and os.path.realpath(other["local_dir"]) == rp:
-                raise HTTPException(409, f"local_dir already tracked by "
-                                         f"{other['id']}")
+        # Single ownership — the shared scan (H1) refuses another
+        # record already claiming the dir (two records sharing a
+        # local_dir would make either one's delete/update destroy the
+        # other's files).
+        owner = find_local_dir_owner(state_mod.store(), val,
+                                     exclude_id=mid)
+        if owner is not None:
+            raise HTTPException(409, f"local_dir already tracked by "
+                                     f"{owner}")
     state_mod.store().update(mid, local_dir=val)
     # The dir just became (or stopped being) tracked — refresh the
     # discovery panel + the assign dropdowns immediately instead of up
