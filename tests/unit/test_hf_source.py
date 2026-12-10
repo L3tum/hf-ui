@@ -18,6 +18,7 @@ from hf_ui.sources.huggingface import (
     hf_head_commit,
     hf_repo_cache_dir,
     hf_repo_size,
+    remote_head_commit,
     repo_dir_name,
 )
 
@@ -906,3 +907,108 @@ def test_make_hot_reports_phases_and_sets_fallback_message(monkeypatch):
         "the failure reason must be user-visible, scrubbed into the message"
     if config.HF_TOKEN:
         assert config.HF_TOKEN not in record["message"]
+
+
+# ------------------------------------------------- remote_head_commit (H3)
+class TestRemoteHeadCommitDirect:
+    # H3 (themed project-wide review): the real remote_head_commit()
+    # body was never executed by any test — every prior site
+    # (tests/unit/test_dest_dirs.py, tests/api/test_dest_dir_api.py)
+    # monkeypatched the imported name away, and its failure mode is
+    # SILENT (None on any exception), so a contract regression would
+    # pass the whole suite green. These pins run the REAL function
+    # against a fake HfApi: timeout=30 wiring, revision forwarding,
+    # SHA_RE validation, except Exception -> None fail-soft.
+    #
+    # Mechanics: the module keeps a lazy singleton _HF_API (None until
+    # the first _hf_api() call); pinning it with monkeypatch.setattr
+    # makes _hf_api() return our fake without importing
+    # huggingface_hub (the same no-network idiom as _pin_hf_api
+    # above; monkeypatch restores the original value after each test).
+
+    SHA = "a" * 40   # 40 lowercase hex chars — qualifies util.SHA_RE
+
+    def test_revisionless_call_returns_sha_and_sends_only_timeout(self,
+                                                                  monkeypatch):
+        """H3 pin 1 (success + timeout wiring): the sha comes back
+        unchanged and repo_info received EXACTLY {"timeout": 30} —
+        no "revision" key (the conditional-kwargs contract keeps the
+        revision-less call byte-identical to the pre-revision shape).
+        """
+        import hf_ui.sources.huggingface as hf_src
+
+        calls = []
+
+        def repo_info(repo_id, **kw):
+            calls.append((repo_id, dict(kw)))
+            return types.SimpleNamespace(sha=self.SHA)
+
+        monkeypatch.setattr(hf_src, "_HF_API",
+                            types.SimpleNamespace(repo_info=repo_info))
+
+        assert remote_head_commit("org/repo") == self.SHA
+        assert calls == [("org/repo", {"timeout": 30})], \
+            "the revision-less call must carry EXACTLY timeout=30 (no revision key)"
+
+    def test_revision_forwarded_into_repo_info_kwargs(self, monkeypatch):
+        """H3 pin 2 (revision forwarding): the revision rides through
+        to repo_info — the recorded kwargs are EXACTLY
+        {"timeout": 30, "revision": "dev"} — and the sha is returned.
+        """
+        import hf_ui.sources.huggingface as hf_src
+
+        calls = []
+
+        def repo_info(repo_id, **kw):
+            calls.append((repo_id, dict(kw)))
+            return types.SimpleNamespace(sha=self.SHA)
+
+        monkeypatch.setattr(hf_src, "_HF_API",
+                            types.SimpleNamespace(repo_info=repo_info))
+
+        assert remote_head_commit("org/repo", revision="dev") == self.SHA
+        assert calls == [("org/repo", {"timeout": 30, "revision": "dev"})]
+
+    def test_repo_info_exception_settles_none_never_raises(self, monkeypatch):
+        """H3 pin 3 (fail-soft): ANY exception out of repo_info (a
+        wedged huggingface.co) settles to None — remote_head_commit
+        never raises (best-effort by contract: the caller keeps the
+        record unresolved and it settles on its first successful
+        update check)."""
+        import hf_ui.sources.huggingface as hf_src
+
+        def repo_info(repo_id, **kw):
+            raise ConnectionError("wedged huggingface.co")
+
+        monkeypatch.setattr(hf_src, "_HF_API",
+                            types.SimpleNamespace(repo_info=repo_info))
+
+        assert remote_head_commit("org/repo") is None
+
+    def test_non_sha_and_null_sha_are_rejected(self, monkeypatch):
+        """H3 pin 4 (SHA_RE validation): a .sha that is not 40
+        lowercase hex ("NOT-A-SHA") and a .sha of None both settle to
+        None — a mistagged tag or a null head must never be stamped
+        as a commit baseline."""
+        import hf_ui.sources.huggingface as hf_src
+
+        for bad in ("NOT-A-SHA", None):
+            # _bad=bad binds the loop value at def time (B023-safe).
+            def repo_info(repo_id, _bad=bad, **kw):
+                return types.SimpleNamespace(sha=_bad)
+
+            monkeypatch.setattr(hf_src, "_HF_API",
+                                types.SimpleNamespace(repo_info=repo_info))
+            assert remote_head_commit("org/repo") is None
+
+    def test_info_without_sha_attribute_settles_none(self, monkeypatch):
+        """H3 pin 5 (missing attribute): a repo_info return value with
+        NO .sha attribute at all (a bare object()) hits the
+        getattr(info, "sha", None) default -> None."""
+        import hf_ui.sources.huggingface as hf_src
+
+        monkeypatch.setattr(hf_src, "_HF_API",
+                            types.SimpleNamespace(
+                                repo_info=lambda repo_id, **kw: object()))
+
+        assert remote_head_commit("org/repo") is None
