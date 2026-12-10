@@ -221,6 +221,12 @@ def public_origin(request: "Request") -> tuple[str, str, int | None]:
     return scheme, host, port
 
 
+# Truncation cap for HTTP 400 response error strings (named so the
+# magic [:300] slice has a single owner — Linting N2; ERR_MESSAGE_MAX
+# and BUSY/MUTATING_STATUSES moved with their consumers — Arch Major 2/4).
+ERR_RESPONSE_MAX = 300  # HTTP 400 response `error` fields
+
+
 def scrub_error(msg: object) -> str:
     """Replace absolute container paths with $VAR names, then delegate the
     secret replacement to scrub_secrets (Arch M3 / Ponytail N3: the

@@ -23,8 +23,8 @@ from .util import scrub_error
 log = logging.getLogger("hf_ui.workflows")
 
 # Truncation cap for persisted error strings (named so the magic
-# [:500] slice has a single owner — Linting N2; ERR_RESPONSE_MAX stays
-# in server.py — Arch Major 2).
+# [:500] slice has a single owner — Linting N2; ERR_RESPONSE_MAX — the
+# HTTP-response-surface cap — lives in util.py — Arch Major 2).
 ERR_MESSAGE_MAX = 500   # state.json `message`/`error` fields
 
 # Themed review (Arch M2 + Tests m2): sleep between the import-all
