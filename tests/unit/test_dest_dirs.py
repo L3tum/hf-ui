@@ -352,3 +352,36 @@ def test_import_all_skips_dest_rows_without_repo_id(monkeypatch, caplog,
     with caplog.at_level("INFO", logger="hf_ui.workflows"):
         workflows.job_import_all()
     assert any("needs a repo id" in m for m in caplog.messages)
+
+
+# --------------------------------------------- H2 pins (themed review,
+# Tests Major-2): scan branches the old "Accepted untested branches"
+# table never adjudicated.
+
+def test_scan_returns_empty_when_model_root_absent(monkeypatch, tmp_path):
+    """discover_destination_dirs' MODEL_ROOT-absent early return —
+    the first-run case (nothing downloaded yet). The suite's conftest
+    always materializes $MODEL_ROOT, so the branch never fires
+    naturally; it is pointed at a nonexistent root directly."""
+    monkeypatch.setattr(config, "MODEL_ROOT", str(tmp_path / "absent-root"))
+    assert discovery.discover_destination_dirs(set()) == []
+
+
+def test_scan_reports_model_once_despite_symlink_alias(tmp_path):
+    """A symlink INSIDE $MODEL_ROOT pointing at an already-reported
+    model dir must not report the model a second time under the alias
+    (the `claimed` prune in discover_destination_dirs — the
+    defense-in-depth twin of the post-report descent block
+    `dirnames[:] = []`)."""
+    real_model = _make_dest_dir("alias-target-model")
+    link = os.path.join(config.MODEL_ROOT, "alias-link")
+    os.symlink(real_model, link)
+    try:
+        found = discovery.discover_destination_dirs(set())
+    finally:
+        if os.path.islink(link):
+            os.unlink(link)
+    assert real_model in found
+    assert link not in found
+    assert sum(1 for p in found if os.path.realpath(p)
+               == os.path.realpath(real_model)) == 1

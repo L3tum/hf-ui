@@ -1012,3 +1012,64 @@ class TestRemoteHeadCommitDirect:
                                 repo_info=lambda repo_id, **kw: object()))
 
         assert remote_head_commit("org/repo") is None
+
+
+# --------------------------------------- H2 pins (themed project-wide
+# review, Tests Major-2): the old "Accepted untested branches" table in
+# tests/README.md never adjudicated these security-relevant lines —
+# they are now executed directly instead of accepted.
+
+def test_seed_hot_from_local_dir_refuses_outside_root_local_dir():
+    """_seed_hot_from_local_dir's containment refusal (its
+    reserved-path twin was pinned, but the containment arm had never
+    executed): a poisoned record carrying an outside-root local_dir
+    is refused before anything is copied into the hot cache."""
+    record = state_mod.new_record(
+        id="org--ldcont", source="huggingface", name="org/ldcont",
+        repo_id="org/ldcont", status="done",
+        local_dir="/etc/passwd", remote_sha="a" * 40)
+    hot = os.path.join(config.HF_HOME_HOT, "hub", "org--ldcont")
+    with pytest.raises(RuntimeError,
+                       match="not inside a permitted model root"):
+        HuggingFaceSource()._seed_hot_from_local_dir(
+            record, "/etc/passwd", hot, None)
+    # The refusal precedes any FS mutation of the hot dir.
+    assert not os.path.exists(hot)
+
+
+def test_write_hot_refs_refuses_unsafe_revision_ref_names():
+    """_write_hot_refs' traversal refusal: a hand-edited state.json
+    revision of the form '../evil' is '/'-joined path components under
+    refs/ — it must be refused (warned + skipped), not materialized as
+    a file OUTSIDE refs/ (path traversal via the revision field)."""
+    src = HuggingFaceSource()
+    hot = os.path.join(config.HF_HOME_HOT, "hub", "unsafe-ref-model")
+    try:
+        src._write_hot_refs(hot, revision="../evil", sha="a" * 40)
+        # The safe ref (refs/main) is still written...
+        assert os.path.isfile(os.path.join(hot, "refs", "main"))
+        # ...but the traversal target was refused: no `evil` file at
+        # the hot root (or anywhere outside refs/).
+        assert not os.path.exists(os.path.join(hot, "evil"))
+    finally:
+        shutil.rmtree(hot, ignore_errors=True)
+
+
+def test_write_hot_refs_never_clobbers_existing_ref():
+    """_write_hot_refs' existing-ref skip: another record of the same
+    repo may already own the hot dir — a pre-existing refs/main is
+    NEVER overwritten (a successful verification pass re-points refs
+    at the remote head anyway)."""
+    src = HuggingFaceSource()
+    hot = os.path.join(config.HF_HOME_HOT, "hub", "clobber-model")
+    refs = os.path.join(hot, "refs")
+    os.makedirs(refs, exist_ok=True)
+    existing = "f" * 40
+    with open(os.path.join(refs, "main"), "w") as f:
+        f.write(existing + "\n")
+    try:
+        src._write_hot_refs(hot, None, "a" * 40)
+        with open(os.path.join(refs, "main")) as f:
+            assert f.read().strip() == existing   # untouched
+    finally:
+        shutil.rmtree(hot, ignore_errors=True)
