@@ -1,5 +1,6 @@
 """Hugging Face source: snapshot_download into the cold cache, make-hot via
-copytree + shared-blob repair + a hot-cache snapshot_download run."""
+copytree + shared-blob repair + a hot-cache snapshot_download run
+(destination-dir records seed the hot cache from their local_dir instead)."""
 import logging
 import os
 import shutil
@@ -255,6 +256,27 @@ def _hf_api() -> "HfApi":
     return _HF_API
 
 
+def remote_head_commit(repo_id: str, revision: str | None = None) -> str | None:
+    """Remote head commit sha for repo_id — the import-time capture for
+    destination-dir records (whose files carry no cache refs, so nothing
+    local can answer 'what commit are we on').
+
+    Best-effort by contract: ANY failure (offline, rate-limited, unknown
+    repo) returns None and the caller keeps the record unresolved — it
+    settles on its first successful update check (the Civitai F4 idiom;
+    see check_for_updates' baseline adoption). Callers run this under
+    the shared REMOTE_LOOKUP_SEM."""
+    try:
+        info_kwargs = {"timeout": 30}
+        if revision:
+            info_kwargs["revision"] = revision
+        info = _hf_api().repo_info(repo_id, **info_kwargs)
+    except Exception:
+        return None
+    sha = getattr(info, "sha", None)
+    return sha if sha and SHA_RE.match(sha) else None
+
+
 def _downloaded_commit_sha(repo_id: str, result: object) -> str | None:
     """Commit sha of what snapshot_download just wrote.
 
@@ -437,7 +459,18 @@ class HuggingFaceSource(ModelSource):
         record["last_update_check"] = now_iso()   # R6-Arch-1: util clock
         baseline = record.get("remote_sha") or hf_head_commit(repo_id)
         record["remote_last_modified"] = iso_value(getattr(info, "last_modified", None))
-        record["update_available"] = (info.sha != baseline) if baseline else None
+        if not baseline and info.sha:
+            # Imported destination-dir records start with NO baseline
+            # (no remote_sha captured at import, no local refs to
+            # resolve): adopt the remote head as the baseline on the
+            # first successful check — the Civitai import idiom
+            # ("settles on its first successful update check") —
+            # instead of returning None forever, which would pin the
+            # badge at '?' and never stamp a baseline at all.
+            record["remote_sha"] = info.sha
+            record["update_available"] = False
+        else:
+            record["update_available"] = (info.sha != baseline) if baseline else None
 
     # -- make hot ---------------------------------------------------------
 
@@ -454,38 +487,148 @@ class HuggingFaceSource(ModelSource):
         hf itself (a full re-download of terabytes would be pure waste).
         Only when the download pass fails (offline / rate-limited) does
         the make-hot settle on the copied files — with the failure said
-        OUT LOUD in the record message instead of hiding in the log."""
+        OUT LOUD in the record message instead of hiding in the log.
+
+        local_dir records (lifts the Arch m4 refusal): the files live in
+        the user's destination dir, not the cold cache, so the seed copy
+        comes from THERE — real files copied under
+        snapshots/<downloaded commit sha>/ + refs/<ref> written, which
+        is a valid HF cache layout the verification pass then finds
+        complete (it downloads nothing unless the remote head moved).
+        The local_dir itself is never modified: unhot/delete keep their
+        lossless semantics and updates keep their incremental
+        HEAD-per-file re-run."""
         repo_id = record["repo_id"]
-        cold = os.path.join(config.HF_HOME_COLD, "hub", repo_dir_name(repo_id))
         hot = os.path.join(config.HF_HOME_HOT, "hub", repo_dir_name(repo_id))
-        if not os.path.isdir(cold):
-            # R10-H1: a case-variant cold dir (original-case download on
-            # a case-sensitive FS) used to make make_hot fail
-            # permanently.
-            on_disk = hf_repo_dir_on_disk(config.HF_HOME_COLD, repo_id)
-            if on_disk is None:
-                raise RuntimeError(f"cold cache dir missing: {cold}")
-            cold = on_disk
+        local_dir = record.get("local_dir")
         os.makedirs(os.path.dirname(hot), exist_ok=True)
+        if local_dir:
+            self._seed_hot_from_local_dir(record, local_dir, hot, on_progress)
+            seed_label = "local_dir copy"
+        else:
+            cold = os.path.join(config.HF_HOME_COLD, "hub",
+                                repo_dir_name(repo_id))
+            if not os.path.isdir(cold):
+                # R10-H1: a case-variant cold dir (original-case download on
+                # a case-sensitive FS) used to make make_hot fail
+                # permanently.
+                on_disk = hf_repo_dir_on_disk(config.HF_HOME_COLD, repo_id)
+                if on_disk is None:
+                    raise RuntimeError(f"cold cache dir missing: {cold}")
+                cold = on_disk
+            if on_progress:
+                on_progress("copying cold cache to hot root...")
+            log.info("%s: copying %s -> %s", repo_id, cold, hot)
+            shutil.copytree(cold, hot, symlinks=True, dirs_exist_ok=True)
+            self._fix_shared_blob_links(hot)
+            seed_label = "local cold copy"
+        self._verify_hot_cache(record, repo_id, on_progress, seed_label)
+        record["hot"] = True
+        record["status"] = "done"
+        if not record.get("message"):
+            record["message"] = ""
+        log.info("%s: hot copy complete", repo_id)
+
+    def _seed_hot_from_local_dir(self, record: ModelRecord, local_dir: str,
+                                 hot: str,
+                                 on_progress: Callable[[str], None] | None) -> None:
+        """Seed the hot cache from a local_dir record's destination dir.
+
+        local_dir materialization writes REAL files under the repo's
+        directory structure — no blobs/, no snapshot symlinks — so the
+        seed copies them verbatim into snapshots/<sha>/ (the one slot
+        cache resolution looks in) and writes refs/<ref> -> sha so
+        OFFLINE consumers can resolve the cache at all. The verification
+        pass in _verify_hot_cache then HEAD-checks the seeded files and
+        downloads only what actually differs from the remote head — the
+        same cheap-skip behavior the cold-path copy gets from hf's blob
+        cache.
+
+        The COPY is deliberate (never a move): unhot/delete keep their
+        lossless semantics (the user's dir survives unhot) and updates
+        keep their incremental HEAD-per-file re-run against the still-
+        existing local_dir.
+
+        The sha comes from the download-time capture (record.remote_sha
+        — recorded precisely because local_dir mode leaves no resolvable
+        refs in the cold cache). Without it there is no honest snapshot
+        dir to seed, so the failure is loud instead of an empty hot copy.
+
+        Re-validation mirrors start_download: a hand-edited state.json
+        can carry a poisoned local_dir, and this copy would propagate it
+        into the hot cache."""
+        repo_id = record["repo_id"]
+        if not is_safe_model_path(local_dir):
+            raise RuntimeError(f"local_dir {local_dir} is not inside a "
+                               "permitted model root")
+        if config.is_reserved_model_path(local_dir):
+            raise RuntimeError(f"local_dir {local_dir} is a reserved hf-ui "
+                               "infrastructure path")
+        if not os.path.isdir(local_dir):
+            raise RuntimeError(f"local_dir missing: {local_dir}")
+        sha = record.get("remote_sha") or ""
+        if not SHA_RE.match(sha):
+            raise RuntimeError("no downloaded commit sha on record; cannot "
+                               "seed the hot cache from local_dir")
+        snap_dir = os.path.join(hot, "snapshots", sha)
         if on_progress:
-            on_progress("copying cold cache to hot root...")
-        log.info("%s: copying %s -> %s", repo_id, cold, hot)
-        shutil.copytree(cold, hot, symlinks=True, dirs_exist_ok=True)
-        self._fix_shared_blob_links(hot)
+            on_progress("copying local_dir files into the hot cache...")
+        log.info("%s: seeding hot cache from local_dir %s -> %s",
+                 repo_id, local_dir, snap_dir)
+        shutil.copytree(local_dir, snap_dir, symlinks=True, dirs_exist_ok=True)
+        self._write_hot_refs(hot, record.get("revision"), sha)
+
+    def _write_hot_refs(self, hot: str, revision: str | None,
+                        sha: str) -> None:
+        """Write refs/<ref> -> sha for the seeded snapshot.
+
+        refs/main is the default resolution path for offline consumers;
+        a revision-pinned record additionally gets refs/<revision> (hf
+        resolves branch/tag refs through the same file). Existing ref
+        files are never clobbered: another record of the same repo may
+        already own the hot dir, and a successful verification pass
+        re-points refs at the remote head anyway."""
+        refs = ["main"]
+        if revision and revision != "main":
+            refs.append(revision)
+        for ref in refs:
+            # A ref name is '/'-joined path components under refs/;
+            # refuse anything that would traverse out of it (hand-edited
+            # state.json again — same paranoia class as the local_dir
+            # re-validation above).
+            parts = ref.split("/")
+            if any(p in ("", ".", "..") or "\\" in p or "\x00" in p
+                   for p in parts):
+                log.warning("%s: refusing unsafe ref name %r",
+                            os.path.basename(hot), ref)
+                continue
+            ref_path = os.path.join(hot, "refs", *parts)
+            if os.path.exists(ref_path):
+                continue
+            os.makedirs(os.path.dirname(ref_path), exist_ok=True)
+            with open(ref_path, "w", encoding="utf-8") as f:
+                f.write(sha + "\n")
+
+    def _verify_hot_cache(self, record: ModelRecord, repo_id: str,
+                          on_progress: Callable[[str], None] | None,
+                          seed_label: str) -> None:
+        """Re-run snapshot_download against the HOT cache so anything
+        missing or corrupt gets (re)downloaded there. cache_dir= pins the
+        cache root per call (Arch Minor 4: no process-wide HF_HOME env
+        mutation), so this works in-process — no subprocess needed.
+
+        R6-Arch-4: this validation pass is network-bound — offline or
+        rate-limited runs raise here even though the seed copy above
+        already produced a complete local copy (asymmetric failure vs
+        the purely-local Civitai make-hot). The networked repair run
+        happens first; only ITS failure degrades to a warning, and
+        make-hot still settles done — not error — on the local copy
+        (the failure is said OUT LOUD in the record message, with
+        seed_label naming where that local copy came from)."""
         log.info("%s: verifying hot cache (snapshot_download with cache_dir=%s)",
                  repo_id, os.path.join(config.HF_HOME_HOT, "hub"))
-        # Re-run snapshot_download against the HOT cache so anything missing
-        # or corrupt gets (re)downloaded there. cache_dir= pins the cache
-        # root per call (Arch Minor 4: no process-wide HF_HOME env
-        # mutation), so this works in-process — no subprocess needed.
         from huggingface_hub import snapshot_download
 
-        # R6-Arch-4: this validation pass is network-bound — offline or
-        # rate-limited runs raise here even though the copytree above
-        # already produced a complete local copy (asymmetric failure vs
-        # the purely-local Civitai make-hot). The networked repair run
-        # happens first; only ITS failure degrades to a warning, and
-        # make-hot still settles done — not error — on the local copy.
         hot_kwargs = dict(
             repo_id=repo_id,
             token=config.HF_TOKEN or None,
@@ -519,14 +662,9 @@ class HuggingFaceSource(ModelSource):
             # Say it in the record too (UI request: more status messages) —
             # the old code hid this fallback in the log only, so the UI
             # claimed a verified hot copy that was never checked.
-            record["message"] = ("hot cache populated from the local cold "
-                                 "copy; live verification failed: "
+            record["message"] = ("hot cache populated from the " + seed_label
+                                 + "; live verification failed: "
                                  + scrub_error(scrubbed))[:200]
-        record["hot"] = True
-        record["status"] = "done"
-        if not record.get("message"):
-            record["message"] = ""
-        log.info("%s: hot copy complete", repo_id)
 
     def _fix_shared_blob_links(self, hot_repo_dir: str) -> None:
         """After copytree(symlinks=True), symlink targets that resolve OUTSIDE

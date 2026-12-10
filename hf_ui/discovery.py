@@ -30,7 +30,7 @@ from .sizes import (
     ttl_store,
 )
 from .sources import get_source
-from .sources.base import CIVITAI_BASES, REMOTE_LOOKUP_SEM, slugify
+from .sources.base import CIVITAI_BASES, REMOTE_LOOKUP_SEM, is_safe_model_path, slugify
 from .sources.civitai import version_files_as_records, version_meta_stamps
 from .sources.huggingface import (
     hf_head_commit,
@@ -38,6 +38,7 @@ from .sources.huggingface import (
     hf_repo_cache_dir,
     hf_repo_dir_on_disk,
     hf_repo_size,
+    remote_head_commit,
 )
 from .state import StateStore
 from .util import dir_size, scrub_error
@@ -65,15 +66,31 @@ def tracked_sets(records: dict[str, ModelRecord]) -> dict[str, set]:
                      if rec.get("repo_id")},
         "civitai_dirs": {rec["civitai_dir"] for rec in records.values()
                          if rec.get("civitai_dir")},
+        # Destination-dir models (local_dir records): their dirs must not
+        # resurface as importable 'unmanaged' candidates (a tracked model's
+        # own files are managed, not untracked) — and their subtrees are
+        # pruned from the scan entirely.
+        "local_dirs": {rec["local_dir"] for rec in records.values()
+                       if rec.get("local_dir")},
     }
 
 
 def discover_untracked(tracked_repo_ids: set, tracked_civitai_dirs: set,
-                       tracked_ids: frozenset = frozenset()) -> list[dict]:
+                       tracked_ids: frozenset = frozenset(),
+                       tracked_local_dirs: frozenset = frozenset()) -> list[dict]:
     """Models present on disk but not tracked in state.
 
     (Was server._discover — R12-ArchM2 move, behavior unchanged except
-    Perf M-2 below.)"""
+    Perf M-2 below.)
+
+    UI request (destination-dir discovery): a THIRD scan covers plain
+    model dirs under $MODEL_ROOT — files materialized by
+    snapshot_download(local_dir=...) or moved there by hand, which live
+    in NO cache layout and were previously invisible to import. The
+    repo id is not recoverable from loose files, so the row carries
+    repo_id=None and the UI asks for 'org/repo' before importing
+    (import_one's local_dir branch verifies the repo exists remotely).
+    """
     discovered = []
     hub_cold = os.path.join(config.HF_HOME_COLD, "hub")
     hub_hot = os.path.join(config.HF_HOME_HOT, "hub")
@@ -141,7 +158,101 @@ def discover_untracked(tracked_repo_ids: set, tracked_civitai_dirs: set,
             # Round-13 Perf F-2: the flag rides in the cached tuple.
             "hot": hot_dir,
         })
+    for dest in discover_destination_dirs_cached(set(tracked_local_dirs)):
+        discovered.append({
+            "source": "huggingface",
+            "dest_dir": dest,
+            # Not recoverable from loose files — the import UI asks for
+            # 'org/repo'; import_one's local_dir branch verifies the repo
+            # remotely (best-effort) before settling the record.
+            "repo_id": None,
+            "size_bytes": discover_dir_size(dest),
+            "hot": False,
+        })
     return discovered
+
+
+# Destination-dir discovery (UI request: import must see loose model
+# dirs under $MODEL_ROOT). A candidate is a directory that DIRECTLY
+# contains at least one file with a model-ish extension — destination
+# dirs from snapshot_download(local_dir=...) mirror the repo's file
+# layout, so weights/config files sit at the top or one level down, and
+# requiring one keeps random non-model folders out of the import panel.
+_MODEL_FILE_EXTS = (".safetensors", ".gguf", ".bin", ".pt", ".pth",
+                    ".ckpt", ".onnx")
+# Depth cap below $MODEL_ROOT: a destination dir is a top-level-ish
+# location the user chose; scanning arbitrarily deep would walk the
+# whole library (NFS/SMB) for marginal candidates.
+_DEST_SCAN_MAX_DEPTH = 4
+
+
+def discover_destination_dirs(tracked_local_dirs: set) -> list[str]:
+    """Untracked destination-dir style model dirs under $MODEL_ROOT.
+
+    Sorted, deterministic. Rules:
+    - a directory DIRECTLY containing a model-ish file is a candidate;
+    - its subtree belongs to it (reported once, never re-reported);
+    - reserved paths (civitai root, .hf-ui state dir, HF caches) are
+      pruned — the cache/civitai scans own those;
+    - a tracked record's local_dir and its subtree are pruned — a
+      tracked model's files are managed, not unmanaged;
+    - hidden dirs are skipped, symlinks never descend (os.walk default)
+      and a realpath escape from $MODEL_ROOT is refused (same paranoia
+      class as is_safe_model_path); deeper than _DEST_SCAN_MAX_DEPTH is
+      not descended.
+    """
+    root = config.MODEL_ROOT
+    if not os.path.isdir(root):
+        return []
+    root_real = os.path.realpath(root)
+    tracked_real = {os.path.realpath(p) for p in tracked_local_dirs if p}
+    found: list[str] = []
+    claimed: list[str] = []
+    for dirpath, dirnames, filenames in os.walk(root, topdown=True):
+        depth = 0 if dirpath == root else dirpath[len(root):].count(os.sep) + 1
+        keep = []
+        for name in dirnames:
+            if name.startswith("."):
+                continue
+            child = os.path.join(dirpath, name)
+            real = os.path.realpath(child)
+            if not real.startswith(root_real + os.sep):
+                continue                       # symlink escape from the root
+            if config.is_reserved_model_path(child):
+                continue                       # civitai / .hf-ui / HF caches
+            if any(real == t or real.startswith(t + os.sep)
+                   for t in tracked_real):
+                continue                       # a tracked model's own dir
+            if any(real == c or real.startswith(c + os.sep) for c in claimed):
+                continue                       # inside an already-reported dir
+            if depth >= _DEST_SCAN_MAX_DEPTH:
+                continue                       # depth cap
+            keep.append(name)
+        dirnames[:] = keep
+        if dirpath == root:
+            continue                           # $MODEL_ROOT itself is not a model
+        if any(f.lower().endswith(_MODEL_FILE_EXTS) for f in filenames):
+            found.append(dirpath)
+            claimed.append(os.path.realpath(dirpath))
+            dirnames[:] = []                   # the subtree belongs to it
+    return sorted(found)
+
+
+def discover_destination_dirs_cached(tracked_local_dirs: set) -> list[str]:
+    """TTL-cached discover_destination_dirs.
+
+    The recursive $MODEL_ROOT walk is the most expensive discovery scan
+    (it can cross NFS/SMB), so it rides the SAME TTL cache family as the
+    root listings — and the same invalidation: invalidate_discover_listing()
+    drops this key too, so an import/delete refreshes the panel (and the
+    assign-dropdown source) immediately instead of up to one TTL later."""
+    key = ("discover-dest-dirs",)
+    cached = ttl_lookup(key, DISCOVER_LIST_TTL_SECONDS)
+    if cached is not TTL_MISS:
+        return cached
+    v = discover_destination_dirs(tracked_local_dirs)
+    ttl_store(key, v)
+    return v
 
 
 def find_civitai_twin(models: dict, civitai_model_id: int) -> dict | None:
@@ -197,7 +308,8 @@ def invalidate_discover_listing() -> None:
     after a successful delete — indistinguishable from 'delete didn't
     remove everything'. Called by the delete job and the import tail."""
     with discover_cache_lock:
-        stale = [k for k in discover_cache if k[0] == "discover-listing"]
+        stale = [k for k in discover_cache
+                 if k[0] in ("discover-listing", "discover-dest-dirs")]
         for k in stale:
             discover_cache.pop(k, None)
 
@@ -235,9 +347,85 @@ def _refuse(reason: str, status_code: int) -> tuple[None, ImportRefusal]:
     return None, ImportRefusal(reason, status_code)
 
 
+def _import_hf_local_dir(st: StateStore, repo_id: str,
+                         local_dir: str) -> tuple[dict | None,
+                                                  ImportRefusal | None]:
+    """import_one's destination-dir branch: track loose model files under
+    $MODEL_ROOT as an HF local_dir record (UI request — these were
+    invisible to import before).
+
+    Validation mirrors the add route's local_dir rules (relative paths
+    resolve against $MODEL_ROOT; containment + reserved-path refusal —
+    the same hand-edited-request paranoia) plus an existence check: the
+    dir IS the evidence the model exists on disk (the cache-mode
+    branch's Arch m10 cache-dir check does not apply — these files were
+    never in a cache layout). An empty dir is refused: 'import' means
+    'track these files', and a seeded make-hot/update would find
+    nothing.
+
+    F4-for-HF: a best-effort remote sha capture (under the shared
+    REMOTE_LOOKUP_SEM, same 429 semantics as the Civitai branch) gives
+    the record its update-check baseline AND the sha make-hot's
+    local_dir seeding needs. A fetch failure keeps the (unresolved)
+    record — it settles on its first successful update check
+    (check_for_updates adopts the remote head as the baseline)."""
+    local_dir = (local_dir or "").strip() or None
+    if local_dir is None:
+        return _refuse("local_dir is required to import a destination dir",
+                       400)
+    if not os.path.isabs(local_dir):
+        local_dir = os.path.join(config.MODEL_ROOT, local_dir)
+    if not is_safe_model_path(local_dir):
+        return _refuse("local_dir must resolve to a path under "
+                       "$MODEL_ROOT or $HOT_MODEL_ROOT", 400)
+    if config.is_reserved_model_path(local_dir):
+        return _refuse("local_dir must not be under hf-ui's own "
+                       "state/civitai/cache sub-paths", 400)
+    if not os.path.isdir(local_dir):
+        return _refuse(f"destination dir not found: {local_dir}", 400)
+    try:
+        with os.scandir(local_dir) as it:
+            empty = next(it, None) is None
+    except OSError:
+        empty = True
+    if empty:
+        return _refuse(f"destination dir is empty: {local_dir}", 400)
+    mid = record_id_for("huggingface", repo_id=repo_id)
+    if st.get(mid):
+        return _refuse(f"model already tracked: {mid}", 409)
+    # Single owner: two records sharing a local_dir would make either
+    # record's delete/update rmtree/re-download the other's files.
+    rp = os.path.realpath(local_dir)
+    for other in st.models(strip_files=True).values():
+        if other.get("local_dir") \
+                and os.path.realpath(other["local_dir"]) == rp:
+            return _refuse(f"destination dir already tracked by "
+                           f"{other['id']}", 409)
+    rec = state_mod.new_record(
+        id=mid, source="huggingface", name=repo_id, repo_id=repo_id,
+        local_dir=local_dir, status="done",
+        message="imported (pre-existing model)")
+    if not REMOTE_LOOKUP_SEM.acquire(blocking=False):
+        # The upsert happens AFTER this block, so a budget-exhausted
+        # answer has no side effects (same as the Civitai branch).
+        return _refuse("too many concurrent imports in flight; "
+                       "retry shortly", 429)
+    try:
+        sha = remote_head_commit(repo_id)
+        if sha:
+            rec["remote_sha"] = sha
+        else:
+            log.warning("%s: remote sha fetch failed at import; record "
+                        "settles on the first update check", local_dir)
+    finally:
+        REMOTE_LOOKUP_SEM.release()
+    return settle_imported(st, rec, f"HF destination dir: {local_dir}"), None
+
+
 def import_one(st: StateStore, source: str, *, repo_id: str | None = None,
-               model_dir: str | None = None) -> tuple[dict | None,
-                                                     ImportRefusal | None]:
+               model_dir: str | None = None,
+               local_dir: str | None = None) -> tuple[dict | None,
+                                                       ImportRefusal | None]:
     """Import (track) ONE unmanaged on-disk model without downloading;
     never raises for an expected precondition.
 
@@ -281,6 +469,13 @@ def import_one(st: StateStore, source: str, *, repo_id: str | None = None,
         # twin of a tracked repo (record id + cache dir are
         # case-sensitive).
         repo_id = repo_id.lower()
+        # Destination-dir import (UI request): loose files under
+        # $MODEL_ROOT claimed as an HF record. The cache-dir existence
+        # check below does not apply — these files were never in a
+        # cache layout; the destination dir itself is the evidence the
+        # model exists on disk.
+        if local_dir is not None:
+            return _import_hf_local_dir(st, repo_id, local_dir)
         # Arch m10: verify the repo actually exists in the local cold
         # cache before tracking it — otherwise a client could fabricate
         # status="done" records for repos that are not on disk.

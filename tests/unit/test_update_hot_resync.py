@@ -6,8 +6,10 @@ the real routes, settle-to-error through the real job pool) live in
 tests/e2e/test_e2e_offline.py; these tests exercise `job_download`
 with updating=True directly — the real wrapper path, no routing.
 """
+import os
+
+from hf_ui import config, workflows
 from hf_ui import state as state_mod
-from hf_ui import workflows
 from hf_ui.sources.huggingface import HuggingFaceSource
 
 
@@ -83,3 +85,39 @@ def test_in_place_files_mutation_reaches_state_json(temp_store, monkeypatch):
     rec = temp_store.get("org--mut")
     assert [f["name"] for f in rec["files"]] == ["v1.bin", "v2.bin"], \
         f"R6-Arch-3: in-place files mutation lost, got {rec['files']!r}"
+
+
+def test_redownload_hot_local_dir_record_resyncs_hot(temp_store, monkeypatch):
+    """Re-download (updating=False) of a HOT local_dir record must
+    re-sync the hot copy: since destination-dir make-hot exists, the
+    pre-destination-dir-era skip ('hot record with local_dir —
+    impossible combo') is gone, and make_hot re-seeds the hot snapshots
+    from the just-refreshed destination dir. hot=True survives a failed
+    resync exactly as for cache-mode records."""
+    temp_store.upsert(state_mod.new_record(
+        id="org--ldhot", source="huggingface", name="org/ldhot",
+        repo_id="org/ldhot", status="done", hot=True,
+        local_dir=os.path.join(config.MODEL_ROOT, "ldhot")))
+
+    calls = []
+
+    def fake_start_download(_self, record, on_progress=None):
+        record["status"] = "done"
+        record["message"] = ""
+
+    def fake_make_hot(_self, record):
+        calls.append("resync")
+
+    monkeypatch.setattr(HuggingFaceSource, "start_download",
+                        fake_start_download)
+    monkeypatch.setattr(HuggingFaceSource, "make_hot", fake_make_hot)
+
+    workflows.job_download("org--ldhot", updating=False)
+
+    assert calls == ["resync"], \
+        "the hot copy must re-sync from the refreshed local_dir"
+    rec = temp_store.get("org--ldhot")
+    assert rec["status"] == "done"
+    assert rec["hot"] is True
+    # A re-download is NOT an update: the badge must be left alone.
+    assert rec["update_available"] is None

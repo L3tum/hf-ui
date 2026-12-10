@@ -6,7 +6,8 @@ clobbers concurrent field writes, the reserved hot-side infrastructure
 paths rejected by POST /api/models, the slugified Civitai import
 record-id, the tracked "--" repo that must not leak into "discovered",
 the list endpoint no longer shipping files[] metadata, and the
-Arch m4/m6 make-hot + add-route refusal contracts.
+Arch m4 make-hot contract (local_dir records ARE hottable now — seeded
+from the destination dir) + the m6 make-hot/add-route refusal contracts.
 """
 import os
 import time
@@ -244,24 +245,46 @@ def test_list_endpoint_does_not_ship_files_metadata(client):
     assert r2.json()["files"], "the detail endpoint returns the full record"
 
 
-def test_make_hot_local_dir_record_refused_400(client):
-    """Arch m4: a local_dir model's files live where the user pointed us,
-    never in the cold HF cache — make-hot must refuse with 400 instead
-    of 'succeeding' at copying nothing, and must not queue a job
-    (the record's status stays as it was)."""
+def test_make_hot_local_dir_record_accepted_and_settles(client, monkeypatch):
+    """Arch m4 (lifted): a local_dir HF model IS make-hottable now —
+    make-hot seeds the hot cache from the destination dir. The route
+    queues the job (202) and the job settles hot=True + status='done'
+    WITHOUT touching the user's local_dir, offline, against a faked
+    verification pass (no network in tests)."""
+    import huggingface_hub
+
     local_dir = os.path.join(config.MODEL_ROOT, "sub")
+    os.makedirs(local_dir, exist_ok=True)
+    with open(os.path.join(local_dir, "model.safetensors"), "wb") as f:
+        f.write(b"x" * 8)
     state_mod.store().upsert(
         state_mod.new_record(id="org--localdir", source="huggingface",
                              name="org/localdir", repo_id="org/localdir",
-                             status="done", local_dir=local_dir))
+                             status="done", local_dir=local_dir,
+                             remote_sha="a" * 40))
+
+    def fake_snapshot_download(**kw):
+        # Only the hot-hub verification call carries cache_dir=.
+        assert kw.get("cache_dir") == os.path.join(config.HF_HOME_HOT, "hub")
+        return "/tmp/fake-hot"
+
+    monkeypatch.setattr(huggingface_hub, "snapshot_download",
+                        fake_snapshot_download)
 
     r = client.post("/api/models/org--localdir/hot")
-    assert r.status_code == 400, r.text
-    assert "local_dir" in r.json()["error"], \
-        "the refusal must explain it is a local_dir model"
-    rec = state_mod.store().get("org--localdir")
-    assert rec["status"] == "done", \
-        "a refused make-hot must not queue a job or mutate the status"
+    assert r.status_code == 202, r.text
+
+    deadline = time.time() + 10
+    rec = {}
+    while time.time() < deadline:
+        rec = state_mod.store().get("org--localdir")
+        if rec["status"] in ("done", "error"):
+            break
+        time.sleep(0.05)
+    assert rec.get("hot") is True, f"make-hot must settle hot: {rec}"
+    assert rec["status"] == "done", f"make-hot must settle done: {rec}"
+    assert os.path.isfile(os.path.join(local_dir, "model.safetensors")), \
+        "the user's local_dir must survive make-hot (copy, never move)"
 
 
 def test_make_hot_runner_shutting_down_says_why(client, monkeypatch):

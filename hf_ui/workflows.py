@@ -177,35 +177,35 @@ def job_download(record_id: str, updating: bool = False) -> None:
         # date". `before` is the pre-job snapshot, so before["hot"] is
         # the pre-update hot state.
         if before.get("hot"):
-            if record.get("source") == "huggingface" and record.get("local_dir"):
-                # impossible combo — the make-hot route rejects
-                # local_dir models, so they can never be hot.
-                log.info("%s: hot record with local_dir; skipping hot "
-                         "resync", label)
-            else:
-                try:
-                    src.make_hot(record)
-                except Exception as e:
-                    # R6-B1: the cold update already succeeded — settle
-                    # from the scrubbed exception text only (make_hot may
-                    # have partially mutated `record`), and keep
-                    # hot=True: the stale hot copy is still the last
-                    # working copy (recover via re-running update, or
-                    # delete + re-make-hot).
-                    msg = ("update applied to cold copy but hot resync "
-                           "failed: " + scrub_error(e))[:ERR_MESSAGE_MAX]
-                    # Security L-1: scrub the traceback (same treatment
-                    # as the outer except below).
-                    log.error("%s: hot resync failed:\n%s", label,
-                              scrub_error(traceback.format_exc()))
-                    # R8-S1: shared error-settle tail (msg is already
-                    # scrubbed + truncated above). No op tag: the record
-                    # is hot=True here, so the make-hot route can never
-                    # be reached for it — the recovery path is re-running
-                    # the update.
-                    _settle_error(record_id, msg)
-                    _persist_sizes(record_id)
-                    return
+            # R6-B1: the hot copy must serve what the download just
+            # wrote. All three combos resync through make_hot now:
+            # cache-mode re-verifies the hot cache (snapshot_download
+            # against $HF_HOME_HOT), and a local_dir record (hot since
+            # destination-dir make-hot was introduced) re-seeds the hot
+            # snapshots from the just-refreshed destination dir.
+            try:
+                src.make_hot(record)
+            except Exception as e:
+                # R6-B1: the cold update already succeeded — settle
+                # from the scrubbed exception text only (make_hot may
+                # have partially mutated `record`), and keep
+                # hot=True: the stale hot copy is still the last
+                # working copy (recover via re-running update, or
+                # delete + re-make-hot).
+                msg = ("update applied to cold copy but hot resync "
+                       "failed: " + scrub_error(e))[:ERR_MESSAGE_MAX]
+                # Security L-1: scrub the traceback (same treatment
+                # as the outer except below).
+                log.error("%s: hot resync failed:\n%s", label,
+                          scrub_error(traceback.format_exc()))
+                # R8-S1: shared error-settle tail (msg is already
+                # scrubbed + truncated above). No op tag: the record
+                # is hot=True here, so the make-hot route can never
+                # be reached for it — the recovery path is re-running
+                # the update.
+                _settle_error(record_id, msg)
+                _persist_sizes(record_id)
+                return
         # MEDIUM-2: measure + persist sizes BEFORE settling status=done —
         # _persist_sizes() re-reads the record via st.get() and no-ops if
         # it is gone; persisting "done" first would leave a record that
@@ -443,13 +443,25 @@ def job_import_all() -> None:
     sets = discovery.tracked_sets(st.models(strip_files=True))
     items = discovery.discover_untracked(sets["repo_ids"],
                                          sets["civitai_dirs"],
-                                         sets["ids"])
+                                         sets["ids"],
+                                         sets["local_dirs"])
     imported = skipped = failed = 0
     for item in items:
         # Themed review (Lint): both .get()s can be absent/None (a
         # hand-built discovery item) — fall back to "?" so log lines
         # never read "import-all: None raised".
         label = item.get("repo_id") or item.get("model_dir") or "?"
+        # Destination-dir rows (UI request): the repo id is not
+        # recoverable from loose files, so bulk import cannot settle
+        # them — they need the import panel's 'org/repo' prompt. Skip
+        # (counted skipped, not failed: nothing went wrong), leaving
+        # them in the panel for a per-row import.
+        if item.get("source") == "huggingface" and item.get("dest_dir") \
+                and not item.get("repo_id"):
+            skipped += 1
+            log.info("import-all: %s: destination dir needs a repo id; "
+                     "import it from the panel", item["dest_dir"])
+            continue
         try:
             rec, refusal = discovery.import_one(
                 st, item["source"],

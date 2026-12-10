@@ -267,6 +267,191 @@ def test_hf_make_hot_offline_validation_settles_done(monkeypatch, caplog):
         "the token must be scrubbed from the logged exception"
 
 
+# --------------------------------------------------- make_hot (local_dir seed)
+def _make_local_dir(repo_id: str, sha: str, revision: str | None = None):
+    """Build a destination dir with a flat + a nested file, and a record
+    shaped like a finished local_dir download (remote_sha captured)."""
+    local_dir = os.path.join(config.MODEL_ROOT, "ld", repo_id.split("/")[1])
+    os.makedirs(os.path.join(local_dir, "sub"), exist_ok=True)
+    with open(os.path.join(local_dir, "weights.safetensors"), "wb") as f:
+        f.write(b"x" * 16)
+    with open(os.path.join(local_dir, "sub", "config.json"), "wb") as f:
+        f.write(b"{}")
+    record = state_mod.new_record(
+        id=repo_id.replace("/", "--"), source="huggingface",
+        name=repo_id, repo_id=repo_id, status="done", local_dir=local_dir,
+        remote_sha=sha, revision=revision)
+    return local_dir, record
+
+
+def test_hf_make_hot_local_dir_seeds_snapshots_and_refs(monkeypatch):
+    """A local_dir record seeds the hot cache from the destination dir:
+    real files land under snapshots/<remote_sha>/ (flat AND nested),
+    refs/main points at that sha, and the verification pass runs against
+    the HOT cache (cache_dir=) where it finds the seeded files."""
+    import huggingface_hub
+
+    sha = "b" * 40
+    local_dir, record = _make_local_dir("org/ldrepo", sha)
+
+    seen = {}
+
+    def fake_snapshot_download(**kw):
+        seen.update(kw)
+        return "/tmp/fake-hot"
+
+    monkeypatch.setattr(huggingface_hub, "snapshot_download",
+                        fake_snapshot_download)
+
+    HuggingFaceSource().make_hot(record)
+
+    hot_repo = os.path.join(config.HF_HOME_HOT, "hub",
+                            repo_dir_name("org/ldrepo"))
+    assert os.path.isfile(os.path.join(hot_repo, "snapshots", sha,
+                                       "weights.safetensors")), \
+        "the flat destination file must be seeded under snapshots/<sha>/"
+    assert os.path.isfile(os.path.join(hot_repo, "snapshots", sha,
+                                       "sub", "config.json")), \
+        "nested destination files must keep their relative structure"
+    with open(os.path.join(hot_repo, "refs", "main"), encoding="utf-8") as f:
+        assert f.read().strip() == sha, \
+            "refs/main must resolve to the seeded snapshot for offline loads"
+    assert seen.get("cache_dir") == os.path.join(config.HF_HOME_HOT, "hub"), \
+        "the verification pass must run against the HOT cache"
+    assert record["hot"] is True and record["status"] == "done"
+    assert os.path.isfile(os.path.join(local_dir, "weights.safetensors")), \
+        "the user's local_dir must survive make-hot (copy, never move)"
+
+
+def test_hf_make_hot_local_dir_revision_writes_revision_ref(monkeypatch):
+    """A revision-pinned local_dir record gets refs/<revision> beside
+    refs/main, and the verification pass verifies THAT revision."""
+    import huggingface_hub
+
+    sha = "c" * 40
+    _local_dir, record = _make_local_dir("org/ldrev", sha, revision="v1.2.3")
+
+    seen = {}
+
+    def fake_snapshot_download(**kw):
+        seen.update(kw)
+        return "/tmp/fake-hot"
+
+    monkeypatch.setattr(huggingface_hub, "snapshot_download",
+                        fake_snapshot_download)
+
+    HuggingFaceSource().make_hot(record)
+
+    hot_repo = os.path.join(config.HF_HOME_HOT, "hub",
+                            repo_dir_name("org/ldrev"))
+    for ref in ("main", "v1.2.3"):
+        with open(os.path.join(hot_repo, "refs", ref), encoding="utf-8") as f:
+            assert f.read().strip() == sha, f"refs/{ref} must point at the sha"
+    assert seen.get("revision") == "v1.2.3"
+
+
+def test_hf_make_hot_local_dir_offline_validation_settles_done(monkeypatch,
+                                                               caplog):
+    """Same R6-Arch-4 degradation as the cold path, with the seed source
+    named: the seeded local_dir copy settles hot=True + done even when
+    the live verification fails, and the record message says where the
+    copy came from."""
+    import huggingface_hub
+
+    sha = "d" * 40
+    _local_dir, record = _make_local_dir("org/ldoff", sha)
+
+    def fake_snapshot_download(**kw):
+        if kw.get("cache_dir") == os.path.join(config.HF_HOME_HOT, "hub"):
+            raise RuntimeError("connection reset")
+        return "/tmp/fake-cold"
+
+    monkeypatch.setattr(huggingface_hub, "snapshot_download",
+                        fake_snapshot_download)
+
+    with caplog.at_level("WARNING", logger="hf_ui.huggingface"):
+        HuggingFaceSource().make_hot(record)
+
+    assert record["hot"] is True and record["status"] == "done"
+    assert "local_dir copy" in record["message"], \
+        "the offline fallback must name the local_dir seed source"
+
+
+def test_hf_make_hot_local_dir_unhot_keeps_local_dir(monkeypatch):
+    """The COPY-not-move contract end to end: unhot removes the hot repo
+    dir but the user's destination dir — the only copy the update path
+    can incrementally re-check — must survive untouched."""
+    import huggingface_hub
+
+    sha = "e" * 40
+    local_dir, record = _make_local_dir("org/ldunhot", sha)
+    monkeypatch.setattr(huggingface_hub, "snapshot_download",
+                        lambda **kw: "/tmp/fake-hot")
+
+    src = HuggingFaceSource()
+    src.make_hot(record)
+    hot_repo = os.path.join(config.HF_HOME_HOT, "hub",
+                            repo_dir_name("org/ldunhot"))
+    assert os.path.isdir(hot_repo)
+
+    src.unhot(record)
+
+    assert not os.path.isdir(hot_repo)
+    assert record["hot"] is False and record["hot_size_bytes"] == 0
+    assert os.path.isfile(os.path.join(local_dir, "weights.safetensors")), \
+        "unhot must never destroy the user's local_dir"
+
+
+def test_hf_make_hot_local_dir_missing_dir_fails_loud(monkeypatch):
+    """A local_dir that vanished (deleted behind our back) must fail the
+    job loudly, not produce an empty 'verified' hot copy."""
+    import huggingface_hub
+
+    sha = "f" * 40
+    _local_dir, record = _make_local_dir("org/ldgone", sha)
+    import shutil as _shutil
+    _shutil.rmtree(record["local_dir"])
+    monkeypatch.setattr(huggingface_hub, "snapshot_download",
+                        lambda **kw: pytest.fail(
+                            "verification must not run on a failed seed"))
+
+    with pytest.raises(RuntimeError, match="local_dir missing"):
+        HuggingFaceSource().make_hot(record)
+    assert record["hot"] is False
+
+
+def test_hf_make_hot_local_dir_no_sha_fails_loud():
+    """Without the download-time sha capture there is no honest snapshot
+    dir to seed — refuse instead of writing an unresolvable hot cache."""
+    import huggingface_hub
+
+    _local_dir, record = _make_local_dir("org/ldnosha", "a" * 40)
+    record["remote_sha"] = None
+    with unittest.mock.patch.object(
+            huggingface_hub, "snapshot_download",
+            lambda **kw: pytest.fail("verification must not run")), \
+            pytest.raises(RuntimeError, match="commit sha"):
+        HuggingFaceSource().make_hot(record)
+    assert record["hot"] is False
+
+
+def test_hf_make_hot_local_dir_reserved_path_fails_loud():
+    """A hand-edited state.json carrying a local_dir inside hf-ui's own
+    infrastructure dirs must be refused before anything is copied."""
+    import huggingface_hub
+
+    record = state_mod.new_record(
+        id="org--ldres", source="huggingface", name="org/ldres",
+        repo_id="org/ldres", status="done",
+        local_dir=config.HF_HOME_COLD, remote_sha="a" * 40)
+    with unittest.mock.patch.object(
+            huggingface_hub, "snapshot_download",
+            lambda **kw: pytest.fail("verification must not run")), \
+            pytest.raises(RuntimeError, match="reserved"):
+        HuggingFaceSource().make_hot(record)
+    assert record["hot"] is False
+
+
 def test_hf_unhot_removes_hot_dir_and_resets_hot_size_bytes():
     """Arch Minor 9 regression: unhot must zero hot_size_bytes like the
     Civitai source does, or _enrich() keeps re-walking a removed dir."""

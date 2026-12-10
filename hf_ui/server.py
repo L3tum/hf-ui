@@ -837,7 +837,8 @@ def list_models() -> dict:
     return {"models": models,
             "discovered": discovery.discover_untracked(sets["repo_ids"],
                                                       sets["civitai_dirs"],
-                                                      sets["ids"])}
+                                                      sets["ids"],
+                                                      sets["local_dirs"])}
 
 
 @app.get("/api/models/{mid}")
@@ -912,15 +913,6 @@ def make_hot(mid: str) -> Response:
             "error": f"model is in an error state "
                      f"({detail[:ERR_RESPONSE_MAX]}); retry the download "
                      "before making it hot"})
-    # Arch m4: a local_dir model's files live where the user pointed us,
-    # never in the cold HF cache — make-hot would "succeed" (nothing to
-    # copy) while the record stays hot=False and _persist_sizes walks a
-    # dir that never existed.
-    if rec.get("source") == "huggingface" and rec.get("local_dir"):
-        return JSONResponse(status_code=400, content={
-            "error": "make-hot is not supported for models downloaded "
-                     "with a local_dir (their files never land in the "
-                     "cold HF cache)"})
     return _queue_model_job(mid, job_make_hot, mid)
 
 
@@ -960,9 +952,106 @@ def unhot(mid: str) -> Response:
     return {"hot": False}
 
 
+class LocalDirRequest(BaseModel):
+    # local_dir starts with "local_" -> silence Pydantic's namespace warning
+    model_config = ConfigDict(protected_namespaces=())
+
+    # Same cap as AddModelRequest.local_dir. None = clear the assignment.
+    local_dir: str | None = Field(default=None, max_length=1024)
+
+
+@app.post("/api/models/{mid}/local-dir")
+def set_local_dir(mid: str, req: LocalDirRequest) -> Response:
+    """Assign (or clear) a destination dir on a tracked HF record (UI
+    request: imported models get a dropdown of untracked model dirs
+    under $MODEL_ROOT).
+
+    Semantics of an assignment — the SAME field the add route sets, so
+    the whole existing behavior graph applies: updates re-run
+    snapshot_download(local_dir=...) INTO it (incremental), make-hot
+    seeds the hot cache from it (snapshots/<sha>/ + refs), and DELETE
+    rmtree()s it. That last one is why the validation is strict:
+    - containment ($MODEL_ROOT/$HOT_MODEL_ROOT) + reserved-path refusal
+      (the add route's rules verbatim — a hostile local_dir would
+      otherwise become a delete-rmtree primitive);
+    - the dir must exist;
+    - single ownership — another record already claiming the dir is a
+      409 (two records sharing a local_dir would make either one's
+      delete/update destroy the other's files).
+
+    Clearing (null) is the inverse and always allowed for HF records.
+    Synchronous by design (same class as the unhot route): it is a
+    validated field write, not file work."""
+    rec = _record_or_404(mid)
+    if rec.get("source") != "huggingface":
+        # R11-BugsL3 idiom: local_dir is HF-only — a Civitai record with
+        # a local_dir would track a model whose files are never there.
+        raise HTTPException(400, "local_dir is only supported for "
+                                 "Hugging Face models")
+    if rec.get("status") in BUSY_STATUSES:
+        raise HTTPException(409, "model is busy; retry when the current "
+                                 "operation finishes")
+    val = (req.local_dir or "").strip() or None
+    if val is not None:
+        # Same relative-path idiom as the add route: a bare relative
+        # path means 'under $MODEL_ROOT'.
+        if not os.path.isabs(val):
+            val = os.path.join(config.MODEL_ROOT, val)
+        if not is_safe_model_path(val):
+            raise HTTPException(400, "local_dir must resolve to a path "
+                                     "under $MODEL_ROOT or "
+                                     "$HOT_MODEL_ROOT")
+        if config.is_reserved_model_path(val):
+            raise HTTPException(400, "local_dir must not be under hf-ui's "
+                                     "own state/civitai/cache sub-paths")
+        if not os.path.isdir(val):
+            raise HTTPException(400, "local_dir must be an existing "
+                                     "directory")
+        rp = os.path.realpath(val)
+        for other in state_mod.store().models(strip_files=True).values():
+            if other["id"] != mid and other.get("local_dir") \
+                    and os.path.realpath(other["local_dir"]) == rp:
+                raise HTTPException(409, f"local_dir already tracked by "
+                                         f"{other['id']}")
+    state_mod.store().update(mid, local_dir=val)
+    # The dir just became (or stopped being) tracked — refresh the
+    # discovery panel + the assign dropdowns immediately instead of up
+    # to one listing TTL later (settle_imported's idiom).
+    discovery.invalidate_discover_listing()
+    return {"id": mid, "local_dir": val}
+
+
 @app.post("/api/models/{mid}/update", status_code=202)
 def update_model(mid: str) -> JSONResponse:
     return _queue_model_job(mid, job_download, mid, True)
+
+
+@app.post("/api/models/{mid}/redownload", status_code=202)
+def redownload_model(mid: str) -> Response:
+    """Queue a PLAIN re-run of the download job — the UI's 'verify'
+    button (UI request: re-call snapshot_download to confirm everything
+    is downloaded).
+
+    Deliberately NOT the update route: no update check runs and the
+    update_available badge is left alone (job_download(updating=False)
+    settles without clearing it) — this is a completeness/repair pass,
+    not a version bump. The HF side re-runs snapshot_download, which
+    HEAD-checks every file and fetches only missing/changed ones (the
+    same cheap-skip an update's re-download gets); a hot record then
+    re-syncs the hot copy through the job's shared hot-resync tail
+    (make_hot re-verifies the hot cache the same way).
+
+    HF-only by contract: the Civitai downloader re-STREAMS every file
+    (its resume logic only saves partial attempts), so a 'verify' click
+    there would silently move gigabytes — refused with 400 instead of
+    surprising the user."""
+    rec = _record_or_404(mid)
+    if rec.get("source") != "huggingface":
+        return JSONResponse(status_code=400, content={
+            "error": "re-download (snapshot verification) is only "
+                     "supported for Hugging Face models — Civitai "
+                     "re-downloads re-stream every file"})
+    return _queue_model_job(mid, job_download, mid)
 
 
 @app.delete("/api/models/{mid}", status_code=202)
@@ -1034,6 +1123,10 @@ class ImportRequest(BaseModel):
     source: str = Field(max_length=64)
     repo_id: str | None = Field(default=None, max_length=256)
     model_dir: str | None = Field(default=None, max_length=256)
+    # Destination-dir import (UI request): an existing loose model dir
+    # under $MODEL_ROOT claimed as an HF local_dir record. Same cap as
+    # AddModelRequest.local_dir.
+    local_dir: str | None = Field(default=None, max_length=1024)
 
 
 @app.post("/api/discovered/import")
@@ -1073,7 +1166,8 @@ def import_discovered(req: ImportRequest) -> Response:
     """
     st = state_mod.store()
     rec, refusal = discovery.import_one(st, req.source, repo_id=req.repo_id,
-                                        model_dir=req.model_dir)
+                                        model_dir=req.model_dir,
+                                        local_dir=req.local_dir)
     if rec is not None:
         return rec
     return JSONResponse(status_code=refusal.status_code,

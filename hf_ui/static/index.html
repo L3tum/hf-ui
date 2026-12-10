@@ -156,6 +156,16 @@
   .disc-item .nm { flex: 1; font-weight: 600; }
   .disc-item .nm small { display: block; font-weight: 400; color: var(--muted); font-family: var(--mono); font-size: 11px; }
   .disc-empty { color: var(--muted); font-size: 13px; }
+  /* destination-dir rows: inline repo-id prompt + assign dropdown */
+  .disc-repo {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 6px;
+    color: var(--text); font-family: var(--mono); font-size: 12px; padding: 5px 8px;
+    width: 180px;
+  }
+  .dest-sel {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 6px;
+    color: var(--text); font-size: 12px; padding: 3px 4px; max-width: 170px;
+  }
   /* Discovered panel header: .filter-row idiom (flex row, button
      right-aligned via the flex:1 spacer) but vertically centered —
      the h2 and the button have different intrinsic heights */
@@ -403,14 +413,34 @@ function noteHtml(m) {
   if (!m.note) return "";
   return `<span class="note-line" title="${esc(m.note)}">${esc(m.note)}</span>`;
 }
-function rowHtml(m) {
+// UI request: tracked HF models get a dropdown to assign a destination
+// dir from the untracked dirs discovery found under $MODEL_ROOT (the
+// same list the import panel offers — already-tracked dirs never appear).
+// Assigning sets the record's local_dir: updates sync INTO it, make-hot
+// seeds the hot cache from it, and Delete removes it (the title warns).
+// pure (no DOM access) so it stays testable in the marked block: the
+// untracked destination-dir list is passed IN by render(), never read
+// from global state.
+function destSelHtml(m, discovered) {
+  if (m.source !== "huggingface") return "";
+  const dests = (discovered || []).filter((d) => d.dest_dir);
+  const cur = m.local_dir || "";
+  const opts = [`<option value=""${cur ? "" : " selected"}>assign dir…</option>`];
+  if (cur) opts.push(`<option value="${esc(cur)}" selected>${esc(cur)}</option>`);
+  for (const d of dests) opts.push(`<option value="${esc(d.dest_dir)}">${esc(d.dest_dir)}</option>`);
+  if (cur) opts.push(`<option value="__clear__">clear assignment</option>`);
+  return `<select class="dest-sel" data-dest-for="${esc(m.id)}" ${m.busy ? "disabled" : ""}
+      title="destination dir under $MODEL_ROOT — updates sync into it, make-hot seeds from it; Delete removes the dir">${opts.join("")}</select>`;
+}
+function rowHtml(m, discovered) {
   // `busy` comes from the API (single source of truth = BUSY_STATUSES in
   // server.py; the JS no longer mirrors that list — Ponytail N1).
   const busy = !!m.busy;
   const canAct = !busy;
-  // Arch m10: an HF model downloaded with local_dir never lands in the
-  // cold cache, so make-hot would fail deterministically -- don't offer it.
-  const canMakeHot = canAct && !(m.source === "huggingface" && m.local_dir);
+  // local_dir models ARE make-hottable now: make-hot seeds the hot cache
+  // from the destination dir (snapshots/<sha>/ + refs), so the button is
+  // offered for every actionable record.
+  const canMakeHot = canAct;
   // Round-14: a record pinned to an HF revision shows it next to the repo id.
   const rid = m.repo_id
     ? esc(m.repo_id) + (m.revision ? ` @ ${esc(m.revision)}` : "")
@@ -428,6 +458,10 @@ function rowHtml(m) {
   const sizeTxt = m.hot && m.hot_size_bytes
     ? `${humanSize(m.size_bytes)}<span class="msg">+ ${humanSize(m.hot_size_bytes)} hot</span>`
     : humanSize(m.size_bytes);
+  const verifyBtn = m.source === "huggingface" && canAct
+    ? `<button class="small" data-action="redownload" data-id="${esc(m.id)}"
+        title="re-runs the download: HEAD-checks every file, fetches only missing/changed ones, re-verifies the hot copy">verify</button>`
+    : "";
   return `<tr>
     <td class="name-cell"><span class="nm">${nameLink(m)}</span> ${srcBadge(m)}
         <span class="rid">${rid}</span>${noteHtml(m)}</td>
@@ -438,14 +472,30 @@ function rowHtml(m) {
     <td class="dt">${fmtDate(m.downloaded_at)}</td>
     <td class="dt">${fmtDate(m.publish_date)}</td>
     <td><div class="act-cell">${updateCell}
+        ${verifyBtn}
         <button class="small" data-action="check-one" data-id="${esc(m.id)}" ${busy ? "disabled" : ""}>check</button></div></td>
     <td><div class="act-cell">${hotCell}</div></td>
     <td><div class="act-cell">
+        ${destSelHtml(m, discovered)}
         <button class="small" data-action="note" data-id="${esc(m.id)}">Note</button>
         <button class="small danger" data-action="delete" data-id="${esc(m.id)}" ${busy ? "disabled" : ""}>Delete</button></div></td>
   </tr>`;
 }
 function discItemHtml(d) {
+  // Destination-dir rows (UI request): loose model dirs under
+  // $MODEL_ROOT that no record tracks. The repo id is not recoverable
+  // from the files, so the row carries an inline 'org/repo' prompt and
+  // the Import button posts BOTH the repo id and the dir.
+  if (d.dest_dir) {
+    return `<div class="disc-item">
+    <span class="nm">${esc(d.dest_dir)}
+      <small>destination dir (untracked; files stay where they are)</small></span>
+    <span class="sz">${humanSize(d.size_bytes)}</span>
+    <input class="disc-repo" id="disc-repo-${esc(d.dest_dir)}" placeholder="org/repo"
+           title="Hugging Face repo id (org/repo) these files belong to" />
+    <button class="small primary" data-action="import-dest" data-dir="${esc(d.dest_dir)}">Import</button>
+  </div>`;
+  }
   const isHf = d.source === "huggingface";
   const nm = isHf ? d.repo_id : (d.model_id ? `Civitai #${d.model_id}` : d.cache_dir);
   const sub = isHf ? `cache: ${esc(d.cache_dir)}` : `dir: ${esc(d.cache_dir)}`;
@@ -805,10 +855,10 @@ async function probeAuthStatus() {
 // execute them against hostile records.
 function render() {
   const models = filterModels(lastData.models, filter, searchQuery);
-  $("rows").innerHTML = models.length
-    ? models.map(rowHtml).join("")
-    : '<tr class="empty"><td colspan="8">No models tracked yet. Add one above.</td></tr>';
   const disc = lastData.discovered || [];
+  $("rows").innerHTML = models.length
+    ? models.map((m) => rowHtml(m, disc)).join("")
+    : '<tr class="empty"><td colspan="8">No models tracked yet. Add one above.</td></tr>';
   $("discovered").innerHTML = disc.length
     ? disc.map(discItemHtml).join("")
     : '<span class="disc-empty">none — every model on disk is tracked</span>';
@@ -951,6 +1001,7 @@ document.addEventListener("click", async (e) => {
     case "make-hot": await callOp(`/api/models/${encodeURIComponent(id)}/hot`, id); break;
     case "unhot":    await callOp(`/api/models/${encodeURIComponent(id)}/unhot`, id); break;
     case "update":   await callOp(`/api/models/${encodeURIComponent(id)}/update`, id); break;
+    case "redownload": await callOp(`/api/models/${encodeURIComponent(id)}/redownload`, id); break;
     case "check-one":await checkOne(id); break;
     case "note":     openNote(id); break;
     case "delete":   askDelete(id); break;
@@ -962,7 +1013,44 @@ document.addEventListener("click", async (e) => {
       if (payload) await importDisc(payload);
       break;
     }
+    case "import-dest": {
+      // Destination-dir row: the repo id comes from the row's inline
+      // prompt (loose files do not carry it), the dir from data-dir.
+      const item = el.closest(".disc-item");
+      const input = item && item.querySelector(".disc-repo");
+      const rid = ((input && input.value) || "").trim().toLowerCase();
+      if (!/^[^/\\\s]+\/[^/\\\s]+$/.test(rid)) {
+        toast("enter the Hugging Face repo id (org/repo) first", true);
+        return;
+      }
+      await importDisc({ source: "huggingface", repo_id: rid,
+                         local_dir: el.dataset.dir });
+      break;
+    }
   }
+});
+
+// Destination-dir assignment (UI request): a select change POSTs the
+// newly chosen dir (or clears it). Same click-delegation spirit, but
+// selects speak 'change', not 'click'.
+document.addEventListener("change", async (e) => {
+  const el = e.target.closest("select.dest-sel");
+  if (!el || el.disabled) return;
+  const id = el.dataset.destFor;
+  const val = el.value;
+  if (!val) return;   // placeholder re-picked: no-op
+  const { status, body: rb } = await post(
+    `/api/models/${encodeURIComponent(id)}/local-dir`,
+    { local_dir: val === "__clear__" ? null : val });
+  if (status === 0) return;   // R8-Archm4: fetch rejected; api() toasted
+  if (status >= 400) {
+    toast((rb && (rb.error || rb.detail)) || "assignment failed", true);
+  } else if (val === "__clear__") {
+    toast("destination dir cleared");
+  } else {
+    toast(`destination dir assigned — Delete will remove that dir`);
+  }
+  refresh();
 });
 
 // --------------------------------------------------------------- delete

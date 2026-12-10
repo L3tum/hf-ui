@@ -50,7 +50,14 @@ port 8080 is reachable beyond your LAN.
   each item goes through the same per-model import core as the per-row
   **Import** button); it queues unconditionally, so with a
   fully-managed library the job simply logs its no-op summary and
-  exits.
+  exits. Loose **destination dirs** under `$MODEL_ROOT` (files
+  materialized by `snapshot_download(local_dir=...)` or moved there by
+  hand) are discovered too: their repo id is not recoverable from the
+  files, so the row carries an `org/repo` prompt, and importing records
+  them as HF `local_dir` models (a best-effort remote sha capture gives
+  the record its update baseline; without it the first successful update
+  check adopts one). Destination-dir rows are skipped by import-all —
+  they need the per-row repo-id prompt.
 - **Delete**: removes cold + hot copies (guarded to `$MODEL_ROOT` /
   `$HOT_MODEL_ROOT`) and the state record.
 - **Normalize GGUF links**: one button creates the stable-name symlinks
@@ -236,6 +243,12 @@ Civitai files live in `$MODEL_ROOT/civitai/<modelId>-<slug>/` (cold) and
   fix shared-blob symlinks whose target resolves outside the repo dir (copy
   the matching file from the cold hub root) → verify/complete with
   `snapshot_download(repo_id, cache_dir=$HF_HOME_HOT/hub)` in-process.
+  A `local_dir` record seeds the hot cache from its destination dir
+  instead: its real files are COPIED under `snapshots/<remote_sha>/` and
+  `refs/main` (+ `refs/<revision>` for revision-pinned records) is
+  written, so the verification pass finds a complete cache and re-downloads
+  nothing unless the remote head moved. The destination dir itself is
+  never touched (unhot/delete stay lossless; updates stay incremental).
 - **Updating a HOT model**: the update re-downloads into the cold root,
   then re-syncs the hot copy (make-hot runs again) so the hot copy serves
   the new version instead of silently keeping the old one. If the hot
@@ -275,6 +288,7 @@ Civitai files live in `$MODEL_ROOT/civitai/<modelId>-<slug>/` (cold) and
 | POST | `/api/models/{id}/hot` | queue make-hot → 202 |
 | POST | `/api/models/{id}/unhot` | remove hot copy only |
 | POST | `/api/models/{id}/update` | re-download current remote state → 202 |
+| POST | `/api/models/{id}/redownload` | 'verify' (HF only): re-runs the download job without an update check — snapshot_download HEAD-checks every file and fetches only missing/changed ones; a hot record re-verifies/re-syncs its hot copy; the update badge is left alone → 202 |
 | DELETE | `/api/models/{id}` | queue delete → 202 |
 | POST | `/api/models/{id}/check-updates` | check this model now |
 | POST | `/api/models/check-updates` | check all → 202 background job — body `{"force": bool}` required (422 without); `{"queued": true, "force": ...}` when accepted, `{"queued": false, "reason": "check already running"}` when the job is already running |
@@ -282,7 +296,8 @@ Civitai files live in `$MODEL_ROOT/civitai/<modelId>-<slug>/` (cold) and
 | GET | `/api/auth/login` | OIDC mode only: 302 to the IdP's authorization endpoint (400 envelope when OIDC is not configured; 502 envelope when the IdP's metadata fetch fails) |
 | GET | `/api/auth/callback?code=&state=` | OIDC mode only: ends the flow — sets the session cookie + 302 to `/` (unknown/expired `state` → 400 envelope; code exchange / id_token verification failure → 401 envelope) |
 | POST | `/api/auth/logout` | deletes the session cookie → `{"ok": true}`; no auth required by design |
-| POST | `/api/discovered/import` | track an existing on-disk model without downloading; for Civitai dirs a best-effort remote metadata fetch records version id + files so the update badge settles |
+| POST | `/api/models/{id}/local-dir` | assign (or clear) a destination dir on a tracked HF record (`{"local_dir": path}` / `null`); validated like the add route (containment, reserved paths, must exist) + single-ownership 409; updates sync into it, make-hot seeds from it, delete removes it |
+| POST | `/api/discovered/import` | track an existing on-disk model without downloading; for Civitai dirs a best-effort remote metadata fetch records version id + files so the update badge settles; for HF destination dirs pass `local_dir` (plus `repo_id`) |
 | POST | `/api/discovered/import-all` | import every unmanaged on-disk model → 202 background job — `{"queued": true}` whenever the runner accepts (even for a fully-managed library; the job then logs its no-op summary and exits); refusals are `{"queued": false, "reason": "import already running"}` while a previous import-all still holds the key, or `{"queued": false, "reason": "server is shutting down"}` when the JobRunner has shut down (server exiting) |
 | POST | `/api/normalize-gguf` | create the `model.gguf` / `mmproj.gguf` / `draft.gguf` symlinks in every dir under `$MODEL_ROOT/gguf`; returns the per-dir summary (`{linked, unchanged, skipped, missing, dirs[]}`) |
 
