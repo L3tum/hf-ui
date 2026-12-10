@@ -16,6 +16,7 @@ from hf_ui import state as state_mod
 from hf_ui.local_dir import (
     LocalDirVerdict,
     check_local_dir,
+    check_persisted_local_dir,
     find_local_dir_owner,
 )
 
@@ -34,6 +35,64 @@ def test_relative_input_resolves_under_model_root():
     v = check_local_dir("gguf/foo")
     assert v.path == os.path.join(config.MODEL_ROOT, "gguf", "foo")
     assert v.ok is True and v.kind is None
+
+
+def test_persisted_policy_checks_stored_value_as_is():
+    """H1 follow-up (post-review fix): the job-time policy
+    (check_persisted_local_dir) checks the stored value AS-IS — NO
+    normalization — byte-identically to the pre-H1 per-site checks
+    (`record.get("local_dir")` was never stripped at job time)."""
+    # A relative value in a persisted record: CWD-resolved by the
+    # predicates' realpaths (pytest runs from the repo root) -> under
+    # neither managed root -> containment refusal. The SAME value through
+    # the entry-point policy is anchored under $MODEL_ROOT and would pass
+    # — that contrast is exactly why the two functions exist.
+    rel = "definitely-not-under-any-managed-root"
+    v = check_persisted_local_dir(rel)
+    assert not v.ok and v.kind == "containment"
+    assert v.path == rel  # raw as-stored: NOT re-anchored, NOT stripped
+    v2 = check_local_dir(rel)
+    assert v2.ok is True and v2.path == os.path.join(config.MODEL_ROOT, rel)
+
+
+def test_persisted_policy_refuses_whitespace_only_stored_value():
+    """The byte-identity case that motivated check_persisted_local_dir:
+    the pre-H1 job-time code ran `if local_dir and not
+    is_safe_model_path(local_dir)` on the UNSTRIPPED record value, so a
+    whitespace-only stored local_dir ("   " is truthy) was CHECKED and
+    refused by containment — while the entry-point contract reads a blank
+    client value as "omitted". check_persisted_local_dir must reproduce
+    the job-time behavior exactly."""
+    v = check_persisted_local_dir("   ")
+    assert not v.ok and v.kind == "containment" and v.path == "   "
+    # Entry-point policy reads the same input as "no path" (omitted).
+    v2 = check_local_dir("   ")
+    assert v2.ok is True and v2.path is None and v2.kind is None
+
+
+def test_persisted_policy_falsy_values_are_no_path_ok():
+    # The old sites' `if local_dir:` guard: None / "" = nothing to check.
+    for raw in (None, ""):
+        v = check_persisted_local_dir(raw)
+        assert v.ok is True and v.kind is None
+
+
+def test_persisted_policy_reserved_and_missing_kinds():
+    # Reserved infrastructure sub-path (L-NEW-2): same refusal as
+    # pre-H1, byte-identical.
+    p = os.path.join(config.MODEL_ROOT, "civitai")
+    v = check_persisted_local_dir(p)
+    assert not v.ok and v.kind == "reserved"
+    # require_existing: the _seed_hot site's os.path.isdir gate.
+    missing = os.path.join(config.MODEL_ROOT, "not-there")
+    v2 = check_persisted_local_dir(missing, require_existing=True)
+    assert not v2.ok and v2.kind == "missing"
+    # A real dir inside the root: ok (the normal-record case — entry
+    # points persist exactly this shape).
+    ok_dir = os.path.join(config.MODEL_ROOT, "persisted-ok")
+    os.makedirs(ok_dir, exist_ok=True)
+    v3 = check_persisted_local_dir(ok_dir, require_existing=True)
+    assert v3.ok is True and v3.path == ok_dir
 
 
 def test_whitespace_is_stripped():

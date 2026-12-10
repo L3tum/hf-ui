@@ -8,7 +8,7 @@ from collections.abc import Callable
 from typing import TYPE_CHECKING
 
 from .. import config
-from ..local_dir import check_local_dir
+from ..local_dir import check_persisted_local_dir
 from ..records import ModelRecord
 
 # R6-Arch-1: now_iso() moved to util.py (leaf clock utility).
@@ -338,10 +338,12 @@ class HuggingFaceSource(ModelSource):
         # a local_dir INSIDE $MODEL_ROOT, e.g. hf-ui's own civitai
         # root). Fires BEFORE snapshot_download is invoked.
         # H1 (themed project-wide review): the re-check is the shared
-        # policy function (local_dir.check_local_dir); this site raises
-        # RuntimeError from the verdict.
+        # job-time policy function (local_dir.check_persisted_local_dir)
+        # — the value is checked AS STORED (no normalization),
+        # byte-identically to the pre-H1 per-site check; this site
+        # raises RuntimeError from the verdict.
         if local_dir:
-            verdict = check_local_dir(local_dir)
+            verdict = check_persisted_local_dir(local_dir)
             if not verdict.ok:
                 if verdict.kind == "containment":
                     raise RuntimeError(f"local_dir {local_dir} is not "
@@ -562,12 +564,15 @@ class HuggingFaceSource(ModelSource):
         can carry a poisoned local_dir, and this copy would propagate it
         into the hot cache."""
         repo_id = record["repo_id"]
-        # H1 (themed project-wide review): the shared policy check
-        # (containment + reserved + existence) raised from this site's
-        # verdict — the docstring's re-validation paranoia (a
+        # H1 (themed project-wide review): the shared job-time policy
+        # check (containment + reserved + existence) raised from this
+        # site's verdict — the docstring's re-validation paranoia (a
         # hand-edited state.json can carry a poisoned local_dir) now
-        # applies to the same shared check as every other site.
-        verdict = check_local_dir(local_dir, require_existing=True)
+        # applies to the same shared policy function as every other
+        # job-time site. check_persisted_local_dir checks the value AS
+        # STORED (no normalization) — the pre-H1 byte-identical
+        # semantics.
+        verdict = check_persisted_local_dir(local_dir, require_existing=True)
         if not verdict.ok:
             if verdict.kind == "containment":
                 raise RuntimeError(f"local_dir {local_dir} is not inside a "
@@ -748,11 +753,13 @@ class HuggingFaceSource(ModelSource):
             # R8-ArchM2: a poisoned state.json record could otherwise
             # rmtree hf-ui's own infrastructure dirs — a local_dir
             # INSIDE $MODEL_ROOT passes the containment check below.
-            # Containment-first (inside check_local_dir) keeps the
-            # existing error message for outside-root paths unchanged.
+            # Containment-first (inside check_persisted_local_dir) keeps
+            # the existing error message for outside-root paths unchanged.
             # H1 (themed project-wide review): the re-check is the
-            # shared policy function, raised BEFORE rmtree.
-            verdict = check_local_dir(local_dir)
+            # shared job-time policy function (checks the value AS
+            # STORED — pre-H1 byte-identical semantics), raised BEFORE
+            # rmtree.
+            verdict = check_persisted_local_dir(local_dir)
             if not verdict.ok:
                 if verdict.kind == "containment":
                     raise RuntimeError(
