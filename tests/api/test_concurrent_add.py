@@ -20,6 +20,7 @@ import os
 
 from hf_ui import config, server
 from hf_ui import state as state_mod
+from hf_ui.sources.base import REMOTE_LOOKUP_SEM
 
 
 def test_concurrent_add_same_model_is_202_not_503(client, monkeypatch):
@@ -77,16 +78,16 @@ def test_add_civitai_429_when_remote_slots_held(client):
     /api/models (civitai) must refuse with 429 — not run the
     up-to-30 s synchronous remote resolve and pin an anyio worker.
     (The HF path does no remote call and is NOT gated by the sem.)"""
-    for _ in range(server._MAX_CONCURRENT_REMOTE_LOOKUPS):
-        server.REMOTE_LOOKUP_SEM.acquire()
+    for _ in range(config.MAX_CONCURRENT_REMOTE_CALLS):
+        REMOTE_LOOKUP_SEM.acquire()
     try:
         r = client.post("/api/models",
                         json={"source": "civitai.com", "name": "some-model"})
         assert r.status_code == 429, r.text
         assert "too many concurrent adds in flight" in r.json()["error"]
     finally:
-        for _ in range(server._MAX_CONCURRENT_REMOTE_LOOKUPS):
-            server.REMOTE_LOOKUP_SEM.release()
+        for _ in range(config.MAX_CONCURRENT_REMOTE_CALLS):
+            REMOTE_LOOKUP_SEM.release()
 
 
 def test_import_civitai_429_when_remote_slots_held(client):
@@ -96,8 +97,8 @@ def test_import_civitai_429_when_remote_slots_held(client):
     upsert happens after the fetch block, so nothing gets tracked)."""
     os.makedirs(os.path.join(config.CIVITAI_DIR_COLD, "123-test-model"),
                 exist_ok=True)
-    for _ in range(server._MAX_CONCURRENT_REMOTE_LOOKUPS):
-        server.REMOTE_LOOKUP_SEM.acquire()
+    for _ in range(config.MAX_CONCURRENT_REMOTE_CALLS):
+        REMOTE_LOOKUP_SEM.acquire()
     try:
         r = client.post("/api/discovered/import",
                         json={"source": "civitai.com",
@@ -105,7 +106,7 @@ def test_import_civitai_429_when_remote_slots_held(client):
         assert r.status_code == 429, r.text
         assert "too many concurrent imports in flight" in r.json()["error"]
     finally:
-        for _ in range(server._MAX_CONCURRENT_REMOTE_LOOKUPS):
-            server.REMOTE_LOOKUP_SEM.release()
+        for _ in range(config.MAX_CONCURRENT_REMOTE_CALLS):
+            REMOTE_LOOKUP_SEM.release()
     assert state_mod.store().get("civitai-123-test-model") is None, \
         "a 429 must not have upserted the record"

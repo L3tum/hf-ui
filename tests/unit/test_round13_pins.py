@@ -106,13 +106,34 @@ def test_remote_call_budget_constant_wired_into_all_limiter_sites():
     check-all fan-out pool width) must all read from ONE shared
     documented budget constant (config.MAX_CONCURRENT_REMOTE_CALLS) —
     the pre-fix code carried two local literals plus a nested
-    executor width not counted against any shared budget."""
+    executor width not counted against any shared budget.
+
+    One shared WIDTH constant (config.MAX_CONCURRENT_REMOTE_CALLS)
+    wired into THREE INDEPENDENT limiter sites: _CHECK_SEM (server.py,
+    built from _MAX_CONCURRENT_CHECKS), REMOTE_LOOKUP_SEM
+    (sources/base.py — the add/import remote-lookup budget acquired
+    by add_model.add_one + discovery.import_one), and
+    workflows.job_check_all's nested pool (max_workers=config.
+    MAX_CONCURRENT_REMOTE_CALLS). The server-side width alias that
+    used to shadow it is gone (H4 cleanup) — the pin
+    now measures the REAL object's capacity: non-blocking acquires
+    until one fails (the drain idiom from
+    tests/unit/test_dest_dirs.py / test_import_one.py), then EXACTLY
+    that many releases, so the semaphore is left fully released for
+    other tests."""
     import hf_ui.server as server_mod
     from hf_ui import config
+    from hf_ui.sources.base import REMOTE_LOOKUP_SEM
 
     assert server_mod._MAX_CONCURRENT_CHECKS \
         == config.MAX_CONCURRENT_REMOTE_CALLS, \
         "the check semaphore must be sized from the shared budget"
-    assert server_mod._MAX_CONCURRENT_REMOTE_LOOKUPS \
-        == config.MAX_CONCURRENT_REMOTE_CALLS, \
-        "the remote-lookup semaphore must be sized from the shared budget"
+    held = 0
+    while REMOTE_LOOKUP_SEM.acquire(blocking=False):
+        held += 1
+    try:
+        assert held == config.MAX_CONCURRENT_REMOTE_CALLS, \
+            "REMOTE_LOOKUP_SEM's capacity must equal the shared budget"
+    finally:
+        for _ in range(held):
+            REMOTE_LOOKUP_SEM.release()

@@ -192,7 +192,7 @@ accepted by design; everything else was hardened.
   add and import routes (R6-P4): the Civitai `resolve()` call on
   `POST /api/models` (up to 30 s `_search`/`fetch_model`) and the
   Civitai metadata fetch on `POST /api/discovered/import` are bounded
-  by `_MAX_CONCURRENT_REMOTE_LOOKUPS = 4` (`REMOTE_LOOKUP_SEM`, defined in `sources/base.py` and acquired directly by both the routes and `discovery.import_one`), refusing
+  by `REMOTE_LOOKUP_SEM` (defined in `sources/base.py` at width `config.MAX_CONCURRENT_REMOTE_CALLS = 4` and acquired directly by both the routes and `discovery.import_one`), refusing
   with 429 past the cap — otherwise an open-mode hostile LAN client
   opening >40 concurrent Civitai adds/imports could starve polling
   and every other route. The HF paths make no remote calls and stay
