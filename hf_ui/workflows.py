@@ -85,12 +85,24 @@ def _apply_job_changes(record_id: str, before: dict, after: dict) -> None:
     that ran mid-download). Re-read current state and write only the
     job's delta; drop the result entirely if the record was removed
     mid-job (H5: no resurrecting stale copies).
-    """
+
+    `status` is deliberately EXCLUDED from the delta: both jobs that call
+    this settle their terminal status explicitly afterwards
+    (_persist_job_success / _settle_error), and those runs are ordered
+    AFTER _persist_sizes (MEDIUM-2: 'measure + persist sizes BEFORE
+    settling status=done'). Letting the delta write status='done' early
+    broke exactly that invariant — a poll (or the e2e poll-wait) could
+    observe done in the window before the sizes landed and read
+    size_bytes=None (CI failure 2026-12-10). The transient job status
+    ('downloading'/'making_hot'/'updating') stays visible until the
+    settle, which is also the honest UI state while a hot resync is
+    still running."""
     st = state_mod.store()
     if st.get(record_id) is None:
         log.warning("%s: record removed mid-job, dropping result", record_id)
         return
-    changed = {k: v for k, v in after.items() if before.get(k) != v}
+    changed = {k: v for k, v in after.items()
+               if k != "status" and before.get(k) != v}
     if changed:
         st.update(record_id, **changed)
 

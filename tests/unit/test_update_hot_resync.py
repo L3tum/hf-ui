@@ -121,3 +121,42 @@ def test_redownload_hot_local_dir_record_resyncs_hot(temp_store, monkeypatch):
     assert rec["hot"] is True
     # A re-download is NOT an update: the badge must be left alone.
     assert rec["update_available"] is None
+
+
+def test_status_done_not_visible_before_sizes_persist(temp_store, monkeypatch):
+    """CI-race pin (2026-12-10): _apply_job_changes used to persist the
+    job's status delta (pending -> done) BEFORE _persist_sizes ran, so
+    a poll (the e2e _wait_status) could observe status='done' while
+    size_bytes was still None. Status transitions must settle only via
+    _persist_job_success/_settle_error, which run after the sizes are
+    in — the size measurement must see the record still busy."""
+    temp_store.upsert(state_mod.new_record(
+        id="org--race", source="huggingface", name="org/race",
+        repo_id="org/race", status="pending"))
+
+    statuses_at_measure = []
+    real_record_size = workflows.record_size
+
+    def spy_record_size(rec):
+        statuses_at_measure.append(
+            state_mod.store().get("org--race")["status"])
+        return real_record_size(rec)
+
+    monkeypatch.setattr(workflows, "record_size", spy_record_size)
+
+    def fake_start_download(_self, record, on_progress=None):
+        record["status"] = "done"
+        record["message"] = ""
+        record["remote_sha"] = "a" * 40
+
+    monkeypatch.setattr(HuggingFaceSource, "start_download",
+                        fake_start_download)
+
+    workflows.job_download("org--race")
+
+    assert statuses_at_measure == ["downloading"], \
+        ("sizes must be measured while the record is still busy — "
+         f"observed {statuses_at_measure}")
+    rec = temp_store.get("org--race")
+    assert rec["status"] == "done"
+    assert rec["size_bytes"] is not None
