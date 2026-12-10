@@ -10,7 +10,6 @@ verification (L-NEW-4).
 import hashlib
 import json
 import os
-import tempfile
 
 import pytest
 import requests
@@ -1043,6 +1042,27 @@ def test_civitai_make_hot_part_junk_only_raises(monkeypatch):
     assert record["status"] != "done"
 
 
+def test_civitai_make_hot_reports_cold_to_hot_progress(monkeypatch):
+    """defensive-branch pin (civitai.py L765): once the cold dir has
+    PASSED the no-completed-files guard (at least one usable, non-.part
+    file), make_hot reports the exact progress line through
+    on_progress — the UI's job-progress surface for the make-hot job."""
+    cold = os.path.join(config.CIVITAI_DIR_COLD, "42-prog")
+    os.makedirs(cold)
+    with open(os.path.join(cold, "w.bin"), "wb") as f:
+        f.write(b"model-bytes")
+
+    src = CivitaiSource("https://civitai.com")
+    record = state_mod.new_record(id="civitai-42-prog", source="civitai.com",
+                                  name="prog", civitai_dir="42-prog")
+    progress = []
+    src.make_hot(record, on_progress=progress.append)
+
+    assert progress == ["copying cold dir to hot root..."], \
+        "the cold->hot copy must report its exact progress line"
+    assert record["hot"] is True
+
+
 def test_civitai_unhot_removes_hot_dir_and_resets_size(monkeypatch):
     """Tests M2: unhot removes the hot copy and resets the record's hot
     flags/size."""
@@ -1105,7 +1125,7 @@ def _v8_payload(updated_at="2024-05-12T00:00:00Z"):
                        "sizeKB": 1000 / 1024}]}
 
 
-def test_high2_new_release_flags_update(monkeypatch):
+def test_high2_new_release_flags_update(monkeypatch, tmp_path):
     """Bugs HIGH-2 regression pin: the recorded version id is STALE — a
     newer version id exists upstream -> update_available=True, both on
     the returned record and in the persisted state. This is the case
@@ -1114,7 +1134,7 @@ def test_high2_new_release_flags_update(monkeypatch):
     import hf_ui.state as st_mod
     from hf_ui import update_checks
 
-    tmp = tempfile.mkdtemp()
+    tmp = str(tmp_path)
     state_path = os.path.join(tmp, "s.json")
     monkeypatch.setattr(config, "STATE_FILE", state_path)
     # Round-13 (Test M2): monkeypatch.setattr replaces the manual
@@ -1137,7 +1157,7 @@ def test_high2_new_release_flags_update(monkeypatch):
     assert db["last_update_check"], "successful check stamps the throttle"
 
 
-def test_high2_settles_unresolved_record_on_first_check(monkeypatch):
+def test_high2_settles_unresolved_record_on_first_check(monkeypatch, tmp_path):
     """Bugs HIGH-2 contract: an unresolved record (import whose metadata
     fetch failed -> no civitai_version_id) settles on its FIRST update
     check — the latest version id becomes the baseline (id + files +
@@ -1146,7 +1166,7 @@ def test_high2_settles_unresolved_record_on_first_check(monkeypatch):
     import hf_ui.state as st_mod
     from hf_ui import update_checks
 
-    tmp = tempfile.mkdtemp()
+    tmp = str(tmp_path)
     state_path = os.path.join(tmp, "s.json")
     monkeypatch.setattr(config, "STATE_FILE", state_path)
     # Round-13 (Test M2): monkeypatch.setattr replaces the manual

@@ -49,24 +49,29 @@ def client():
 
 
 @pytest.fixture()
-def temp_store(monkeypatch):
+def temp_store(monkeypatch, tmp_path):
     """Point the global state singleton at a throwaway file.
 
     Tests P3 (themed project-wide review): consolidated from four
     byte-identical copies in tests/unit/test_check_record_fields.py,
     test_followup_pins.py, test_update_hot_resync.py, and
-    test_job_success.py — the bodies matched exactly (mkdtemp() path +
-    StateStore(path) + yield state_mod.store(), no per-file extra
-    setup, identical return), so the union of behaviors is the body
-    itself. Deliberately kept DISTINCT from the autouse `_clean_state`
-    fixture below: that one serves API/e2e tests (store bound to
-    config.STATE_FILE + wiped model roots); `temp_store` is the lighter
-    unit-test fixture whose tests never touch the API client.
+    test_job_success.py — the bodies matched exactly (throwaway state
+    file path + StateStore(path) + yield state_mod.store(), no
+    per-file extra setup, identical return), so the union of behaviors
+    is the body itself. Deliberately kept DISTINCT from the autouse
+    `_clean_state` fixture below: that one serves API/e2e tests (store
+    bound to config.STATE_FILE + wiped model roots); `temp_store` is
+    the lighter unit-test fixture whose tests never touch the API
+    client.
 
     Round-13 (Test M2): monkeypatch.setattr replaces the manual
     try/finally reset — the original singleton is restored at fixture
-    teardown even when an assertion fails mid-body (Tests P2-1)."""
-    path = os.path.join(tempfile.mkdtemp(), "s.json")
+    teardown even when an assertion fails mid-body (Tests P2-1).
+
+    Test-hygiene round: the per-test directory is pytest's tmp_path
+    (function-scoped, auto-cleaned) instead of a leaked, never-
+    removed manual temp dir."""
+    path = os.path.join(str(tmp_path), "s.json")
     monkeypatch.setattr(state_mod, "_store", state_mod.StateStore(path))
     yield state_mod.store()
 

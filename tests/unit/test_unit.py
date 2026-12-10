@@ -1,6 +1,5 @@
 """Unit tests for state, jobs, stats, and source helpers (no network)."""
 import os
-import tempfile
 import threading
 import time
 
@@ -27,8 +26,8 @@ def test_state_corrupt_file_is_backed_up():
     assert baks, "corrupt state file must be preserved as a .bak"
 
 
-def test_state_upsert_update_remove_roundtrip():
-    d = tempfile.mkdtemp()
+def test_state_upsert_update_remove_roundtrip(tmp_path):
+    d = str(tmp_path)
     path = os.path.join(d, "state.json")
     store = state_mod.StateStore(path)
     rec = state_mod.new_record(id="a--b", source="huggingface", name="a/b")
@@ -58,12 +57,12 @@ def test_new_record_defaults_note_to_none():
     assert rec["note"] is None
 
 
-def test_state_update_note_persists_and_roundtrips():
+def test_state_update_note_persists_and_roundtrips(tmp_path):
     """Model-note feature: StateStore.update(mid, note=...) is a
     field-level write — it sets/overwrites/clears the note without
     touching other fields, and the value survives a store
     re-instantiation (i.e. is persisted to disk, not just memory)."""
-    d = tempfile.mkdtemp()
+    d = str(tmp_path)
     path = os.path.join(d, "state.json")
     store = state_mod.StateStore(path)
     store.upsert(state_mod.new_record(id="a--b", source="huggingface",
@@ -155,11 +154,11 @@ def test_iso_value_handles_datetime_and_none():
     # the unreachable str(v) branch — callers pass datetimes only.
 
 
-def test_civitai_record_size_is_cold_only(monkeypatch):
+def test_civitai_record_size_is_cold_only(monkeypatch, tmp_path):
     """H7 contract: record_size() must NOT double-count the hot copy."""
 
-    cold = os.path.join(tempfile.mkdtemp(), "civitai")
-    hot = os.path.join(tempfile.mkdtemp(), "civitai")
+    cold = os.path.join(str(tmp_path), "cold")
+    hot = os.path.join(str(tmp_path), "hot")
     model_dir = "55-size-test"
     for base, size in ((cold, 1000), (hot, 2000)):
         d = os.path.join(base, model_dir)
@@ -188,10 +187,10 @@ def test_repo_dir_name():
     assert repo_dir_name("org/my-model") == "models--org--my-model"
 
 
-def test_download_commit_sha_from_refs(monkeypatch):
+def test_download_commit_sha_from_refs(monkeypatch, tmp_path):
     # _downloaded_commit_sha(repo_id, result): refs/main read from cold cache
 
-    fake_home = tempfile.mkdtemp()
+    fake_home = str(tmp_path)
     repo_dir = os.path.join(fake_home, "hub", repo_dir_name("org/x"))
     os.makedirs(os.path.join(repo_dir, "refs"))
     sha = "a" * 40
@@ -201,11 +200,11 @@ def test_download_commit_sha_from_refs(monkeypatch):
     assert _downloaded_commit_sha("org/x", "/whatever/path") == sha
 
 
-def test_fix_shared_blob_links_repairs_outsider_symlinks(monkeypatch):
+def test_fix_shared_blob_links_repairs_outsider_symlinks(monkeypatch, tmp_path):
     """make-hot must repair repo symlinks that resolve outside the repo dir
     (the Xet case: ../../blobs/73/<hash> -> <hot_home>/hub/blobs/73/<hash>)."""
 
-    tmp = tempfile.mkdtemp()
+    tmp = str(tmp_path)
     cold_home, hot_home = os.path.join(tmp, "cold"), os.path.join(tmp, "hot")
     cold_hub, hot_hub = os.path.join(cold_home, "hub"), os.path.join(hot_home, "hub")
     hot_repo = os.path.join(hot_hub, "models--org--x")
@@ -231,13 +230,14 @@ def test_fix_shared_blob_links_repairs_outsider_symlinks(monkeypatch):
         assert fh.read() == b"shared"
 
 
-def test_fix_shared_blob_links_refuses_outside_hot_hub(caplog, monkeypatch):
+def test_fix_shared_blob_links_refuses_outside_hot_hub(caplog, monkeypatch,
+                                                        tmp_path):
     """L-NEW-3 refusal branch: a symlink resolving OUTSIDE the hot hub
     root is refused — logged warning, no repair performed, no exception
     (the link stays dangling)."""
     import logging
 
-    tmp = tempfile.mkdtemp()
+    tmp = str(tmp_path)
     cold_home, hot_home = os.path.join(tmp, "cold"), os.path.join(tmp, "hot")
     hub_hot = os.path.join(hot_home, "hub")
     hot_repo = os.path.join(hub_hot, "models--org--y")
@@ -302,7 +302,7 @@ class _FakeHfApi:
         )
 
 
-def test_update_check_flags_new_version(monkeypatch):
+def test_update_check_flags_new_version(monkeypatch, tmp_path):
     """M5: remote sha differs from recorded -> update_available=True."""
     import huggingface_hub
 
@@ -318,7 +318,7 @@ def test_update_check_flags_new_version(monkeypatch):
                                name="org/x", repo_id="org/x",
                                remote_sha="0" * 40)
 
-    path = os.path.join(tempfile.mkdtemp(), "s.json")
+    path = os.path.join(str(tmp_path), "s.json")
     monkeypatch.setattr(config, "STATE_FILE", path)
     # force a fresh store bound to the temp path — Round-13 (Test M2):
     # monkeypatch.setattr replaces the manual try/finally reset.
@@ -353,7 +353,7 @@ def test_update_check_network_failure_marks_unknown(monkeypatch):
 
 
 # ---------------------------------------------------------------- check-all throttle (M7)
-def test_check_all_throttle_and_force(monkeypatch):
+def test_check_all_throttle_and_force(monkeypatch, tmp_path):
     from hf_ui import workflows
 
     calls = []
@@ -361,7 +361,7 @@ def test_check_all_throttle_and_force(monkeypatch):
     monkeypatch.setattr(workflows, "check_record",
                         lambda rec, mid: calls.append(rec["id"]))
 
-    path = os.path.join(tempfile.mkdtemp(), "s.json")
+    path = os.path.join(str(tmp_path), "s.json")
     import hf_ui.state as s_mod
     # Round-13 (Test M2): monkeypatch.setattr replaces the manual
     # try/finally reset.
@@ -475,7 +475,8 @@ def test_error_redaction_replaces_paths_and_secrets(monkeypatch):
 
 # ---------------------------------------------------------------- job wrappers (Tests B3)
 
-def test_job_download_drops_result_when_record_removed_mid_job(monkeypatch):
+def test_job_download_drops_result_when_record_removed_mid_job(monkeypatch,
+                                                               tmp_path):
     """If the record is removed mid-job the wrapper must NOT resurrect a
     stale copy (regression would bring deleted records back to life)."""
 
@@ -483,7 +484,7 @@ def test_job_download_drops_result_when_record_removed_mid_job(monkeypatch):
     from hf_ui import workflows
     from hf_ui.sources.huggingface import HuggingFaceSource
 
-    path = os.path.join(tempfile.mkdtemp(), "s.json")
+    path = os.path.join(str(tmp_path), "s.json")
     # Round-13 (Test M2): monkeypatch.setattr replaces the manual
     # try/finally reset.
     monkeypatch.setattr(s_mod, "_store", state_mod.StateStore(path))
@@ -502,7 +503,7 @@ def test_job_download_drops_result_when_record_removed_mid_job(monkeypatch):
         "removed record must not be resurrected by the job's final write"
 
 
-def test_job_download_persists_error_status_on_failure(monkeypatch):
+def test_job_download_persists_error_status_on_failure(monkeypatch, tmp_path):
     """A failed download must leave the record recoverable (status=error,
     not stuck busy) — the CRIT-2-style permanent-deadlock regression."""
 
@@ -510,7 +511,7 @@ def test_job_download_persists_error_status_on_failure(monkeypatch):
     from hf_ui import workflows
     from hf_ui.sources.huggingface import HuggingFaceSource
 
-    path = os.path.join(tempfile.mkdtemp(), "s.json")
+    path = os.path.join(str(tmp_path), "s.json")
     # Round-13 (Test M2): monkeypatch.setattr replaces the manual
     # try/finally reset.
     monkeypatch.setattr(s_mod, "_store", state_mod.StateStore(path))

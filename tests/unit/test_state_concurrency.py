@@ -7,14 +7,13 @@ leave both the in-memory view and the on-disk file fully consistent.
 """
 import json
 import os
-import tempfile
 import threading
 
 from hf_ui import state as state_mod
 
 
-def test_concurrent_updates_keep_state_consistent():
-    path = os.path.join(tempfile.mkdtemp(), "s.json")
+def test_concurrent_updates_keep_state_consistent(tmp_path):
+    path = os.path.join(str(tmp_path), "s.json")
     st = state_mod.StateStore(path)
     st.upsert(state_mod.new_record(id="org--conc", source="huggingface",
                                    name="org/conc", repo_id="org/conc"))
@@ -52,9 +51,9 @@ def test_concurrent_updates_keep_state_consistent():
             assert disk_rec[f"field_{i}_{slot}"] == f"{i}-{45 + slot}"
 
 
-def test_concurrent_upserts_of_distinct_records():
+def test_concurrent_upserts_of_distinct_records(tmp_path):
     """Disjoint ids -> all records survive (no lost upserts)."""
-    path = os.path.join(tempfile.mkdtemp(), "s.json")
+    path = os.path.join(str(tmp_path), "s.json")
     st = state_mod.StateStore(path)
 
     def upserter(i):
