@@ -241,7 +241,14 @@ def test_import_one_local_dir_already_tracked_409(monkeypatch):
 def test_import_one_local_dir_second_owner_409(monkeypatch):
     """Single ownership: a SECOND record claiming the same dir is a 409 —
     two records sharing a local_dir would make either one's delete/update
-    destroy the other's files."""
+    destroy the other's files. F-1 (themed review, round 4): the scan is
+    now containment-aware (find_local_dir_overlap — equality / under /
+    containing; the containment directions are pinned by
+    test_import_one_local_dir_nested_under_existing_409) and the refusal
+    renders
+    'destination dir overlaps the local_dir of record {owner}' (was
+    'destination dir already tracked by {owner}' when the scan was
+    equality-only)."""
     d = _make_dest_dir("gguf/shared")
     monkeypatch.setattr(discovery, "remote_head_commit",
                         lambda repo_id, revision=None: None)
@@ -252,7 +259,102 @@ def test_import_one_local_dir_second_owner_409(monkeypatch):
     rec, refusal = discovery.import_one(st, "huggingface",
                                         repo_id="org/second", local_dir=d)
     assert rec is None and refusal.status_code == 409
-    assert "already tracked by org--first" in refusal.reason
+    # F-1 (themed review, round 4): containment-aware scan wording.
+    assert "destination dir overlaps the local_dir of record org--first" \
+        in refusal.reason
+
+
+def test_import_one_local_dir_nested_under_existing_409(monkeypatch):
+    """F-1 (themed review, round 4): the import route's scan is
+    containment-aware (find_local_dir_overlap) — a destination dir
+    NESTED UNDER an existing record's local_dir is a 409 (the
+    pre-round-4 equality-only scan missed it: the nested record's
+    delete would rmtree files the outer record still claims)."""
+    monkeypatch.setattr(discovery, "remote_head_commit",
+                        lambda repo_id, revision=None: None)
+    st = state_mod.store()
+
+    outer = _make_dest_dir("gguf/imp-outer")
+    inner = os.path.join(outer, "nested")
+    os.makedirs(inner, exist_ok=True)
+    with open(os.path.join(inner, "weights.safetensors"), "wb") as f:
+        f.write(b"x" * 16)
+
+    rec, refusal = discovery.import_one(st, "huggingface",
+                                        repo_id="org/imp-outer",
+                                        local_dir=outer)
+    assert rec is not None and refusal is None
+
+    rec, refusal = discovery.import_one(st, "huggingface",
+                                        repo_id="org/imp-nested",
+                                        local_dir=inner)
+    assert rec is None and refusal.status_code == 409
+    assert "destination dir overlaps the local_dir of record " \
+        "org--imp-outer" in refusal.reason
+
+
+def test_import_one_local_dir_overlaps_hot_artifact_409(monkeypatch):
+    """H2 (themed review, round 5): the import route's entry scan was
+    local_dir->local_dir ONLY (find_local_dir_overlap) — a candidate
+    claiming ANOTHER record's DERIVED hot artifact ($HOT_MODEL_ROOT/
+    <relpath>) passed entry and merged into the incumbent's serving
+    dir at download time. The reverse-direction arm
+    (find_artifact_overlap) now refuses the import with
+    'destination dir overlaps the hot artifact of record {owner}'.
+    (API-level twin: tests/api/test_dest_dir_api.py::
+    test_import_route_overlaps_other_record_hot_artifact_409.)"""
+    monkeypatch.setattr(discovery, "remote_head_commit",
+                        lambda repo_id, revision=None: None)
+    st = state_mod.store()
+
+    # Incumbent: local_dir under $MODEL_ROOT -> derived artifact
+    # $HOT_MODEL_ROOT/bar.
+    b_ld = os.path.join(config.MODEL_ROOT, "bar")
+    os.makedirs(b_ld, exist_ok=True)
+    st.upsert(state_mod.new_record(
+        id="org--barowner", source="huggingface", name="org/barowner",
+        repo_id="org/barowner", status="done", local_dir=b_ld))
+
+    # Candidate claims the incumbent's DERIVED artifact path (exists
+    # and is non-empty — the import's existence + non-empty gates
+    # pass; only the H2 scan can refuse it).
+    a_ld = _make_dest_dir("bar", under=config.HOT_MODEL_ROOT)
+
+    rec, refusal = discovery.import_one(st, "huggingface",
+                                        repo_id="org/barclaim",
+                                        local_dir=a_ld)
+    assert rec is None and refusal.status_code == 409
+    assert "destination dir overlaps the hot artifact of record " \
+        "org--barowner" in refusal.reason
+
+
+def test_import_one_local_dir_unowned_hot_root_dir_succeeds(monkeypatch):
+    """H2 control (themed review, round 5): claiming a $HOT_MODEL_ROOT
+    dir that NO record's derived artifact territory covers must
+    still SUCCEED — the new reverse-direction scan must not
+    over-refuse the whole hot root (only another record's DERIVED
+    artifact paths are protected)."""
+    monkeypatch.setattr(discovery, "remote_head_commit",
+                        lambda repo_id, revision=None: None)
+    st = state_mod.store()
+
+    # Incumbent: local_dir under $MODEL_ROOT -> its artifact territory
+    # is $HOT_MODEL_ROOT/bar ONLY.
+    b_ld = os.path.join(config.MODEL_ROOT, "bar")
+    os.makedirs(b_ld, exist_ok=True)
+    st.upsert(state_mod.new_record(
+        id="org--bazowner", source="huggingface", name="org/bazowner",
+        repo_id="org/bazowner", status="done", local_dir=b_ld))
+
+    # Candidate claims $HOT_MODEL_ROOT/baz — nobody's artifact.
+    a_ld = _make_dest_dir("baz", under=config.HOT_MODEL_ROOT)
+
+    rec, refusal = discovery.import_one(st, "huggingface",
+                                        repo_id="org/bazclaim",
+                                        local_dir=a_ld)
+    assert refusal is None, refusal.reason if refusal else ""
+    assert rec is not None
+    assert rec["local_dir"] == a_ld
 
 
 def test_import_one_local_dir_budget_exhausted_429(monkeypatch):
@@ -385,3 +487,23 @@ def test_scan_reports_model_once_despite_symlink_alias(tmp_path):
     assert link not in found
     assert sum(1 for p in found if os.path.realpath(p)
                == os.path.realpath(real_model)) == 1
+
+
+def test_discover_destination_dirs_poisoned_tracked_values_no_crash():
+    """H4-c (themed review, round 5): a tracked set carrying a
+    NUL-byte STRING or a NON-STRING value (a hand-edited store view
+    upserted past the load-heal) must not crash the scan —
+    os.path.realpath would ValueError on the NUL string and
+    TypeError on the int. The poison values are excluded from the
+    prune set (the function's documented poison-class convention),
+    so a dir a clean value would have pruned is still reported.
+    (The existing API pin, test_models_list_200_after_null_byte_
+    local_dir_load_heal, covers the HEALED path only — this pins the
+    unhealed direct-upsert path.)"""
+    d = _make_dest_dir("poison-prune-model")
+    # Control: the clean value prunes the dir from the report.
+    assert discovery.discover_destination_dirs({d}) == []
+    # Poisoned values (NUL string + non-string int) are excluded from
+    # the prune set — the scan completes WITHOUT raising
+    # ValueError/TypeError and reports the dir.
+    assert discovery.discover_destination_dirs({"a\x00b", 123}) == [d]

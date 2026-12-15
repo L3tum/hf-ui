@@ -24,6 +24,14 @@ def _setup_env() -> None:
     os.environ.pop("HF_UI_OIDC_CLIENT_ID", None)
     os.environ.pop("HF_UI_OIDC_CLIENT_SECRET", None)
     os.environ.pop("HF_UI_OIDC_REDIRECT_URI", None)
+    # Tests-#4 (themed review, round 2): the make-hot rework introduced
+    # the app's first CALL-TIME read of HF_HUB_OFFLINE (the
+    # _verify_hot_local_dir "did the check run?" heuristic reads
+    # huggingface_hub.constants.HF_HUB_OFFLINE at call time) — a
+    # developer's ambient offline env would otherwise silently change
+    # what the "online" unit tests exercise.
+    os.environ.pop("HF_HUB_OFFLINE", None)
+    os.environ.pop("TRANSFORMERS_OFFLINE", None)
     for p in (os.environ["MODEL_ROOT"], os.environ["HOT_MODEL_ROOT"]):
         os.makedirs(p, exist_ok=True)
 

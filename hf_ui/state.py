@@ -133,10 +133,50 @@ class StateStore:
                                 "key %r in %s; adopting the store key",
                                 mid, rec.get("id"), mid, self.path)
                             data["models"][mid]["id"] = mid
+                    # Bugs-replay M1-M3: a record whose `local_dir`
+                    # field holds a NON-STRING (hand-edited state.json
+                    # — the README documents state.json as
+                    # hand-writable) reaches the make-hot rework's
+                    # local_dir consumers with the wrong type:
+                    # hot_size()'s poll chain -> os.path.realpath
+                    # TypeError -> 500 on every GET /api/models poll;
+                    # find_local_dir_overlap's containment-aware
+                    # entry scan -> 500 on local_dir assignment +
+                    # destination-dir import;
+                    # start_delete's policy gate -> a non-retryable
+                    # TypeError settle = a permanent stuck-delete
+                    # loop. Heal at load time, same as the status/id
+                    # heals above: non-string -> None ("no
+                    # local_dir"), which every consumer already
+                    # treats as 'nothing to do'.
+                    # Bugs LOW (themed review, round 3): NUL-byte
+                    # STRING values pass the non-string check above
+                    # but kill every consumer — realpath() raises
+                    # ValueError -> 500 on every GET /api/models
+                    # poll, plus stuck unhot/delete (the same class
+                    # the non-string heal above fixes). Healed the
+                    # same way: non-string OR NUL-containing -> None.
+                    bad_local_dir = [
+                        (mid, rec.get("local_dir"))
+                        for mid, rec in data["models"].items()
+                        if rec.get("local_dir") is not None
+                        and (not isinstance(rec.get("local_dir"), str)
+                             or "\x00" in rec.get("local_dir"))]
+                    if bad_local_dir:
+                        for mid, ld in bad_local_dir:
+                            # Sec L3 (themed review, round 5): the
+                            # message says what the heal actually
+                            # clears — non-string OR NUL-byte values.
+                            log.warning(
+                                "state: models[%r] has non-string or "
+                                "NUL-byte local_dir %r in %s; "
+                                "cleared (treated as unset)",
+                                mid, ld, self.path)
+                            data["models"][mid]["local_dir"] = None
                     # R11-PonytailS1: the single healed write for the
                     # whole pass — fires only when at least one
                     # healing occurred above.
-                    if bad or bad_status or bad_id:
+                    if bad or bad_status or bad_id or bad_local_dir:
                         # RLock: _save() -> _snapshot() re-enters on the
                         # load() call path (lock already held) and
                         # acquires fresh on the __init__ path; the slow

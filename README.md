@@ -239,16 +239,70 @@ Civitai files live in `$MODEL_ROOT/civitai/<modelId>-<slug>/` (cold) and
   cache mode and from the API in `local_dir` mode, where `refs/main` does not
   exist). Different → "new version" badge; *Update* re-runs
   `snapshot_download` (only changed files are fetched).
-- **HF make-hot**: `copytree(cold_repo_dir → hot_repo_dir, symlinks=True)` →
-  fix shared-blob symlinks whose target resolves outside the repo dir (copy
-  the matching file from the cold hub root) → verify/complete with
-  `snapshot_download(repo_id, cache_dir=$HF_HOME_HOT/hub)` in-process.
-  A `local_dir` record seeds the hot cache from its destination dir
-  instead: its real files are COPIED under `snapshots/<remote_sha>/` and
-  `refs/main` (+ `refs/<revision>` for revision-pinned records) is
-  written, so the verification pass finds a complete cache and re-downloads
-  nothing unless the remote head moved. The destination dir itself is
-  never touched (unhot/delete stay lossless; updates stay incremental).
+- **HF make-hot**:
+  - **Cache-mode records** — the repo's files are physically **copied** to the hot HF cache
+    (`$HF_HOME_HOT/hub/models--org--repo`, `copytree(..., symlinks=True)` with shared-blob
+    symlinks whose target escapes the repo dir fixed by copying the file from the cold hub
+    root), then verified by re-running `snapshot_download` against the record's tracked
+    revision (branch/tag) when the record has one — a revision-less record runs the
+    pre-revision call shape (the library's default-branch behavior). Nothing is moved —
+    the cold cache stays intact.
+  - **`local_dir` records** — the destination dir's model files are **copied** to a plain
+    model dir at `$HOT_MODEL_ROOT/<destination's path under $MODEL_ROOT>` (NOT the HF cache
+    layout — nothing lands under the hot cache's `snapshots/`), and the cold repo cache's
+    `refs/` + `trees/` subtrees are **mirrored** into the hot HF home — in the pinned
+    huggingface_hub 1.31.0 the `refs/` mirror is what offline branch-name resolution reads
+    (`refs/<branch>` from the hot repo dir), while the repo-dir `trees/` mirror is
+    defense-in-depth: local_dir mode reads its tree listing from the HOT COPY'S OWN
+    `.cache/huggingface/trees/` (carried by the model-dir copy above), never from the repo
+    dir. The derived artifact destination is validated before every merge/removal
+    (make-hot refuses — loudly, at the job/route layer — when it would destroy reserved
+    hf-ui infrastructure or overwrite another record's claimed `local_dir`; unhot answers
+    409). In a custom layout where a record's DERIVED hot artifact would
+    destroy reserved infrastructure but the `local_dir` itself is not reserved (nor
+    an ancestor of a reserved path), make-hot/unhot/delete for that record are
+    refused at job time until the user clears `local_dir` (set-local-dir with
+    `null`) (F1, themed review round 2). The per-file download metadata
+    (`.cache/huggingface/download/*.metadata`) is stripped from the copy, so hf's zero-work
+    fast path (which requires intact per-file download metadata) is impossible and the
+    check always does real work.
+  - **Verification** — runs `snapshot_download` **in local_dir mode against the hot copy**,
+    pinned to the record's commit sha (a sha-less record verifies at the tracked branch /
+    default branch): the mode whose per-file check has teeth — HEAD per file, LFS files
+    content-hashed locally and compared against the remote etag, missing files downloaded;
+    offline it is an explicit presence check instead of the cache-mode pass's silent no-op.
+    A record whose `local_dir` is already under `$HOT_MODEL_ROOT` serves from its own dir —
+    make-hot makes **no copy** (no duplicate anywhere) and the verification runs in place.
+    The user's original `local_dir` always survives make-hot (**copy, never move**); unhot
+    removes only the hot-side artifacts (the hot model dir + the mirrored hot cache repo
+    dir).
+  - **Failure policy (standing design decision)** — the two verify passes treat failure
+    differently by design: the cache-mode pass settles **done** when the network fails
+    mid-check, with the failure said out loud in the record message (the local copy is
+    trusted — the cache-mode check is a pointer-existence short-circuit that would pass
+    corrupt files anyway); the local_dir-mode pass settles `status=error` / `hot=False`
+    on **any** failure (including transient Hub 401/5xx), because there the check IS the
+    verification. Consequence: a local_dir make-hot is network-sensitive in a way a
+    cache-mode make-hot is not. A sha-less record verified by branch name **offline** can
+    only resolve its commit when the mirrored `refs/<branch>` (or `refs/main` for a
+    revision-less record) carries the commit sha AND that commit's tree listing is
+    cached in the hot copy's own `.cache/huggingface/trees/` — otherwise the library's
+    presence check never runs at all, and the record says so in its message instead of
+    claiming a completed check (the "the check ran" claim is made only when the app can
+    verify the library's actual resolution inputs: the raw ref file content and the
+    listing filename the library would use).
+  - **Costs** — local_dir make-hot content-hashes (full read) every LFS file of the hot
+    copy, and updating an already-hot record re-runs make-hot, so each update pays the
+    full re-copy + full re-hash (not incremental); a sha-less record additionally pays
+    one HEAD request **per file** per verification pass; `unhot` of a local_dir record is
+    synchronous on the request path — a `rmtree` of a real model file tree (see
+    docs/SECURITY.md, "Synchronous `unhot` rmtree"); the seed step mirrors only the
+    cold repo cache's `refs/` + `trees/`, never its blob store. A hot local_dir
+    model's /update or /redownload re-syncs the hot copy UNCONDITIONALLY — a full
+    artifact re-copy plus full sha256 content hashing even when the remote head has
+    not moved (hours-scale for TB-scale models). A skip-when-remote_sha-unchanged
+    fast path was considered and deferred: it needs a persisted 'sha at last
+    make-hot' field (a schema change).
 - **Updating a HOT model**: the update re-downloads into the cold root,
   then re-syncs the hot copy (make-hot runs again) so the hot copy serves
   the new version instead of silently keeping the old one. If the hot
@@ -319,7 +373,20 @@ Notes on the API:
   HF cache, and the hot-side equivalents `$HOT_MODEL_ROOT/civitai` /
   `$HF_HOME_HOT` — a hostile repo's file names would otherwise become a
   write primitive there) — huggingface_hub applies no sandboxing to `local_dir`
-  and the remote repo controls file names + content.
+  and the remote repo controls file names + content. The entry policy
+  ALSO refuses a `local_dir` that is an ANCESTOR of those reserved
+  paths (delete's `rmtree` would destroy the shared cold/hot HF home)
+  — same reserved-path 400 at add / set-local-dir (F1, themed review
+  round 2). Records created before the round-2 F1 fix with a local_dir
+  that is now refused at entry (e.g. local_dir=$MODEL_ROOT/huggingface
+  in the default layout, or $MODEL_ROOT/store in a layout where
+  HF_HOME_COLD=$MODEL_ROOT/store/hf-cache) refuse make-hot/unhot/delete
+  until their local_dir is cleared (set-local-dir with null) — the
+  refusal never touches the record's own files. Changing a HOT
+  record's local_dir is refused until unhot — unhot first (it removes
+  the hot artifact derived from the old local_dir), then reassign;
+  clearing local_dir to null while hot stays allowed (Bugs F3, themed
+  review round 4).
   `model_dir` on import must be an existing single directory directly under
   `$MODEL_ROOT/civitai`. Destructive operations additionally verify
   `realpath` containment before touching anything.
@@ -375,6 +442,12 @@ by hand; records carry `source`, `repo_id` / `civitai_model_id`,
   `--build-arg HFUI_UID=<your uid>` if you prefer matching at build time.
 - `record_size()` reports **cold/managed bytes only**; the hot copy size is
   `hot_size_bytes` (the UI shows `+ N hot`).
+- **Hot artifact dirs are app-claimed (B1, themed review round 6):**
+  the make-hot artifact dir (`$HOT_MODEL_ROOT/<path relative to
+  $MODEL_ROOT>`) is app-claimed by construction — unhot / delete /
+  clearing a `local_dir` assignment rmtree's whatever sits there even
+  if the record was never made hot; do not store unrelated data under
+  `$HOT_MODEL_ROOT`.
 - `fastapi`/`starlette` are pinned (`requirements.txt`) to versions that
   fix the HTTP request-smuggling / auth-bypass advisory (CVE-2026-48710,
   needing `starlette >=1.0.1`). `starlette` is pinned explicitly so a

@@ -18,14 +18,26 @@ from starlette.responses import Response
 from . import auth, config, discovery, gguf, jobs, logbuf, oidc
 from . import state as state_mod
 from .add_model import add_one
-from .local_dir import check_local_dir, find_local_dir_owner
+from .local_dir import (
+    _remove_hot_local_dir_artifact,
+    check_hot_artifact_destination,
+    check_local_dir,
+    find_artifact_overlap,
+    find_local_dir_overlap,
+)
 from .reconcile import run_startup_reconciliation
 from .records import BUSY_STATUSES, MUTATING_STATUSES, NOTE_MAX_LENGTH, ModelRecord
 from .sizes import poll_hot_size, poll_record_size
 from .sources import get_source
 from .update_checks import check_record
 from .util import ERR_RESPONSE_MAX, public_origin, scrub_error
-from .workflows import job_check_all, job_delete, job_download, job_import_all, job_make_hot
+from .workflows import (
+    job_check_all,
+    job_delete,
+    job_download,
+    job_import_all,
+    job_make_hot,
+)
 
 logging.basicConfig(level=logging.INFO,
                     format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -100,6 +112,27 @@ if not config.auth_configured():
         "HF_UI_PASSWORD (HTTP Basic auth) or HF_UI_OIDC_ISSUER / "
         "HF_UI_OIDC_CLIENT_ID / HF_UI_OIDC_CLIENT_SECRET (OIDC login) in "
         "production. Do not expose the port to untrusted networks."
+    )
+# Ponytail D1 (themed review, round 4): the SINGLE emission owner of
+# the roots-conflict startup warning — module-level so BOTH entry
+# paths see exactly one warning: the CLI (main() ->
+# uvicorn.run("hf_ui.server:app") -> this module import) and the
+# direct-uvicorn/Docker path (uvicorn execs hf_ui.server:app and never
+# runs main()). The pre-round-4 duplicate print in
+# hf_ui.__main__.main() is deleted (same warning, two emissions on
+# every CLI startup). The no-auth warning above uses this exact
+# module-level mechanism. WARNING only, same semantics as the old
+# __main__ print: serving local_dir records directly from
+# $HOT_MODEL_ROOT is an approved design; the warning documents the
+# degenerate unhot/delete consequence (config.roots_conflict() gives
+# the one-line reason).
+_roots_conflict = config.roots_conflict()
+if _roots_conflict is not None:
+    log.warning(
+        "hf-ui roots conflict at startup: %s; local_dir unhot/delete "
+        "semantics degenerate (approved design; the warning documents "
+        "the consequence)",
+        _roots_conflict,
     )
 # Security L3 (themed review): a non-https:// OIDC issuer makes the
 # issuer metadata/JWKS fetches — the OIDC TRUST ANCHOR (whoever serves
@@ -522,8 +555,10 @@ class AddModelRequest(BaseModel):
     # branch. Round-14 review (script parity): the old download script
     # used --revision for branch downloads (e.g. 'main-gs128'). One
     # record per repo: re-adding the same repo at another revision 409s
-    # (delete + re-add to switch).
-    revision: str | None = Field(default=None, max_length=256)
+    # (delete + re-add to switch). Cap aligned with
+    # util.valid_git_ref_name's 255-char bound (B2d, themed review
+    # round 6).
+    revision: str | None = Field(default=None, max_length=255)
     # User's free-form note about the model (what it's for / what makes
     # it special). Source-agnostic: works for HF and Civitai alike, so
     # unlike local_dir/include/revision there is no per-source refusal
@@ -674,8 +709,14 @@ def unhot(mid: str) -> Response:
         return JSONResponse(status_code=409,
                             content={"error": f"model is busy ({rec['status']})"})
     # Deliberately synchronous (documented exception to the queue-everything
-    # policy): unhot is a local rmtree of the hot copy only; queueing it would
-    # require a 5th busy status mirrored in the JS poller for no real gain.
+    # policy): unhot is a local rmtree of the hot side only — the HF hot
+    # cache repo dir, and for local_dir records the model's real file
+    # tree under $HOT_MODEL_ROOT (the hot copy IS the plain model dir —
+    # potentially TB-scale; one unlink per file, minutes on network
+    # file systems). The cold side and the record's own local_dir are
+    # never touched, so there is nothing to queue or retry. Queueing it
+    # would require a 5th busy status mirrored in the JS poller for no
+    # real gain.
     # Review High #3: an unknown source value is a data-validity failure
     # (400), not a server error (500). Themed review (Bugs LOW-2): a
     # record missing the field entirely is the same class — rec["source"]
@@ -687,6 +728,15 @@ def unhot(mid: str) -> Response:
     except ValueError as e:
         return JSONResponse(status_code=400,
                             content={"error": scrub_error(str(e))[:ERR_RESPONSE_MAX]})
+    # C1 (themed review): the make-hot ARTIFACT destination is derived
+    # from the persisted local_dir — validate it BEFORE the
+    # synchronous rmtree. 409 = conflict: the destination is another
+    # record's local_dir (unhot would destroy that record's user
+    # files) or is/contains reserved hf-ui infrastructure.
+    reason = check_hot_artifact_destination(state_mod.store(), rec)
+    if reason is not None:
+        return JSONResponse(status_code=409, content={
+            "error": f"unhot refused: {scrub_error(reason)[:ERR_RESPONSE_MAX]}"})
     try:
         src.unhot(rec)
     except Exception as e:
@@ -720,19 +770,36 @@ def set_local_dir(mid: str, req: LocalDirRequest) -> Response:
     Semantics of an assignment — the SAME field the add route sets, so
     the whole existing behavior graph applies: updates re-run
     snapshot_download(local_dir=...) INTO it (incremental), make-hot
-    seeds the hot cache from it (snapshots/<sha>/ + refs), and DELETE
+    copies the PLAIN model dir to $HOT_MODEL_ROOT/<relpath> (the
+    "hot artifact") and mirrors ONLY refs/ + trees/ from the cold
+    repo dir into the hot HF home's repo dir (nothing lands under the
+    hot home's snapshots/), and DELETE
     rmtree()s it. That last one is why the validation is strict:
     - containment ($MODEL_ROOT/$HOT_MODEL_ROOT) + reserved-path refusal
       (the add route's rules verbatim — a hostile local_dir would
       otherwise become a delete-rmtree primitive);
     - the dir must exist;
-    - single ownership — another record already claiming the dir is a
-      409 (two records sharing a local_dir would make either one's
-      delete/update destroy the other's files).
+    - single ownership — another record already claiming an
+      OVERLAPPING dir is a 409 (F-1, themed review round 4:
+      containment-aware — two records with nested local_dirs would
+      make either one's delete/update destroy the other's files);
+    - a HOT record's local_dir cannot be reassigned while hot (409 —
+      Bugs F3, round 4: the hot artifact is derived from the current
+      local_dir; unhot first, then reassign).
 
-    Clearing (null) is the inverse and always allowed for HF records.
-    Synchronous by design (same class as the unhot route): it is a
-    validated field write, not file work."""
+    Clearing (null) is the inverse and allowed for HF records
+    — and since round 5 (Bugs MEDIUM-1) clearing a HOT record also
+    removes the hot artifact derived from its current local_dir
+    (warn-and-skip on policy refusal, like unhot's artifact step;
+    self-serving records whose local_dir is already under
+    $HOT_MODEL_ROOT have nothing derived and are unaffected).
+    Since round 6 (A1) a clear while hot is refused with 409 when the
+    artifact destination fails the same cross-record gate the unhot
+    route runs (e.g. another record's local_dir nested inside the
+    artifact would be destroyed by the rmtree).
+    Synchronous by design (same class as the unhot route): a
+    validated field write, plus that artifact removal when clearing
+    while hot."""
     rec = _record_or_404(mid)
     if rec.get("source") != "huggingface":
         # R11-BugsL3 idiom: local_dir is HF-only — a Civitai record with
@@ -744,6 +811,26 @@ def set_local_dir(mid: str, req: LocalDirRequest) -> Response:
                                  "operation finishes")
     val = (req.local_dir or "").strip() or None
     if val is not None:
+        # Bugs F3 (themed review, round 4): reassigning local_dir on
+        # a HOT record orphans the hot artifact derived from the OLD
+        # local_dir (nothing removes it; a future record claiming
+        # that path merges the stale-generation files into its
+        # artifact). Refuse the SET while hot — unhot first (it
+        # removes the old artifact through the policy gate), then
+        # reassign. Clearing (null) REMOVES the derived artifact
+        # first when the record is hot (Bugs MEDIUM-1, themed review
+        # round 5 — the pre-round-5 claim that clearing "removes
+        # nothing" was false: unhot() and start_delete() key
+        # artifact removal on record["local_dir"], so a cleared value
+        # left the artifact at $HOT_MODEL_ROOT/<relpath> to survive
+        # both, and a later record claiming that relpath merged the
+        # stale-generation files into its serving dir), warn-and-skip
+        # on policy refusal like unhot.
+        if rec.get("hot"):
+            raise HTTPException(409, "unhot the record before "
+                                     "changing local_dir (the hot "
+                                     "artifact is derived from the "
+                                     "current local_dir)")
         # H1 (themed project-wide review): the policy check is ONE
         # function now (check_local_dir: normalize + containment +
         # reserved + existence); this route renders the verdict as HTTP
@@ -756,21 +843,93 @@ def set_local_dir(mid: str, req: LocalDirRequest) -> Response:
                 raise HTTPException(400, "local_dir must resolve to a path "
                                          "under $MODEL_ROOT or "
                                          "$HOT_MODEL_ROOT")
+            if verdict.kind == "invalid":
+                # Security LOW-1 (themed review, round 4): NUL bytes
+                # in the client value — "not a valid path", not the
+                # "must resolve under ..." wording.
+                raise HTTPException(400, "local_dir is not a valid path")
             if verdict.kind == "reserved":
                 raise HTTPException(400, "local_dir must not be under hf-ui's "
                                          "own state/civitai/cache sub-paths")
+            elif verdict.kind == "reserved_ancestor":
+                # Arch Minor 6 (themed review, round 3): the
+                # contains-direction arm (distinct from the
+                # under-direction "reserved" arm above).
+                raise HTTPException(400, "local_dir must not contain "
+                                         "hf-ui's own state/civitai/cache "
+                                         "sub-paths")
             raise HTTPException(400, "local_dir must be an existing "
                                      "directory")
-        # Single ownership — the shared scan (H1) refuses another
-        # record already claiming the dir (two records sharing a
-        # local_dir would make either one's delete/update destroy the
-        # other's files).
-        owner = find_local_dir_owner(state_mod.store(), val,
-                                     exclude_id=mid)
+        # F-1 (themed review, round 4): the entry scan is now
+        # containment-aware (find_local_dir_overlap) — two records
+        # with NESTED local_dirs would be mutually destructive on
+        # delete/update, so assignment is refused, not just
+        # equality (the pre-round-4 scan was
+        # find_local_dir_owner; equality is the special case).
+        owner = find_local_dir_overlap(state_mod.store(), val,
+                                       exclude_id=mid)
         if owner is not None:
-            raise HTTPException(409, f"local_dir already tracked by "
-                                     f"{owner}")
-    state_mod.store().update(mid, local_dir=val)
+            raise HTTPException(409, f"local_dir overlaps the local_dir "
+                                     f"of record {owner}")
+        # H2 (themed review, round 5): the entry scan was
+        # local_dir->local_dir only — a candidate claiming ANOTHER
+        # record's derived hot artifact passed entry and merged into
+        # the incumbent's serving dir at download time.
+        art_owner = find_artifact_overlap(state_mod.store(), val,
+                                         exclude_id=mid)
+        if art_owner is not None:
+            raise HTTPException(409, f"local_dir overlaps the hot artifact "
+                                     f"of record {art_owner}")
+    else:
+        # H1 (themed review, round 5): clearing local_dir while HOT
+        # REMOVES the derived artifact first (Bugs MEDIUM-1 — the
+        # pre-round-5 clear-orphaned-artifact bug: unhot() and
+        # start_delete() key artifact removal on
+        # record.get("local_dir"), so once cleared it was None and
+        # the artifact at $HOT_MODEL_ROOT/<relpath> survived both,
+        # and a later record claiming that relpath merged the
+        # stale-generation files into its serving dir). strict=False
+        # = warn-and-skip on policy refusal — the same semantics as
+        # unhot's artifact step. The full cross-record gate
+        # (check_hot_artifact_destination) runs here now (A1, round
+        # 6), matching the unhot route — pre-round-6 only the
+        # helper's config-only backstop ran at this level. The
+        # helper itself still handles derivation-None, poison
+        # values, and the reserved-collision refusal internally;
+        # self-serving records (local_dir under $HOT_MODEL_ROOT)
+        # are natural no-ops.
+        if rec.get("hot") and rec.get("local_dir"):
+            # A1 (themed review, round 6): the clear-while-hot branch is a
+            # mutation entry point for the derived artifact — run the SAME
+            # cross-record gate the unhot route runs BEFORE the rmtree
+            # (pre-round-6 only the helper's config-only backstop ran here,
+            # so ARM Y — another record's local_dir nested inside the
+            # artifact — was unchecked: clear would silently destroy that
+            # record's files).
+            reason = check_hot_artifact_destination(state_mod.store(), rec)
+            if reason is not None:
+                return JSONResponse(status_code=409, content={
+                    "error": f"clear refused: {scrub_error(reason)[:ERR_RESPONSE_MAX]}"})
+            _remove_hot_local_dir_artifact(
+                rec.get("repo_id") or rec.get("name") or mid,
+                rec["local_dir"], strict=False)
+    if rec.get("hot") and rec.get("local_dir"):
+        # F1 (themed review, round 7), guarded (themed review, round 8):
+        # clearing local_dir while hot removed the record's ONLY serving
+        # bytes at the hot root (the artifact rmtree above) — but that
+        # premise holds ONLY for local_dir-bearing records. For
+        # cache-mode records (no local_dir) this route never touches the
+        # record's serving bytes (they live under $HF_HOME_HOT), so the
+        # hot fields must be left alone — the pre-guard settle was the
+        # round-8 F1 regression (badge lied about serving state,
+        # hot_size_bytes=0 suppressed re-walk, and /update's hot-resync
+        # skip made the untouched hot copy stale forever).
+        state_mod.store().update(mid, local_dir=val, hot=False, hot_size_bytes=0)
+    else:
+        # Round-8 regression fix: cache-mode / cold records keep their hot
+        # state on a local_dir clear — pre-round-7 behavior for these
+        # records (the route updated only local_dir).
+        state_mod.store().update(mid, local_dir=val)
     # The dir just became (or stopped being) tracked — refresh the
     # discovery panel + the assign dropdowns immediately instead of up
     # to one listing TTL later (settle_imported's idiom).

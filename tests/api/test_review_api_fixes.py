@@ -247,10 +247,17 @@ def test_list_endpoint_does_not_ship_files_metadata(client):
 
 def test_make_hot_local_dir_record_accepted_and_settles(client, monkeypatch):
     """Arch m4 (lifted): a local_dir HF model IS make-hottable now —
-    make-hot seeds the hot cache from the destination dir. The route
-    queues the job (202) and the job settles hot=True + status='done'
-    WITHOUT touching the user's local_dir, offline, against a faked
-    verification pass (no network in tests)."""
+    a NORMAL local_dir record's make-hot still settles done +
+    hot=True: the positive control for the C1 destination gate at
+    job_make_hot (now including round 3's containment-aware
+    cross-record scans, ARM Y / ARM Z) — this record's derived
+    artifact overlaps nobody else's local_dir and nobody's artifact,
+    so the gate must let it through. The route queues the job (202)
+    and the job settles hot=True + status='done' WITHOUT touching
+    the user's local_dir (the model file in the user's dir survives
+    — make-hot copies, never moves), offline, against a faked
+    verification pass that asserts the hot-hub cache_dir boundary
+    (no network in tests)."""
     import huggingface_hub
 
     local_dir = os.path.join(config.MODEL_ROOT, "sub")

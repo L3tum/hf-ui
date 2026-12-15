@@ -94,6 +94,12 @@ def main() -> None:
               "--host 127.0.0.1, or set HF_UI_ALLOW_OPEN_BIND=1 "
               "explicitly", file=sys.stderr)
         sys.exit(2)
+    # Ponytail D1 (themed review, round 4): the roots-conflict startup
+    # warning used to be printed HERE too — deleted because the
+    # server-module-level warning (hf_ui/server.py, emitted on import)
+    # is the single owner: main() calls uvicorn.run("hf_ui.server:app"),
+    # which imports that module, so the CLI path already emits it once
+    # (pre-round-4 every CLI startup printed the warning twice).
     uvicorn.run("hf_ui.server:app", host=args.host, port=args.port)
 
 

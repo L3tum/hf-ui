@@ -133,6 +133,29 @@ def env_int(name: str, default: int) -> tuple[int | None, str | None]:
         return None, raw
 
 
+def valid_git_ref_name(value: str) -> bool:
+    """Git-ref-shape allowlist (practical subset of git's
+    check-ref-format): [A-Za-z0-9._/-]+, no "..", not absolute,
+    <= 255 chars. Security-LOW-3 (themed review round 4): a
+    traversal-shaped revision would point huggingface_hub's
+    offline refs/<revision> file read outside refs/ — this is
+    the single shared predicate the entry point (add_model) and
+    the job-time sites (sources/huggingface's download +
+    local_dir-mode + cache-mode (_verify_hot_cache) verification
+    passes — the last added in round 6, A2/B2c) both validate with,
+    so the shape policy has ONE owner.
+    Security LOW-1 (themed review, round 7): non-string values
+    (hand-edited state.json past the load-heal) are refused,
+    never crashed — the predicate is total."""
+    if not isinstance(value, str):
+        return False
+    return (bool(value)
+            and len(value) <= 255
+            and ".." not in value
+            and not value.startswith("/")
+            and bool(re.fullmatch(r"[A-Za-z0-9._/-]+", value)))
+
+
 def iso_value(v: datetime | None) -> str | None:
     """S2 (round 7): datetime -> ISO string; None passes through.
     Callers pass huggingface_hub datetimes only (repo_info's created_at

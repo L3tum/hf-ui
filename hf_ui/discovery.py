@@ -20,7 +20,7 @@ from dataclasses import dataclass
 
 from . import config
 from . import state as state_mod
-from .local_dir import check_local_dir, find_local_dir_owner
+from .local_dir import check_local_dir, find_artifact_overlap, find_local_dir_overlap
 from .records import ModelRecord, record_id_for
 from .sizes import (
     TTL_MISS,
@@ -206,7 +206,14 @@ def discover_destination_dirs(tracked_local_dirs: set) -> list[str]:
     if not os.path.isdir(root):
         return []
     root_real = os.path.realpath(root)
-    tracked_real = {os.path.realpath(p) for p in tracked_local_dirs if p}
+    # Security-LOW-2 class (themed review, round 3): a hand-edited
+    # state.json can carry a non-string or NUL-byte local_dir until the
+    # next load-heal; every consumer treats such a value as poison —
+    # realpath() on a NUL string raises ValueError, on a non-string
+    # TypeError -> 500 on GET /api/models. Guarded like
+    # local_dir.hot_local_dir_for's (the sibling-consumer convention).
+    tracked_real = {os.path.realpath(p) for p in tracked_local_dirs
+                    if isinstance(p, str) and p and "\x00" not in p}
     found: list[str] = []
     claimed: list[str] = []
     for dirpath, dirnames, filenames in os.walk(root, topdown=True):
@@ -392,17 +399,40 @@ def _import_hf_local_dir(st: StateStore, repo_id: str,
         if verdict.kind == "reserved":
             return _refuse("local_dir must not be under hf-ui's own "
                            "state/civitai/cache sub-paths", 400)
+        if verdict.kind == "reserved_ancestor":
+            # Arch Minor 6 (themed review, round 3): the
+            # contains-direction arm (distinct from the
+            # under-direction "reserved" arm above).
+            return _refuse("local_dir must not contain hf-ui's own "
+                           "state/civitai/cache sub-paths", 400)
+        if verdict.kind == "invalid":
+            # Security LOW-1 (themed review, round 4): NUL bytes in
+            # the client value — "not a valid path", not the
+            # missing/empty wording.
+            return _refuse("local_dir is not a valid path", 400)
         if verdict.kind == "missing":
             return _refuse(f"destination dir not found: {local_dir}", 400)
         return _refuse(f"destination dir is empty: {local_dir}", 400)
     mid = record_id_for("huggingface", repo_id=repo_id)
     if st.get(mid):
         return _refuse(f"model already tracked: {mid}", 409)
-    # Single owner: two records sharing a local_dir would make either
-    # record's delete/update rmtree/re-download the other's files.
-    owner = find_local_dir_owner(st, local_dir)
+    # F-1 (themed review, round 4): containment-aware single-owner
+    # scan (find_local_dir_overlap) — two records with NESTED
+    # local_dirs would be mutually destructive on delete/update, so
+    # import is refused, not just equality (the pre-round-4 scan was
+    # find_local_dir_owner; equality is the special case).
+    owner = find_local_dir_overlap(st, local_dir)
     if owner is not None:
-        return _refuse(f"destination dir already tracked by {owner}", 409)
+        return _refuse(f"destination dir overlaps the local_dir of "
+                       f"record {owner}", 409)
+    # H2 (themed review, round 5): the entry scan was
+    # local_dir->local_dir only — a candidate claiming ANOTHER
+    # record's derived hot artifact passed entry and merged into
+    # the incumbent's serving dir at download time.
+    art_owner = find_artifact_overlap(st, local_dir)
+    if art_owner is not None:
+        return _refuse(f"destination dir overlaps the hot artifact of "
+                       f"record {art_owner}", 409)
     rec = state_mod.new_record(
         id=mid, source="huggingface", name=repo_id, repo_id=repo_id,
         local_dir=local_dir, status="done",

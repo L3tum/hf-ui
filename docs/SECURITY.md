@@ -53,13 +53,60 @@ accepted by design; everything else was hardened.
   (R8-SecF4).** `snapshot_download(local_dir=…)` writes the file paths
   served by the HF API as-is; `huggingface_hub` does not re-sanitize
   each path, so a hostile relative name (`sub/../../x`) would resolve
-  outside `local_dir` if the platform ever allowed it — the last line
-  of defense is HuggingFace rejecting `..` in file paths at upload
-  time (an external trust boundary). Blast radius is confined to
-  `$MODEL_ROOT` because `local_dir` is containment-checked into the
-  managed root AND away from hf-ui's reserved infrastructure dirs
-  (L-NEW-2 / R8-ArchM2), so such a name can no longer reach the state
-  dir.
+  outside `local_dir` if the platform ever allowed it. The defense
+  layers, in order: (1) the request-time entry policy
+  `local_dir.check_local_dir` anchors a bare relative `local_dir` under
+  `$MODEL_ROOT` and applies strict realpath containment + the
+  reserved-dir exclusion (L-NEW-2) before anything is persisted;
+  (2) every job-time site re-validates the persisted value with the
+  shared policy function `local_dir.check_persisted_local_dir` BEFORE
+  touching the filesystem — `start_download`, `_seed_hot_local_dir`
+  (make-hot's hot-side materialization — it refuses to derive a hot
+  artifact from a value outside the managed roots, and for a local_dir
+  that is itself under `$HOT_MODEL_ROOT` the dir serves from itself,
+  no copy), `start_delete`,
+  and `unhot`'s artifact removal (the shared
+  `_remove_hot_local_dir_artifact` helper; a policy refusal there logs
+  a warning and SKIPS the removal — never a `rmtree` outside the
+  managed roots) — the helper's self-delete case (derived artifact
+  realpath == local_dir realpath, `MODEL_ROOT == HOT_MODEL_ROOT`) is
+  unreachable by construction: the artifact derivation returns
+  nothing whenever `local_dir` is already under `$HOT_MODEL_ROOT`;
+  (3) `huggingface_hub`'s own
+  `_validate_relative_filename` rejects `..` segments and absolute
+  names before any filesystem access — in the pinned 1.31.0 it is
+  called on BOTH the cache-mode download path and the local_dir
+  materialization path (`file_download.py` ->
+  `get_local_download_paths` -> `_local_folder.py:248`, Security
+  LOW-1) — but it validates the repo-served FILENAME only, never the
+  destination dir, so layer (1)/(2) containment is still what confines
+  the materialized dir;
+  (4) HuggingFace rejecting `..` in file paths at upload time (an
+  external trust boundary). The derived make-hot ARTIFACT destination
+  (`$HOT_MODEL_ROOT/<local_dir's path relative to $MODEL_ROOT>`) is
+  validated separately at every mutation entry point —
+  `local_dir.check_hot_artifact_destination` (job_make_hot,
+  job_download's R6-B1 hot-resync sub-step, job_delete, the
+  synchronous unhot route, and the set-local-dir clear-while-hot
+  branch — A1, round 6 — 409 on refusal) plus a config-only backstop
+  at the seed-copy site and the removal helper's rmtree site (the
+  helper relocated from sources/huggingface.py to local_dir.py in
+  round 6, A1-cause): it refuses to merge into / rmtree an artifact
+  that is / contains a reserved hf-ui infrastructure path or is
+  ANOTHER record's claimed `local_dir` (C1, themed review). Blast
+  radius is confined to the two managed
+  roots (`$MODEL_ROOT` / `$HOT_MODEL_ROOT` — a `local_dir` record whose
+  dir is already under the hot root serves from it) and away from
+  hf-ui's reserved infrastructure dirs (L-NEW-2 / R8-ArchM2), so such
+  a name can no longer reach the state dir. Inverse case
+  (Bugs-replay L1): a repo that legitimately contains a file named
+  like hf's own download-metadata path
+  (`.cache/huggingface/download/<x>.metadata`) has that file removed
+  from the make-hot artifact by the seed step's metadata strip; if the
+  file is part of the commit's tree listing, the offline sha-pinned
+  verify then counts it as missing and fails EXPLICITLY (the job
+  settles `status=error`, naming nothing) — recoverable online, where
+  the verify pass re-downloads the file and the pass succeeds.
 - **No automatic retry of failed or interrupted jobs (Arch L-7).** The
   app never re-runs a job on its own: a failed or interrupted download
   settles to `status='error'` — startup reconciliation settles
@@ -76,14 +123,18 @@ accepted by design; everything else was hardened.
   at a reverse proxy before enabling auth as the only defense.
 - **Synchronous `unhot` rmtree on the request path (round-13, Perf F-3
   — documented for consistency with the synchronous `check_one` remote
-  call above).** `POST /api/models/{id}/unhot` deletes the hot copy
-  inline instead of in a background job: the per-record busy-guard
-  means parallel unhots of several records would otherwise pin
-  multiple job workers, and a hot-copy delete is bounded by one
-  directory's worth of `unlink` syscalls on a LAN-adjacent filesystem.
-  A multi-TB hot copy on a slow network mount can hold the request
-  thread for a while; the operator model is "unhot one model at a
-  time".
+  call above).** `POST /api/models/{id}/unhot` deletes the hot-side
+  artifacts inline instead of in a background job: for cache-mode records
+  that is the hot-cache repo dir (`$HF_HOME_HOT/hub/models--org--repo`);
+  for `local_dir` records it is that dir PLUS the model's real file tree
+  under `$HOT_MODEL_ROOT` (the hot copy IS the plain model dir —
+  potentially TB-scale; one `unlink` per file, minutes on network file
+  systems). The per-record busy-guard means parallel unhots of several
+  records would otherwise pin multiple job workers. A multi-TB hot copy
+  on a slow network mount can hold the request thread for a while; the
+  operator model is "unhot one model at a time". The cold side and the
+  record's own `local_dir` are never touched by unhot (lossless
+  semantics — delete is what removes the record's own dir).
 
 ## Hardened (previously vulnerable / broken)
 

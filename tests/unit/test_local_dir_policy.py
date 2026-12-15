@@ -2,9 +2,9 @@
 review).
 
 Pins check_local_dir's normalize -> containment -> reserved ->
-existence -> non-empty pipeline and find_local_dir_owner's
-single-owner scan DIRECTLY (offline — no app import needed beyond the
-hf_ui modules). The API-level suites pin the same policy RENDERED as
+existence -> non-empty pipeline and find_local_dir_overlap's
+containment-aware single-owner scan DIRECTLY (offline — no app import
+needed beyond the hf_ui modules). The API-level suites pin the same policy RENDERED as
 HTTP (the add route / set-local-dir route / destination-dir import);
 this file pins the policy owner so a future site re-assembly cannot
 drift from it silently.
@@ -17,7 +17,7 @@ from hf_ui.local_dir import (
     LocalDirVerdict,
     check_local_dir,
     check_persisted_local_dir,
-    find_local_dir_owner,
+    find_local_dir_overlap,
 )
 
 # ------------------------------------------------------------ normalize
@@ -95,6 +95,65 @@ def test_persisted_policy_reserved_and_missing_kinds():
     assert v3.ok is True and v3.path == ok_dir
 
 
+def test_check_persisted_local_dir_truthy_non_str_is_invalid():
+    """H3 (themed review, round 5; the Sec L4 non-str-totality
+    class, flagged at Arch M1): check_persisted_local_dir now
+    refuses truthy NON-STR values (e.g. 42 — a hand-edited state.json
+    upserted past the load-heal) with kind='invalid' instead of
+    raising TypeError inside os.path.realpath — the family's
+    poison-class convention (refuse, never crash). Falsy values
+    (None / 0 / '') keep the 'unset' ok contract from the `if not
+    raw:` guard."""
+    v = check_persisted_local_dir(42)
+    assert not v.ok and v.kind == "invalid" and v.path == 42
+    for raw in (None, 0, ""):
+        v = check_persisted_local_dir(raw)
+        assert v.ok is True and v.kind is None and v.path is None, raw
+
+
+def test_persisted_nul_string_and_truthy_non_str_refuse_invalid():
+    """Security LOW-1 (themed review, round 4) + H3 (round 5): the
+    poison class (a NUL-byte STRING or a truthy NON-STR value) refuses
+    with kind='invalid' on BOTH policy functions — check_local_dir's
+    entry-point contract (client value -> the sites' 400 'not a valid
+    path' rendering) and check_persisted_local_dir's job-time
+    contract (persisted value -> the sites' 'not a usable path'
+    RuntimeError wording). Clean values still pass (control)."""
+    # Entry-point policy: the client-value contract ---------------
+    v = check_local_dir("x\x00y")
+    assert not v.ok and v.kind == "invalid" and v.path == "x\x00y"
+    # Job-time policy: the persisted-value contract ---------------
+    v2 = check_persisted_local_dir("x\x00y")
+    assert not v2.ok and v2.kind == "invalid"
+    v3 = check_persisted_local_dir(42)
+    assert not v3.ok and v3.kind == "invalid"
+    # Control: a clean value passes both --------------------------
+    d = os.path.join(config.MODEL_ROOT, "clean-control")
+    os.makedirs(d, exist_ok=True)
+    assert check_local_dir(d).ok is True
+    assert check_persisted_local_dir(d).ok is True
+
+
+def test_check_persisted_local_dir_require_rm_safe_arm():
+    """Arch F-3 (themed review, round 4 mechanism; round-5 H4-d
+    execution pin): require_rm_safe=True is the
+    rmtree-site flag (today only start_delete) — a value that
+    CONTAINS reserved infrastructure refuses with kind=
+    'reserved_ancestor' (the kind is exactly that condition). The
+    default-layout arm: local_dir=$MODEL_ROOT/huggingface contains
+    the default HF_HOME_COLD ($MODEL_ROOT/huggingface/.cache). A
+    clean value stays ok — the flag adds the arm, not a new refusal
+    class."""
+    v = check_persisted_local_dir(os.path.join(config.MODEL_ROOT,
+                                              "huggingface"),
+                                 require_rm_safe=True)
+    assert not v.ok and v.kind == "reserved_ancestor"
+    d = os.path.join(config.MODEL_ROOT, "plain-rm")
+    os.makedirs(d, exist_ok=True)
+    v2 = check_persisted_local_dir(d, require_rm_safe=True)
+    assert v2.ok is True and v2.kind is None
+
+
 def test_whitespace_is_stripped():
     target = os.path.join(config.MODEL_ROOT, "pad")
     v = check_local_dir("   " + target + "   ")
@@ -137,6 +196,51 @@ def test_reserved_subpath_refused():
     assert not v.ok and v.kind == "reserved"
 
 
+def test_check_local_dir_refuses_ancestor_of_reserved_infra_custom_layout(
+        monkeypatch):
+    """F1 (themed review, round 2): the ENTRY-side inverse predicate —
+    a local_dir that is an ANCESTOR of reserved infrastructure
+    (documented custom HF_HOME_COLD=$MODEL_ROOT/store/hf-cache +
+    local_dir=$MODEL_ROOT/store) is refused because its rmtree would
+    destroy the shared cold HF home. Arch Minor 6 (themed review,
+    round 3): the ancestor class carries its OWN kind now —
+    kind='reserved_ancestor' (was 'reserved') — so the refusal sites
+    can word the two directions honestly ('must not contain ...' vs
+    'must not be under ...'). The config module constant is read at
+    CALL time by reserved_model_paths(), so the monkeypatch is
+    effective for the call."""
+    monkeypatch.setattr(
+        config, "HF_HOME_COLD",
+        os.path.join(config.MODEL_ROOT, "store", "hf-cache"))
+    v = check_local_dir(os.path.join(config.MODEL_ROOT, "store"))
+    assert not v.ok and v.kind == "reserved_ancestor"
+
+
+def test_check_local_dir_refuses_ancestor_of_reserved_infra_default_layout():
+    """F1 (themed review, round 2), default layout: local_dir=
+    $MODEL_ROOT/huggingface is LEGAL per containment + reserved
+    (only $MODEL_ROOT/huggingface/.cache is reserved) but is the
+    ANCESTOR of the default HF_HOME_COLD -> refused. Arch Minor 6
+    (themed review, round 3): refused with kind='reserved_ancestor'
+    (was 'reserved'). This also closes the zombie-record case: the
+    entry value is refused now, so its derived artifact (permanently
+    refused at job time by the C1 gate) can no longer be created
+    through the API."""
+    v = check_local_dir(os.path.join(config.MODEL_ROOT, "huggingface"))
+    assert not v.ok and v.kind == "reserved_ancestor"
+
+
+def test_check_local_dir_ordinary_dir_still_ok_with_ancestor_check():
+    """F1 (themed review, round 2) control: an ordinary user dir
+    under $MODEL_ROOT passes the new ancestor-of-reserved step too
+    (the check only fires when a reserved path lies UNDER the
+    value)."""
+    d = os.path.join(config.MODEL_ROOT, "some-model")
+    os.makedirs(d, exist_ok=True)
+    v = check_local_dir(d, require_existing=True)
+    assert v.ok is True and v.kind is None and v.path == d
+
+
 # --------------------------------------------------- existence / empty
 
 def test_require_existing_missing_dir():
@@ -177,39 +281,135 @@ def test_existence_is_checked_before_emptiness():
     assert not v.ok and v.kind == "missing"
 
 
-# ------------------------------------------------ find_local_dir_owner
+# -------------------------------------------- find_local_dir_overlap
 
-def test_find_local_dir_owner(temp_store):
+def test_find_local_dir_overlap_skips_non_string_local_dir():
+    """F4 (themed review), retargeted to the surviving scan in round
+    5 (the equality-only find_local_dir_owner was deleted as dead
+    code — zero call sites, superseded by this containment-aware
+    scan): the isinstance guard — a NON-STRING local_dir value (an
+    int in a hand-edited state.json; state.py's load-heal clears such
+    values on LOAD, but this scan runs over whatever store/view the
+    caller passes) is treated as UNSET rather than fed to
+    os.path.realpath() (which would raise TypeError on non-str). The
+    scan must also still find the STRING record's claim when a
+    non-str record is present."""
+    from types import SimpleNamespace
+
+    d = os.path.join(config.MODEL_ROOT, "f4-dest")
+    os.makedirs(d, exist_ok=True)
+    view = {
+        "org--bad": {"id": "org--bad", "local_dir": 12345},
+        "org--good": {"id": "org--good", "local_dir": d},
+    }
+    st = SimpleNamespace(models=lambda strip_files=False: view)
+
+    # The int-valued record is skipped (never fed to realpath); the
+    # string record's claim is still found.
+    assert find_local_dir_overlap(st, d) == "org--good"
+
+    # ONLY a non-str claim -> no owner (and no TypeError).
+    view2 = {"org--bad2": {"id": "org--bad2", "local_dir": 12345}}
+    st2 = SimpleNamespace(models=lambda strip_files=False: view2)
+    assert find_local_dir_overlap(st2, d) is None
+
+
+def test_scans_skip_nul_string_values_both_sides(temp_store):
+    """Security LOW-2 (themed review, round 4): NUL-string values
+    raise ValueError in os.path.realpath — the scan family's
+    documented poison-class convention is SKIP, NEVER CRASH, on
+    BOTH sides: the candidate value (client/job-time input) and
+    STORE-SIDE values (a hand-edited dict upserted past the
+    load-heal — StateStore.upsert stores the dict verbatim, no heal
+    at write time). Completes the F4 non-string convention (pinned
+    in test_find_local_dir_overlap_skips_non_string_local_dir) for
+    the NUL-string class across the scan family's two surviving scans
+    (the equality-only find_local_dir_owner was deleted in round 5).
+
+    Round-6 (Tests Major, themed review): the original assertions
+    passed for the wrong reason — in this store the healthy record
+    territory-matches FIRST (insertion order), so both scans return
+    before ever visiting the NUL record and the STORE-SIDE skip
+    lines of BOTH scans were never executed (demonstrated: the suite
+    stayed green with find_artifact_overlap's store-side skip line
+    deleted). The added cases below make the poisoned/odd record the
+    ONLY store entry the scan must visit (the views are the scan's
+    only store interface — the same SimpleNamespace idiom as the F4
+    pin above), so every store-side arm now executes:
+    (a) ONLY the NUL record, no healthy record — the scan must visit
+        the NUL value to conclude; without find_local_dir_overlap's
+        skip line the value reaches os.path.realpath (ValueError:
+        embedded null character — the regression that would crash
+        check_hot_artifact_destination's ARM Y / ARM W calls against
+        a poisoned store); find_artifact_overlap's skip line is the
+        first guard the scan applies to the value (its downstream
+        hot_local_dir_for carries its own NUL guard, so the scan-
+        level guard's regression surfaces through the sibling scan,
+        not here); (b) the local_dir=None arm — a cache-mode record's
+        unset claim (the `not ld` half of the guard);
+    (c) the outside-root clean-string arm — a record whose local_dir
+        is outside both roots (its territory derives to None for
+        find_artifact_overlap; a no-overlap no-op for
+        find_local_dir_overlap) -> None without raising."""
+    from hf_ui.local_dir import find_artifact_overlap, find_local_dir_overlap
+
     st = temp_store
-    d = os.path.join(config.MODEL_ROOT, "shared-dest")
+    d = os.path.join(config.MODEL_ROOT, "good")
     os.makedirs(d, exist_ok=True)
     st.upsert(state_mod.new_record(
-        id="org--a", source="huggingface", name="org/a",
-        repo_id="org/a", status="done", local_dir=d))
-    # A record WITHOUT local_dir must be skipped by the scan.
-    st.upsert(state_mod.new_record(
-        id="org--noldir", source="huggingface", name="org/noldir",
-        repo_id="org/noldir", status="done"))
-    assert find_local_dir_owner(st, d) == "org--a"
-    # exclude_id pointing at the claiming record -> no OTHER owner.
-    assert find_local_dir_owner(st, d, exclude_id="org--a") is None
-    # A dir nobody claims -> None.
-    other = os.path.join(config.MODEL_ROOT, "unclaimed")
-    os.makedirs(other, exist_ok=True)
-    assert find_local_dir_owner(st, other) is None
+        id="org--good", source="huggingface", name="org/good",
+        repo_id="org/good", status="done", local_dir=d))
+    # Store-side NUL value (hand-edited state.json past the heal) --
+    st.upsert({"id": "org--nulpersist",
+               "local_dir": os.path.join(config.MODEL_ROOT, "a\x00b")})
 
+    # Candidate-side NUL: no crash, no owner found (both scans).
+    assert find_local_dir_overlap(st, "x\x00y") is None
+    assert find_artifact_overlap(st, "x\x00y") is None
 
-def test_find_local_dir_owner_matches_realpath_equality(temp_store):
-    """The scan matches on realpath, so a symlink spelling of the same
-    dir is the same claim (entry points store the normalized spelling;
-    a hand-edited state.json might not)."""
-    st = temp_store
-    d = os.path.join(config.MODEL_ROOT, "dest")
-    os.makedirs(d, exist_ok=True)
-    link = os.path.join(config.MODEL_ROOT, "dest-link")
-    os.symlink(d, link)
-    st.upsert(state_mod.new_record(
-        id="org--a", source="huggingface", name="org/a",
-        repo_id="org/a", status="done", local_dir=d))
-    assert find_local_dir_owner(st, link) == "org--a"
-    assert find_local_dir_owner(st, d) == "org--a"
+    # Store-side NUL record is SKIPPED; the good record's claim is
+    # still found by both scans.
+    assert find_local_dir_overlap(st, d) == "org--good"
+    assert find_artifact_overlap(st, os.path.join(config.HOT_MODEL_ROOT,
+                                                 "good")) == "org--good"
+
+    # Round-6 (Tests Major): the store-side skip lines executed by
+    # ONLY-NUL/odd-entry stores — the assertions above return on the
+    # healthy record before visiting the NUL record (insertion
+    # order), so they prove nothing about the skip lines themselves.
+    from types import SimpleNamespace
+    # (a) ONLY the NUL record (no healthy record): the scan must visit
+    #     the NUL value to conclude. find_local_dir_overlap pre-guard
+    #     would feed it to os.path.realpath (ValueError: embedded null
+    #     character); find_artifact_overlap's skip line is the first
+    #     guard the scan applies. Both must return None without
+    #     raising.
+    nul_view = {"org--nulpersist": {"id": "org--nulpersist",
+                                   "local_dir": os.path.join(
+                                       config.MODEL_ROOT, "a\x00b")}}
+    nul_st = SimpleNamespace(models=lambda strip_files=False: nul_view)
+    assert find_local_dir_overlap(
+        nul_st, os.path.join(config.MODEL_ROOT, "probe")) is None
+    assert find_artifact_overlap(
+        nul_st, os.path.join(config.HOT_MODEL_ROOT, "probe")) is None
+    # (b) The local_dir=None arm: a cache-mode record (unset claim —
+    #     the `not ld` half of the guard) -> None without touching it.
+    cache_view = {"org--cacheonly": {"id": "org--cacheonly",
+                                    "local_dir": None}}
+    cache_st = SimpleNamespace(models=lambda strip_files=False: cache_view)
+    assert find_local_dir_overlap(
+        cache_st, os.path.join(config.MODEL_ROOT, "probe")) is None
+    assert find_artifact_overlap(
+        cache_st, os.path.join(config.HOT_MODEL_ROOT, "probe")) is None
+    # (c) The outside-root clean-string arm: a clean value OUTSIDE both
+    #     roots (territory derives to None for find_artifact_overlap;
+    #     no-overlap no-op for find_local_dir_overlap) -> None without
+    #     raising.
+    outside_view = {"org--outside": {"id": "org--outside",
+                                     "local_dir": "/var/outside-root"}}
+    outside_st = SimpleNamespace(
+        models=lambda strip_files=False: outside_view)
+    assert find_local_dir_overlap(
+        outside_st, os.path.join(config.MODEL_ROOT, "probe")) is None
+    assert find_artifact_overlap(
+        outside_st, os.path.join(config.HOT_MODEL_ROOT, "probe")) is None

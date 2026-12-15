@@ -1,6 +1,7 @@
 """Hugging Face source: snapshot_download into the cold cache, make-hot via
 copytree + shared-blob repair + a hot-cache snapshot_download run
-(destination-dir records seed the hot cache from their local_dir instead)."""
+(destination-dir records get their own plain model dir under
+$HOT_MODEL_ROOT, verified with a local_dir-mode snapshot_download)."""
 import logging
 import os
 import shutil
@@ -8,11 +9,26 @@ from collections.abc import Callable
 from typing import TYPE_CHECKING
 
 from .. import config
-from ..local_dir import check_persisted_local_dir
+from ..local_dir import (
+    _remove_hot_local_dir_artifact,
+    check_persisted_local_dir,
+    find_reserved_infra_in,
+    hot_local_dir_copy,
+    hot_local_dir_for,
+    reserved_infra_collision,
+)
 from ..records import ModelRecord
 
 # R6-Arch-1: now_iso() moved to util.py (leaf clock utility).
-from ..util import SHA_RE, dir_size, iso_value, now_iso, scrub_error, scrub_secrets
+from ..util import (
+    SHA_RE,
+    dir_size,
+    iso_value,
+    now_iso,
+    scrub_error,
+    scrub_secrets,
+    valid_git_ref_name,
+)
 from .base import ModelSource, repo_dir_name
 
 if TYPE_CHECKING:  # annotation only — the real import happens lazily in _hf_api()
@@ -129,6 +145,25 @@ def hf_repo_dir_on_disk(home: str, repo_id: str) -> str | None:
     return dirs[0] if dirs else None
 
 
+def _resolve_cold_repo_dir(repo_id: str,
+                          home: str | None = None) -> str | None:
+    """S2: THE repo-dir resolution shared by every make-hot /
+    head-commit / unhot site — the lowercased canonical dir
+    (<home>/hub/models--org--repo) when it exists on disk, else
+    the case-insensitive on-disk match (R8-F4: an original-case
+    download outside hf-ui on a case-sensitive FS keeps the original
+    case in the dir name), else None. `home` defaults
+    to $HF_HOME_COLD (the make-hot/head-commit sites); unhot
+    passes $HF_HOME_HOT (Ponytail S1, themed review round 4 —
+    unhot's hand-rolled hot-side resolution was this same
+    function pointed at the hot home)."""
+    home = config.HF_HOME_COLD if home is None else home
+    canonical = hf_repo_cache_dir(home, repo_id)
+    if os.path.isdir(canonical):
+        return canonical
+    return hf_repo_dir_on_disk(home, repo_id)
+
+
 # L-1: a "sha" that is not 40 lowercase hex chars (a mistagged tag like
 # "v1.2.3", or a user-supplied head_commit) would index a phantom
 # snapshot dir and report 0 bytes instead of warning. Validator is
@@ -185,18 +220,16 @@ def hf_head_commit_dir(repo_dir: str) -> str | None:
 
 
 def hf_head_commit(repo_id: str) -> str | None:
-    """Head commit of a repo in the cold cache (the local refs head)."""
-    repo_dir = hf_repo_cache_dir(config.HF_HOME_COLD, repo_id)
-    # R8-F4: a case-variant on-disk dir (a download outside hf-ui on a
-    # case-sensitive FS) keeps the original case — the lowercased path
-    # hf_repo_cache_dir() derives does not exist. Resolve it the same
-    # way the import route does, so refs-based head lookup works for
-    # case-variant repos too (not just the exact lowercased path).
-    if not os.path.isdir(repo_dir):
-        on_disk = hf_repo_dir_on_disk(config.HF_HOME_COLD, repo_id)
-        if on_disk is None:
-            return None
-        repo_dir = on_disk
+    """Head commit of a repo in the cold cache (the local refs head).
+
+    S2: the dir resolution is _resolve_cold_repo_dir (the canonical
+    lowercased path, else the case-insensitive on-disk match — R8-F4:
+    a case-variant download outside hf-ui on a case-sensitive FS keeps
+    the original case in the dir name) — returns None when no on-disk
+    dir exists at all."""
+    repo_dir = _resolve_cold_repo_dir(repo_id)
+    if repo_dir is None:
+        return None
     return hf_head_commit_dir(repo_dir)
 
 
@@ -316,6 +349,21 @@ class HuggingFaceSource(ModelSource):
 
     def start_download(self, record: ModelRecord,
                        on_progress: Callable[[str], None] | None = None) -> None:
+        """Download (or incrementally update) the repo into the cold
+        cache — or into record["local_dir"] when set.
+
+        record["include"] (the UI's filename filter) is passed VERBATIM
+        to snapshot_download as allow_patterns — no parsing, no
+        expansion: huggingface_hub owns the glob semantics
+        (fnmatch-style, '/'-aware), so a pattern the library
+        misinterprets surfaces as a library bug rather than a second,
+        divergent implementation of it here. The same verbatim
+        expression is applied to the hot side (_verify_hot_cache /
+        _verify_hot_local_dir, F2).
+
+        A poisoned local_dir (hand-edited state.json) raises
+        RuntimeError BEFORE snapshot_download is invoked (see the
+        L-3/H1 re-check below)."""
         # Arch M3 (round-12 review): protocol symmetry with
         # CivitaiSource.start_download. HF has no callback API, but the
         # tqdm_class hook (UI request: more status messages) reports
@@ -330,6 +378,17 @@ class HuggingFaceSource(ModelSource):
         # materializes THAT revision, and to repo_info so remote_sha is the
         # revision's head (not main's).
         revision = record.get("revision") or None
+        # Security LOW-3 (themed review, round 4): job-time
+        # re-validation — a hand-persisted traversal-shaped revision
+        # would point the library's offline refs/<revision> file read
+        # outside refs/. Entry-time validation covers API adds only;
+        # this covers state.json surgery. The remote-only call sites
+        # (remote_head_commit / update checks) are unguarded on
+        # purpose: a traversal there is a remote 404, no local read.
+        if revision is not None and not valid_git_ref_name(revision):
+            raise RuntimeError(
+                f"revision {revision!r} is not a valid git ref name "
+                "(persisted value; entry validation bypassed)")
         # L-3: the add-route validated this once; re-check at download
         # time so a record written/imported with a poisoned local_dir
         # cannot bypass the route check. R8-ArchM2: the route check is
@@ -348,6 +407,14 @@ class HuggingFaceSource(ModelSource):
                 if verdict.kind == "containment":
                     raise RuntimeError(f"local_dir {local_dir} is not "
                                        "inside a managed root")
+                # Security LOW-1 (themed review, round 4): a persisted
+                # NUL-byte value is unusable by every downstream
+                # predicate — word it as "not a usable path", not as
+                # the reserved-path catch-all below.
+                if verdict.kind == "invalid":
+                    raise RuntimeError(f"local_dir {local_dir} is not a "
+                                       "usable path (invalid bytes in "
+                                       "persisted value)")
                 raise RuntimeError(f"local_dir {local_dir} is a reserved "
                                    "hf-ui infrastructure path")
         log.info("%s: starting snapshot_download (local_dir=%s include=%s)",
@@ -482,87 +549,121 @@ class HuggingFaceSource(ModelSource):
 
     def make_hot(self, record: ModelRecord,
                  on_progress: Callable[[str], None] | None = None) -> None:
-        """Populate the HOT cache for this repo.
+        """Populate the HOT root for this repo.
 
         Mechanism (UI request: make-hot must behave like
         'HF_HOME=$HOT_MODEL_ROOT hf download <repo>'): copy the cold
         cache into the hot root as an instant base, then run a REAL
-        snapshot_download against the hot cache — that pass HEAD-checks
-        every file's etag and downloads anything missing or changed,
-        exactly what `hf download` does; unchanged blobs are skipped by
-        hf itself (a full re-download of terabytes would be pure waste).
-        Only when the download pass fails (offline / rate-limited) does
-        the make-hot settle on the copied files — with the failure said
-        OUT LOUD in the record message instead of hiding in the log.
+        snapshot_download against the hot cache; only when that pass
+        fails (offline / rate-limited) does the make-hot settle on the
+        copied files — with the failure said OUT LOUD in the record
+        message.
 
-        local_dir records (lifts the Arch m4 refusal): the files live in
-        the user's destination dir, not the cold cache, so the seed copy
-        comes from THERE — real files copied under
-        snapshots/<downloaded commit sha>/ + refs/<ref> written, which
-        is a valid HF cache layout the verification pass then finds
-        complete (it downloads nothing unless the remote head moved).
-        The local_dir itself is never modified: unhot/delete keep their
-        lossless semantics and updates keep their incremental
-        HEAD-per-file re-run."""
+        local_dir records: the files live in the user's destination
+        dir, not the cold cache. The hot side gets (1) the cold repo
+        cache subtree mirrored into the hot home — in local_dir mode
+        that carries refs/main (hf writes refs into the cold
+        storage_folder at download time and needs them to resolve
+        revisions OFFLINE) — and (2) the model dir itself, copied
+        PLAIN (NOT the HF cache layout) to
+        $HOT_MODEL_ROOT/<local_dir's path relative to $MODEL_ROOT>.
+        The verification pass then runs snapshot_download IN LOCAL_DIR
+        MODE against that hot copy — the mode with teeth: a HEAD per
+        file (or the commit's tree listing), full sha256 content-hash
+        vs the remote etag for LFS files, missing files downloaded,
+        and (offline) an explicit presence check that fails when the
+        hot copy is incomplete. The seed step strips the per-file
+        download metadata from the hot copy, so every file counts as
+        'metadata outdated' and the pass verifies the WHOLE copy
+        regardless of the wall-clock gap between download and
+        make-hot — make-hot is always a real check, never a
+        pointer-existence no-op. A local_dir already under
+        $HOT_MODEL_ROOT serves from its own dir (the model can already
+        be considered hot): no copy, the pass runs in place — and in
+        THAT case only, the verification repairs the user's own dir
+        in place (missing files downloaded into it — pinned by
+        tests/e2e's
+        test_local_dir_already_under_hot_root_repairs_in_place), so
+        'the record's own local_dir is never modified' does NOT hold
+        there; for every other record it does hold (the hot side is a
+        copy and the record's own local_dir is never modified)."""
         repo_id = record["repo_id"]
         hot = os.path.join(config.HF_HOME_HOT, "hub", repo_dir_name(repo_id))
         local_dir = record.get("local_dir")
         os.makedirs(os.path.dirname(hot), exist_ok=True)
         if local_dir:
-            self._seed_hot_from_local_dir(record, local_dir, hot, on_progress)
-            seed_label = "local_dir copy"
+            hot_local_dir = self._seed_hot_local_dir(record, local_dir,
+                                                    hot, on_progress)
+            self._verify_hot_local_dir(record, repo_id, hot_local_dir,
+                                       on_progress)
         else:
-            cold = os.path.join(config.HF_HOME_COLD, "hub",
-                                repo_dir_name(repo_id))
-            if not os.path.isdir(cold):
-                # R10-H1: a case-variant cold dir (original-case download on
-                # a case-sensitive FS) used to make make_hot fail
-                # permanently.
-                on_disk = hf_repo_dir_on_disk(config.HF_HOME_COLD, repo_id)
-                if on_disk is None:
-                    raise RuntimeError(f"cold cache dir missing: {cold}")
-                cold = on_disk
+            # S2: shared resolution (the canonical lowercased path, else
+            # the case-insensitive on-disk match — R10-H1: a case-variant
+            # cold dir used to make make_hot fail permanently).
+            canonical = hf_repo_cache_dir(config.HF_HOME_COLD, repo_id)
+            cold = _resolve_cold_repo_dir(repo_id)
+            if cold is None:
+                raise RuntimeError(f"cold cache dir missing: {canonical}")
             if on_progress:
                 on_progress("copying cold cache to hot root...")
             log.info("%s: copying %s -> %s", repo_id, cold, hot)
             shutil.copytree(cold, hot, symlinks=True, dirs_exist_ok=True)
             self._fix_shared_blob_links(hot)
             seed_label = "local cold copy"
-        self._verify_hot_cache(record, repo_id, on_progress, seed_label)
+            self._verify_hot_cache(record, repo_id, on_progress, seed_label)
         record["hot"] = True
         record["status"] = "done"
         if not record.get("message"):
             record["message"] = ""
         log.info("%s: hot copy complete", repo_id)
 
-    def _seed_hot_from_local_dir(self, record: ModelRecord, local_dir: str,
-                                 hot: str,
-                                 on_progress: Callable[[str], None] | None) -> None:
-        """Seed the hot cache from a local_dir record's destination dir.
+    def _seed_hot_local_dir(self, record: ModelRecord, local_dir: str,
+                            hot: str,
+                            on_progress: Callable[[str], None] | None) -> str:
+        """Materialize the HOT side of a local_dir record; returns the
+        hot-side model dir the verification pass runs against.
 
-        local_dir materialization writes REAL files under the repo's
-        directory structure — no blobs/, no snapshot symlinks — so the
-        seed copies them verbatim into snapshots/<sha>/ (the one slot
-        cache resolution looks in) and writes refs/<ref> -> sha so
-        OFFLINE consumers can resolve the cache at all. The verification
-        pass in _verify_hot_cache then HEAD-checks the seeded files and
-        downloads only what actually differs from the remote head — the
-        same cheap-skip behavior the cold-path copy gets from hf's blob
-        cache.
+        The hot layout for a local_dir record is NOT an HF cache:
+        hub/models--<repo>/ under the hot home holds the MIRRORED cold
+        repo cache subtree (in local_dir mode that is exactly
+        refs/main — hf writes refs into the cold storage_folder even
+        when the files go to local_dir; without the mirror, offline
+        branch-name revision resolution in the hot root finds nothing),
+        and the model files themselves live in a PLAIN dir at
+        $HOT_MODEL_ROOT/<local_dir's path relative to $MODEL_ROOT>
+        (e.g. /models/foo -> /hot_models/foo) — including the
+        .cache/huggingface tree listing local_dir mode keeps inside
+        the model dir (the offline presence check reads it).
+
+        The per-file download metadata inside the copied artifact
+        (.cache/huggingface/download/*.metadata) is REMOVED after the
+        copy: huggingface_hub's local_dir fast path requires ALL of
+        (metadata file present + file mtime within 1 s of the
+        metadata timestamp + metadata.commit_hash == revision), so
+        with intact metadata a file copied within 1 s of its download
+        counts as 'unchanged since download' and takes the
+        zero-network fast path — verification that would run
+        non-deterministically on the wall-clock gap between download
+        and make-hot (exactly the 'the check never ran' failure
+        mode). Without the metadata file the fast path is impossible
+        at all, so the verification pass (_verify_hot_local_dir)
+        always does real work — the approved 'actual full
+        verification' — regardless of timing.
+
+        A local_dir that is ALREADY under $HOT_MODEL_ROOT is its own
+        hot dir (approved design: the model can already be considered
+        hot) — no copy, the dir itself is returned and the
+        verification pass runs against it in place (its files keep
+        their own mtimes, so hf's fast path applies to the ones that
+        are genuinely unchanged).
 
         The COPY is deliberate (never a move): unhot/delete keep their
         lossless semantics (the user's dir survives unhot) and updates
-        keep their incremental HEAD-per-file re-run against the still-
-        existing local_dir.
-
-        The sha comes from the download-time capture (record.remote_sha
-        — recorded precisely because local_dir mode leaves no resolvable
-        refs in the cold cache). Without it there is no honest snapshot
-        dir to seed, so the failure is loud instead of an empty hot copy.
+        keep their incremental re-download into local_dir.
 
         Re-validation mirrors start_download: a hand-edited state.json
-        can carry a poisoned local_dir, and this copy would propagate it
-        into the hot cache."""
+        can carry a poisoned local_dir, and this copy would propagate
+        it into the hot root."""
         repo_id = record["repo_id"]
         # H1 (themed project-wide review): the shared job-time policy
         # check (containment + reserved + existence) raised from this
@@ -580,49 +681,102 @@ class HuggingFaceSource(ModelSource):
             if verdict.kind == "reserved":
                 raise RuntimeError(f"local_dir {local_dir} is a reserved "
                                    "hf-ui infrastructure path")
+            if verdict.kind == "invalid":
+                raise RuntimeError(f"local_dir {local_dir} is not a "
+                                   "usable path (invalid bytes in "
+                                   "persisted value)")
             raise RuntimeError(f"local_dir missing: {local_dir}")
-        sha = record.get("remote_sha") or ""
-        if not SHA_RE.match(sha):
-            raise RuntimeError("no downloaded commit sha on record; cannot "
-                               "seed the hot cache from local_dir")
-        snap_dir = os.path.join(hot, "snapshots", sha)
+        # (1) Mirror the cold repo cache subtree (refs/main et al.)
+        # into the hot home. F4: ONLY the existing refs/ and trees/
+        # subdirectories — the cold repo dir may hold the FULL blob
+        # store when the same repo was also downloaded in cache mode
+        # (TB-scale doubling for a payload local_dir serving never
+        # reads). In the pinned huggingface_hub 1.31.0 the refs/
+        # mirror is what offline branch-name resolution actually
+        # reads (refs/<branch> from the hot repo dir — the library
+        # semantics are pinned against the installed library in
+        # tests/unit/test_library_canary.py); the trees/ mirror is
+        # DEFENSE-IN-DEPTH ONLY: local_dir mode reads its commit
+        # listings from the artifact's OWN .cache/huggingface/trees/
+        # (carried by the model-dir copy below), never from the repo
+        # dir (Ponytail SIMPLIFY-1 / NOTE-2, themed review). symlinks=True
+        # like the cache-mode branch: the layout is copied verbatim.
+        cold = _resolve_cold_repo_dir(repo_id)
+        if cold is not None:
+            os.makedirs(os.path.dirname(hot), exist_ok=True)
+            for sub in ("refs", "trees"):
+                sub_src = os.path.join(cold, sub)
+                sub_dst = os.path.join(hot, sub)
+                # Bugs-F4 (themed review, round 2): equal-roots
+                # config (tolerated + warned) makes cold repo dir
+                # == hot repo dir — copying a dir onto itself is a
+                # SameFileError that failed make-hot permanently.
+                if os.path.isdir(sub_src) \
+                        and os.path.realpath(sub_src) != os.path.realpath(sub_dst):
+                    shutil.copytree(sub_src, sub_dst,
+                                    symlinks=True, dirs_exist_ok=True)
+        # (2) The model dir itself.
+        hot_local_dir = hot_local_dir_for(local_dir)
+        if hot_local_dir is None:
+            # Unreachable after the policy check above (the value is
+            # strictly inside one of the two managed roots) — loud
+            # rather than silently verifying the wrong dir.
+            raise RuntimeError(f"cannot derive a hot-side dir for "
+                               f"local_dir {local_dir}")
+        if os.path.realpath(hot_local_dir) == os.path.realpath(local_dir):
+            # Already under $HOT_MODEL_ROOT — already hot.
+            log.info("%s: local_dir %s is already under HOT_MODEL_ROOT; "
+                     "no copy (the dir itself is the hot copy)",
+                     repo_id, local_dir)
+            return hot_local_dir
+        # C1 (themed review): destination-side gate (backstop — the
+        # job/route-layer check_hot_artifact_destination runs first on
+        # every production path; this pure-config check needs no store
+        # access and protects future entry points). Merging into (or
+        # overwriting files in) a reserved infrastructure path would
+        # destroy hf-ui's own dirs — e.g. local_dir=
+        # $MODEL_ROOT/huggingface derives artifact
+        # $HOT_MODEL_ROOT/huggingface, the PARENT of the default
+        # HF_HOME_HOT.
+        # Security M2 + F1 backstops (themed review round 3, Arch M1):
+        # the shared reserved-infra collision predicate, both
+        # directions.
+        collision = reserved_infra_collision(hot_local_dir)
+        if collision is not None:
+            if config.is_reserved_model_path(hot_local_dir):
+                raise RuntimeError(f"refusing to seed hot artifact "
+                                   f"{hot_local_dir}: reserved hf-ui "
+                                   "infrastructure path")
+            raise RuntimeError(f"refusing to seed hot artifact "
+                               f"{hot_local_dir}: it would destroy "
+                               "the reserved infrastructure path "
+                               f"{collision}")
         if on_progress:
-            on_progress("copying local_dir files into the hot cache...")
-        log.info("%s: seeding hot cache from local_dir %s -> %s",
-                 repo_id, local_dir, snap_dir)
-        shutil.copytree(local_dir, snap_dir, symlinks=True, dirs_exist_ok=True)
-        self._write_hot_refs(hot, record.get("revision"), sha)
-
-    def _write_hot_refs(self, hot: str, revision: str | None,
-                        sha: str) -> None:
-        """Write refs/<ref> -> sha for the seeded snapshot.
-
-        refs/main is the default resolution path for offline consumers;
-        a revision-pinned record additionally gets refs/<revision> (hf
-        resolves branch/tag refs through the same file). Existing ref
-        files are never clobbered: another record of the same repo may
-        already own the hot dir, and a successful verification pass
-        re-points refs at the remote head anyway."""
-        refs = ["main"]
-        if revision and revision != "main":
-            refs.append(revision)
-        for ref in refs:
-            # A ref name is '/'-joined path components under refs/;
-            # refuse anything that would traverse out of it (hand-edited
-            # state.json again — same paranoia class as the local_dir
-            # re-validation above).
-            parts = ref.split("/")
-            if any(p in ("", ".", "..") or "\\" in p or "\x00" in p
-                   for p in parts):
-                log.warning("%s: refusing unsafe ref name %r",
-                            os.path.basename(hot), ref)
-                continue
-            ref_path = os.path.join(hot, "refs", *parts)
-            if os.path.exists(ref_path):
-                continue
-            os.makedirs(os.path.dirname(ref_path), exist_ok=True)
-            with open(ref_path, "w", encoding="utf-8") as f:
-                f.write(sha + "\n")
+            on_progress(f"copying local_dir to {hot_local_dir}...")
+        log.info("%s: copying local_dir %s -> %s",
+                 repo_id, local_dir, hot_local_dir)
+        # H1 (themed review): symlinks=True like BOTH sibling copy
+        # sites in this file (the cache-mode copy above and the
+        # cold-repo-dir refs/trees mirror) — without it
+        # copytree FOLLOWS symlinks: a broken symlink in the user's
+        # model dir hard-fails make_hot (pre-rework behavior copied
+        # the link, not the target), and a live symlink to shared
+        # weights silently doubles disk usage (the full target is
+        # materialized into the artifact — significant in this
+        # project's TB-scale shared-weight workflow).
+        shutil.copytree(local_dir, hot_local_dir, symlinks=True,
+                        dirs_exist_ok=True)
+        # Strip the per-file download metadata from the hot artifact
+        # (see the docstring's full-verification rationale). Nested
+        # paths keep their subdirs inside the metadata dir
+        # (download/sub/file.metadata) — walk, don't glob at one level.
+        meta_dir = os.path.join(hot_local_dir, ".cache", "huggingface",
+                                "download")
+        for root, _dirs, files in os.walk(meta_dir):
+            for name in files:
+                if name.endswith(".metadata"):
+                    os.unlink(os.path.join(root, name))
+        return hot_local_dir
 
     def _verify_hot_cache(self, record: ModelRecord, repo_id: str,
                           on_progress: Callable[[str], None] | None,
@@ -657,8 +811,26 @@ class HuggingFaceSource(ModelSource):
         # Revision records verify THEIR revision (same rule as the cold
         # download; conditional so a revision-less call keeps the
         # pre-revision call shape).
-        if record.get("revision"):
-            hot_kwargs["revision"] = record["revision"]
+        revision = record.get("revision")
+        # A2 (Security LOW-1, themed review, round 6): job-time
+        # re-validation for the cache-mode verification pass — the third
+        # snapshot_download(revision=...) site; a hand-edited state.json
+        # revision reaches this call verbatim (offline refs/<revision>
+        # file read + traversal). Sec LOW-1 (themed review, round 7):
+        # now start_download's exact expression — a 40-hex sha
+        # trivially passes valid_git_ref_name ([0-9a-f] is a subset of
+        # [A-Za-z0-9._/-], no "..", never absolute, 40 <= 255), so
+        # dropping the SHA_RE conjunct is behavior-identical for
+        # strings; valid_git_ref_name is now total over non-string
+        # inputs, so a hand-edited non-string revision gets a clean
+        # RuntimeError refusal instead of TypeError/AttributeError
+        # from SHA_RE.match.
+        if revision is not None and not valid_git_ref_name(revision):
+            raise RuntimeError(
+                f"revision {revision!r} is not a valid git ref name "
+                "(persisted value; entry validation bypassed)")
+        if revision:
+            hot_kwargs["revision"] = revision
         # Same per-file progress sink as the cold download.
         bar_cls = _progress_tqdm_class(on_progress)
         if bar_cls is not None:
@@ -680,6 +852,188 @@ class HuggingFaceSource(ModelSource):
             record["message"] = ("hot cache populated from the " + seed_label
                                  + "; live verification failed: "
                                  + scrub_error(scrubbed))[:200]
+
+    def _verify_hot_local_dir(self, record: ModelRecord, repo_id: str,
+                             hot_local_dir: str,
+                             on_progress: Callable[[str], None] | None) -> None:
+        """Re-run snapshot_download IN LOCAL_DIR MODE against the hot
+        copy — the mode with teeth. (The cache-mode pass in
+        _verify_hot_cache is its opposite: its per-file 'check' is a
+        pointer-existence short-circuit that passes corrupt files
+        without a single network call, and offline is a silent no-op.)
+
+        Why every copied file gets the full treatment: the seed step
+        REMOVES the per-file metadata from the copied artifact (see
+        _seed_hot_local_dir), which makes the library's zero-network
+        fast path impossible at all, so no file can be skipped — the
+        approved 'actual full verification'. LFS files (etag == sha256)
+        are fully hashed locally against the remote etag (content
+        verification); a mismatch or missing file is re-downloaded.
+
+        Offline (HF_HUB_OFFLINE) with a sha pin: the commit's tree
+        listing in the hot dir's own
+        .cache/huggingface/trees/<sha>.json (carried by the seed copy)
+        enumerates the files; present files are accepted as-is (content
+        UNVERIFIABLE offline) and a missing file raises
+        LocalEntryNotFoundError WITHOUT naming the file (the failure
+        the cache-mode pass used to hide). With no listing at all the
+        library cannot enumerate the commit's files and raises.
+
+        The revision passed is the record's COMMIT SHA when the record
+        has one (remote_sha — captured at download time), else the
+        tracked branch/tag (or the default branch when the record has
+        none). A raw sha short-circuits revision resolution entirely,
+        so the offline presence check reads the trees listing and fails
+        explicitly on any missing file; a branch name instead resolves
+        through refs/<branch>, and in the pinned library version that
+        lookup misses, so offline + branch-pin silently skips the
+        presence check: exactly the 'the check never ran' failure mode
+        this function's offline no-pin message exists to surface in
+        record['message']. A sha-less record (an imported local_dir,
+        never downloaded through hf-ui) falls back to the branch:
+        online verification still works; offline there is no commit to
+        check against and the library skips the presence check (its own
+        limitation).
+
+        The sha is also the semantically safer pin: it verifies the hot
+        copy against exactly what the record says it downloaded — a
+        branch-name pin could pull newer remote files into the hot copy
+        mid-job while record.remote_sha still names the old commit
+        (state divergence).
+
+        Failure settles the record on status='error' (the job wrapper's
+        business) with the scrubbed reason — unlike the cache-mode pass
+        above, a local_dir record that fails its check does NOT settle
+        done: here the check IS the verification, and 'done' would
+        claim a check that never passed.
+
+        Library internals this relies on (huggingface_hub 1.31.0
+        local_dir-mode semantics: the fast-path conditions, LFS
+        etag==sha256 => full-file hash, the refs/<branch> trailing-
+        newline read, commit-sha short-circuiting revision resolution)
+        are pinned against the INSTALLED library in
+        tests/unit/test_library_canary.py — re-verify there first on a
+        huggingface_hub upgrade; this docstring keeps only the app-side
+        consequences (Ponytail S2, themed review round 3)."""
+        sha = record.get("remote_sha")
+        revision = sha if (sha and SHA_RE.match(sha)) else \
+            (record.get("revision") or None)
+        # Security LOW-3 (themed review, round 4): job-time
+        # re-validation of the record's revision for the same
+        # reason as start_download's guard (offline
+        # refs/<revision> file read). Sec LOW-1 (themed review,
+        # round 7): now start_download's exact expression — a
+        # 40-hex sha trivially passes valid_git_ref_name ([0-9a-f]
+        # is a subset of [A-Za-z0-9._/-], no "..", never absolute,
+        # 40 <= 255), so dropping the SHA_RE conjunct is
+        # behavior-identical for strings; valid_git_ref_name is now
+        # total over non-string inputs, so a hand-edited non-string
+        # revision gets a clean RuntimeError refusal instead of
+        # TypeError/AttributeError from SHA_RE.match.
+        if revision is not None and not valid_git_ref_name(revision):
+            raise RuntimeError(
+                f"revision {revision!r} is not a valid git ref name "
+                "(persisted value; entry validation bypassed)")
+        log.info("%s: verifying hot local_dir %s (snapshot_download "
+                 "local_dir mode, revision=%s)", repo_id, hot_local_dir,
+                 revision or "<default>")
+        from huggingface_hub import snapshot_download
+
+        hot_kwargs = dict(
+            repo_id=repo_id,
+            token=config.HF_TOKEN or None,
+            cache_dir=os.path.join(config.HF_HOME_HOT, "hub"),
+            local_dir=hot_local_dir,
+            # Same expression as start_download (F2's include-honoring
+            # rule, applied to the hot side).
+            allow_patterns=record.get("include") or None,
+        )
+        # Same conditional shape as _verify_hot_cache: a revision-less
+        # call keeps the pre-revision API shape.
+        if revision:
+            hot_kwargs["revision"] = revision
+        # Same per-file progress sink as the cold download.
+        bar_cls = _progress_tqdm_class(on_progress)
+        if bar_cls is not None:
+            hot_kwargs["tqdm_class"] = bar_cls
+        try:
+            if on_progress:
+                on_progress("verifying hot local_dir against "
+                            "huggingface.co (downloads missing files, "
+                            "content-hashes LFS files)...")
+            snapshot_download(**hot_kwargs)
+        except Exception as e:
+            # HF exceptions can embed the token — scrub before it
+            # reaches the log / the record message / the settle.
+            scrubbed = scrub_secrets(str(e), (config.HF_TOKEN,))
+            log.warning("%s: hot local_dir verification failed: %s",
+                        repo_id, scrubbed)
+            raise RuntimeError(scrubbed) from e
+        # Security LOW-1: the revision passed was NOT a commit sha
+        # (no remote_sha on the record) AND huggingface_hub is
+        # offline (HF_HUB_OFFLINE read at CALL TIME so tests can
+        # monkeypatch it) -> the branch-name path makes hf silently
+        # return the existing dir (nothing checked). Say so in the
+        # record message instead of settling done in silence. Only set
+        # when the message is still falsy — make_hot resets
+        # record["message"] to "" at its tail when empty, so the
+        # make-hot path always reaches here falsy (consistent with
+        # that tail reset, never clobbering an existing message).
+        if not (sha and SHA_RE.match(sha)):
+            from huggingface_hub import constants as _hf_constants
+            if _hf_constants.HF_HUB_OFFLINE and not record.get("message"):
+                # BUGS-replay L2: hf's offline branch-name path runs
+                # its presence check ONLY when BOTH refs/<revision>
+                # in the HOT repo dir resolves to a commit (the seed
+                # mirror carries it from the cold side) AND the
+                # commit's tree listing is cached in the hot dir's
+                # own .cache — otherwise hf silently returns the
+                # existing dir and NOTHING was checked (an
+                # uncached listing makes hf 'do nothing and keep
+                # returning the folder as-is'). Only claim 'skipped'
+                # when we can tell that nothing ran; when the check
+                # actually ran and passed, a bare done is honest.
+                #
+                # H2 (themed review): mirror the library's resolution
+                # EXACTLY when making that call — (a) a revision-less
+                # call is resolved by snapshot_download to
+                # constants.DEFAULT_REVISION ("main")
+                # (_snapshot_download.py), so a revision-less record
+                # still has a resolvable refs/main: treat None as
+                # "main" here instead of never inspecting refs (the
+                # old code claimed 'pass skipped' when the mirror's
+                # refs/main + listing would have run the check).
+                # (b) the library reads the ref file RAW (f.read(),
+                # NO strip) and uses that value VERBATIM as the
+                # tree-listing filename (trees/<value>.json) — a
+                # trailing newline in refs/<branch> poisons the
+                # lookup ("sha\n.json" misses), so hf's presence
+                # check is silently skipped. Compare the RAW value
+                # against SHA_RE: claiming 'ran' for a ref the
+                # library cannot index would settle done in silence —
+                # exactly the dishonest-done failure mode this
+                # message exists to prevent.
+                ran = False
+                ref_branch = revision or _hf_constants.DEFAULT_REVISION
+                ref_file = os.path.join(config.HF_HOME_HOT, "hub",
+                                        repo_dir_name(repo_id),
+                                        "refs", ref_branch)
+                try:
+                    with open(ref_file, encoding="utf-8") as f:
+                        ref_raw = f.read()   # RAW — exactly like the library (no strip)
+                    if SHA_RE.match(ref_raw):
+                        ran = os.path.isfile(os.path.join(
+                            hot_local_dir, ".cache",
+                            "huggingface", "trees",
+                            ref_raw + ".json"))
+                except OSError:
+                    ran = False
+                if not ran:
+                    record["message"] = (
+                        "offline: verification pass skipped (no commit "
+                        "sha on record - branch-name resolution needs "
+                        "the network or a cached refs/<branch> + "
+                        "tree listing)")
 
     def _fix_shared_blob_links(self, hot_repo_dir: str) -> None:
         """After copytree(symlinks=True), symlink targets that resolve OUTSIDE
@@ -719,17 +1073,40 @@ class HuggingFaceSource(ModelSource):
                     log.info("hot cache: copied shared blob from cold: %s", rel)
 
     def unhot(self, record: ModelRecord) -> None:
+        """Remove the HOT-side artifacts for this repo.
+
+        local_dir records additionally lose their make-hot ARTIFACT —
+        the plain model dir at $HOT_MODEL_ROOT/<relpath> that make_hot
+        created. A record whose local_dir is itself under
+        $HOT_MODEL_ROOT serves from its own dir: that is the user's
+        dir, and unhot never removes it (lossless semantics)."""
         repo_id = record["repo_id"]
-        hot = os.path.join(config.HF_HOME_HOT, "hub", repo_dir_name(repo_id))
-        if not os.path.isdir(hot):
-            # R10-H1: same case-variant resolution as make_hot's cold
-            # side (fall back to the lowercased path when nothing
-            # exists).
-            on_disk = hf_repo_dir_on_disk(config.HF_HOME_HOT, repo_id)
-            if on_disk:
-                hot = on_disk
-        if os.path.isdir(hot):
+        # R10-H1: same case-variant resolution as make_hot's cold
+        # side (the canonical lowercased path when it exists on
+        # disk, else the case-insensitive on-disk match).
+        # Ponytail S1 (themed review, round 4): unhot's hand-rolled
+        # hot-side resolution was _resolve_cold_repo_dir pointed at
+        # the hot home — the shared helper now does it (canonical-
+        # when-it-exists, else on-disk match, else None = no-op).
+        hot = _resolve_cold_repo_dir(repo_id, home=config.HF_HOME_HOT)
+        if hot is not None and os.path.isdir(hot):
             shutil.rmtree(hot)
+        local_dir = record.get("local_dir")
+        if local_dir:
+            # L-3/H1 job-time re-validation, now applied to the unhot
+            # site (new — pre-fix unhot had NO policy gate): a poisoned
+            # state.json local_dir could otherwise rmtree a reserved
+            # hf-ui infrastructure path under $HOT_MODEL_ROOT. The
+            # shared helper policy-gates the persisted value
+            # (check_persisted_local_dir) and removes the artifact if
+            # it exists (the pre-round-5 self-delete arm — derived
+            # artifact == local_dir — was provably dead and deleted:
+            # hot_local_dir_copy returns None exactly in that case).
+            # strict=False: a policy refusal LOGS A WARNING and SKIPS
+            # the artifact removal — unhot is a synchronous
+            # request-path op and still settles hot=False below.
+            _remove_hot_local_dir_artifact(repo_id, local_dir,
+                                           strict=False)
         record["hot"] = False
         # Arch Minor 9: same bookkeeping as CivitaiSource.unhot — a stale
         # hot_size_bytes would keep _enrich() re-walking the (removed)
@@ -759,17 +1136,70 @@ class HuggingFaceSource(ModelSource):
             # shared job-time policy function (checks the value AS
             # STORED — pre-H1 byte-identical semantics), raised BEFORE
             # rmtree.
-            verdict = check_persisted_local_dir(local_dir)
+            verdict = check_persisted_local_dir(local_dir,
+                                               require_rm_safe=True)
             if not verdict.ok:
                 if verdict.kind == "containment":
                     raise RuntimeError(
                         f"refusing to delete {local_dir}: not under MODEL_ROOT or HOT_MODEL_ROOT")
+                # Arch F-3 (themed review, round 4): the F1 inverse
+                # predicate (round 2) is now AN ARM of the shared policy
+                # function (require_rm_safe=True) — the same condition and
+                # the same message, composed in one place instead of
+                # here-by-hand.
+                if verdict.kind == "invalid":
+                    raise RuntimeError(
+                        f"refusing to delete {local_dir}: not a usable path "
+                        "(invalid bytes in persisted value)")
+                if verdict.kind == "reserved_ancestor":
+                    infra = find_reserved_infra_in(local_dir)
+                    raise RuntimeError(
+                        f"refusing to delete {local_dir}: it would destroy "
+                        f"the reserved hf-ui infrastructure path {infra}")
                 raise RuntimeError(
                     f"refusing to delete {local_dir}: reserved hf-ui "
                     "infrastructure path")
+            # Security-LOW-1 (themed review, round 3): the
+            # artifact-side pure-config refusals (re-run AFTER this
+            # rmtree by the strict backstop inside
+            # _remove_hot_local_dir_artifact) now ALSO run BEFORE the
+            # source-dir rmtree — pre-round-3 they could only fire
+            # after local_dir was already gone ("destroyed files,
+            # then refused"). Unreachable via the API today (the
+            # job-layer pre-gate in workflows runs the identical
+            # checks first); this removes the failure mode for future
+            # entry points that skip the pre-gate.
+            artifact_pre = hot_local_dir_copy(local_dir)
+            # Ponytail D2 (themed review, round 5): the `!= local_dir`
+            # comparison was vacuous — hot_local_dir_copy returns
+            # None exactly in the equality case, so the is-not-None
+            # check alone suffices.
+            if artifact_pre is not None:
+                collision = reserved_infra_collision(artifact_pre)
+                if collision is not None:
+                    if config.is_reserved_model_path(artifact_pre):
+                        raise RuntimeError(
+                            f"refusing to delete {artifact_pre}: "
+                            "reserved hf-ui infrastructure path")
+                    raise RuntimeError(
+                        f"refusing to delete {artifact_pre}: it would "
+                        "destroy the reserved infrastructure path "
+                        f"{collision}")
             if os.path.isdir(local_dir):
                 log.info("%s: deleting local_dir %s", repo_id or "?", local_dir)
                 shutil.rmtree(local_dir)
+            # The make-hot ARTIFACT (the plain model dir under
+            # $HOT_MODEL_ROOT) is part of 'delete everything' too.
+            # S2: shared with unhot() via _remove_hot_local_dir_artifact
+            # (strict=True keeps this site's RAISE-on-refusal semantics
+            # with the pre-existing exact messages). The helper
+            # re-runs the policy gate on the SAME local_dir — double-
+            # gate, an idempotent check: the gate above stays exactly
+            # where it is (before rmtree(local_dir) itself) because a
+            # refusal must precede BOTH rmtrees; the helper's gate
+            # only protects the artifact step.
+            _remove_hot_local_dir_artifact(repo_id or "?", local_dir,
+                                           strict=True)
         # R10-H1: remove EVERY case variant on both sides — the
         # lowercased-only rmtree left orphaned bytes next to the
         # removed record. R11-BugsL1: only run this when repo_id is
@@ -843,10 +1273,28 @@ class HuggingFaceSource(ModelSource):
         apply via hf_repo_size(): None for an unmeasurable head (never
         a persisted fake 0). A record with no repo_id at all
         (hand-edited state.json) is unmeasurable too — the old
-        stats-layer fall-through reported a measured 0 there."""
+        stats-layer fall-through reported a measured 0 there.
+
+        local_dir records serve from the plain model dir at
+        $HOT_MODEL_ROOT/<relpath> (or from their own dir when already
+        under $HOT_MODEL_ROOT) — NOT an HF cache repo dir — so measure
+        that dir instead. None when the hot copy does not exist
+        (never made hot / unhot'd) or the local_dir is a poisoned
+        outside-root value: the unmeasurable convention, never a fake
+        0."""
         repo_id = record.get("repo_id")
         if not repo_id:
             return None
+        local_dir = record.get("local_dir")
+        # Security-LOW-2 (themed review, round 3): non-string
+        # local_dir (hand-edited state.json) is unmeasurable, not a
+        # 500 — the derivation helper also guards; the convention
+        # here is the same as the sibling consumers.
+        if isinstance(local_dir, str) and local_dir:
+            hot_ld = hot_local_dir_for(local_dir)
+            if hot_ld is None or not os.path.isdir(hot_ld):
+                return None
+            return dir_size(hot_ld)
         head = record.get("remote_sha") or hf_head_commit(repo_id)
         return hf_repo_size(hf_repo_cache_dir(config.HF_HOME_HOT, repo_id),
                             head)

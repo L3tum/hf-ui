@@ -597,3 +597,64 @@ def test_hf_repo_size_non_sha_head_is_unmeasurable_and_warns(caplog):
         "not a fake measured 0)"
     assert "not a git sha" in caplog.text, \
         "the refusal must be LOUD (a warning), not silent"
+
+
+# ---------------------------------------------------------------------------
+# F3 (themed review) + High-2: the startup roots-conflict WARNING
+# ---------------------------------------------------------------------------
+
+def test_startup_roots_conflict_still_starts_without_cli_warning(monkeypatch,
+                                                                 capsys,
+                                                                 tmp_path):
+    """Ponytail D1 (themed review, round 4): with MODEL_ROOT and
+    HOT_MODEL_ROOT the SAME directory, main() no longer prints the
+    warning on the CLI startup path — the CLI-side duplicate print
+    was deleted because the SERVER MODULE owns that print
+    (hf_ui/server.py's module-level log.warning at import time;
+    main() only passes the 'hf_ui.server:app' STRING to uvicorn, so
+    this in-process pin cannot observe it — and must not). The
+    server-side print stays pinned by the subprocess-import suite:
+    tests/api/test_oidc_auth.py's TestStartupWarning pins
+    test_roots_conflict_warns_at_import (the warning fires on
+    server import) + test_distinct_roots_no_conflict_warning
+    (control). This pin: main() STILL starts in the conflicting
+    configuration (code None, uvicorn.run reached — serving
+    local_dir records directly from $HOT_MODEL_ROOT is an approved
+    design, so an equal/nested root pair is warned, not refused)
+    and the CLI side prints NO warning (the pre-D1 behavior
+    printed 'WARNING:' here). The config constants are forced to
+    collide so a future re-addition of a CLI-side print that
+    consults config.roots_conflict() would fire and fail this
+    pin."""
+    from hf_ui import config as cfg
+
+    same = str(tmp_path / "same-root")
+    monkeypatch.setattr(cfg, "MODEL_ROOT", same)
+    monkeypatch.setattr(cfg, "HOT_MODEL_ROOT", same)
+    code, call = _main_with_env_and_argv(
+        monkeypatch,
+        {"HF_UI_ALLOW_OPEN_BIND": None},
+        ["--host", "127.0.0.1"])
+    assert code is None, "a roots conflict must not refuse startup"
+    assert call is not None, "uvicorn.run must still be reached"
+    err = capsys.readouterr().err
+    assert "WARNING:" not in err, \
+        (f"D1: the CLI side must not print the roots-conflict warning "
+         f"(the server-module import owns that print): {err!r}")
+
+
+def test_startup_distinct_roots_do_not_warn(monkeypatch, capsys,
+                                            tmp_path):
+    """F3 (themed review) negative control: distinct, non-nested
+    roots -> NO WARNING on stderr, uvicorn.run still reached."""
+    from hf_ui import config as cfg
+
+    monkeypatch.setattr(cfg, "MODEL_ROOT", str(tmp_path / "m-root"))
+    monkeypatch.setattr(cfg, "HOT_MODEL_ROOT", str(tmp_path / "h-root"))
+    code, call = _main_with_env_and_argv(
+        monkeypatch,
+        {"HF_UI_ALLOW_OPEN_BIND": None},
+        ["--host", "127.0.0.1"])
+    assert code is None
+    assert call is not None
+    assert "WARNING:" not in capsys.readouterr().err

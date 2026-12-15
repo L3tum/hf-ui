@@ -68,6 +68,44 @@ def test_make_hot_on_done_record_settles_to_done(temp_store, monkeypatch):
     assert rec["hot"] is True
 
 
+def test_make_hot_retry_does_not_settle_stale_failure_message(temp_store,
+                                                             monkeypatch):
+    """Bugs F2 (themed review, round 4): a RETRY after a failed make-hot
+    fetches a record whose persisted message is the previous failure
+    ('make hot failed: ...'). _persist_job_success settles 'message'
+    from the job's dict, so the stale message would ride status=done
+    into state.json (and suppress the source's falsy-only notices, e.g.
+    the offline-skip notice). job_make_hot clears the dict's message
+    at job start (after st.get) — this pin runs the job with a
+    source fake that leaves record['message'] UNTOUCHED, so the
+    settle value can only come from the job-start clear."""
+    temp_store.upsert(state_mod.new_record(
+        id="org--retry", source="huggingface", name="org/retry",
+        repo_id="org/retry", status="error",
+        message="make hot failed: boom",
+        error="make hot failed: boom", error_op="make_hot"))
+
+    def fake_make_hot(_self, record, on_progress=None):
+        record["hot"] = True
+        record["status"] = "done"
+        # deliberately leaves record["message"] untouched — the
+        # job wrapper's job-start clear is what must settle it
+
+    monkeypatch.setattr(HuggingFaceSource, "make_hot", fake_make_hot)
+    workflows.job_make_hot("org--retry")
+
+    rec = temp_store.get("org--retry")
+    assert rec["status"] == "done", \
+        f"F2: record stuck in {rec['status']!r}"
+    assert rec["message"] == "", \
+        (f"F2: the stale failure message must not ride status=done "
+         f"into state.json, got {rec['message']!r}")
+    assert "make hot failed" not in (rec["message"] or ""), \
+        "the previous generation's failure message must be gone"
+    assert rec["error"] is None
+    assert rec["error_op"] is None
+
+
 def test_fresh_download_success_persists_done_and_clears_message(temp_store,
                                                                  monkeypatch):
     """The cosmetic half of F1: a successful first download must leave

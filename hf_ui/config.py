@@ -13,6 +13,18 @@ def _env(name: str, default: str) -> str:
 
 
 MODEL_ROOT = _env("MODEL_ROOT", "/models")
+# High-2: MODEL_ROOT and HOT_MODEL_ROOT should NOT be equal or nested
+# (either direction). The local_dir make-hot artifact is the local_dir's
+# path relative to $MODEL_ROOT re-rooted under $HOT_MODEL_ROOT, so a
+# nested pair makes the derivation ambiguous (a local_dir under the
+# hot root derives no artifact even though it is also under the model
+# root), and EQUAL roots make the record's own dir its own "hot copy"
+# (the artifact derivation returns nothing there, so unhot/delete
+# skip the removal and the delete semantics degenerate).
+# roots_conflict() states the conflict;
+# hf_ui.__main__ prints a startup WARNING (NOT fatal — serving a
+# local_dir record directly from $HOT_MODEL_ROOT is an approved design;
+# the warning documents the consequence).
 HOT_MODEL_ROOT = _env("HOT_MODEL_ROOT", "/hot_models")
 
 # Cold HF home: HF_HOME_COLD wins; otherwise honor an existing HF_HOME
@@ -131,3 +143,30 @@ def is_reserved_model_path(path: str) -> bool:
         if rp == rbase or rp.startswith(rbase + os.sep):
             return True
     return False
+
+
+def roots_conflict() -> str | None:
+    """High-2: None when MODEL_ROOT and HOT_MODEL_ROOT
+    (realpath-resolved, read at CALL TIME so tests can monkeypatch the
+    module constants) are distinct and non-nested; otherwise a one-line
+    human reason — the roots are equal, or which one contains the
+    other.
+
+    Consumed by the module-level startup warning in hf_ui.server
+    (Ponytail D1, themed review round 4: the single emission owner —
+    both entry points emit it exactly once; the pre-round-4 duplicate
+    print in hf_ui.__main__.main() was deleted) (see the comment at
+    HOT_MODEL_ROOT above for what degenerates when the roots
+    conflict)."""
+    model_root = os.path.realpath(MODEL_ROOT)
+    hot_root = os.path.realpath(HOT_MODEL_ROOT)
+    if model_root == hot_root:
+        return ("MODEL_ROOT and HOT_MODEL_ROOT are the same directory "
+                f"({model_root})")
+    if model_root.startswith(hot_root + os.sep):
+        return (f"MODEL_ROOT ({model_root}) is nested under "
+                f"HOT_MODEL_ROOT ({hot_root})")
+    if hot_root.startswith(model_root + os.sep):
+        return (f"HOT_MODEL_ROOT ({hot_root}) is nested under "
+                f"MODEL_ROOT ({model_root})")
+    return None

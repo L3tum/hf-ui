@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from . import discovery
 from . import state as state_mod
 from .jobs import JobRunner
-from .local_dir import check_local_dir
+from .local_dir import check_local_dir, find_artifact_overlap, find_local_dir_overlap
 from .records import record_id_for
 from .sources import CIVITAI_BASES, get_source
 from .sources.base import (
@@ -24,7 +24,7 @@ from .sources.base import (
     RemoteLookupError,
     slugify,
 )
-from .util import ERR_RESPONSE_MAX, scrub_error
+from .util import ERR_RESPONSE_MAX, scrub_error, valid_git_ref_name
 from .workflows import job_download
 
 log = logging.getLogger("hf_ui.add_model")
@@ -143,6 +143,21 @@ def add_one(*, source: str, name: str | None, local_dir: str | None,
         return None, AddRefusal(
             reason="revision is only supported for Hugging Face models",
             status_code=400)
+    # Security-LOW-3 (themed review, round 3): revision reaches
+    # huggingface_hub's offline branch-resolution file read
+    # (refs/<revision> inside the repo dir) — a traversal-shaped
+    # value would point that read outside refs/ (the content is a
+    # boolean oracle only, but the entry should not hand traversal
+    # to the library). Git-ref-shape allowlist (practical subset of
+    # git's check-ref-format): [A-Za-z0-9._/-]+, no "..", not
+    # absolute, <= 255 chars. Security LOW-3 (themed review,
+    # round 4): the predicate now has ONE owner
+    # (util.valid_git_ref_name), shared with the job-time
+    # re-validation sites in sources/huggingface.py.
+    if revision is not None and not valid_git_ref_name(revision):
+        return None, AddRefusal(
+            reason="revision is not a valid git ref name",
+            status_code=400)
     # H1 (themed project-wide review): the policy is ONE function now —
     # check_local_dir normalizes (strip; relative -> under $MODEL_ROOT,
     # the UI-request relative idiom) and applies strict containment +
@@ -153,11 +168,26 @@ def add_one(*, source: str, name: str | None, local_dir: str | None,
     verdict = check_local_dir(local_dir)
     local_dir = verdict.path
     if not verdict.ok:
-        reason = ("local_dir must resolve to a path under "
-                  "$MODEL_ROOT or $HOT_MODEL_ROOT"
-                  if verdict.kind == "containment" else
-                  "local_dir must not be under hf-ui's own "
-                  "state/civitai/cache sub-paths")
+        # Arch Minor 6 (themed review, round 3): kind='reserved'
+        # (IS under reserved infrastructure) and
+        # kind='reserved_ancestor' (CONTAINS reserved infrastructure)
+        # get distinct, direction-honest wording (pre-round-3 the
+        # else-arm rendered the misleading "must not be under ..."
+        # for both).
+        if verdict.kind == "containment":
+            reason = ("local_dir must resolve to a path under "
+                      "$MODEL_ROOT or $HOT_MODEL_ROOT")
+        elif verdict.kind == "invalid":
+            # Security LOW-1 (themed review, round 4): NUL bytes in
+            # the client value — "not a valid path", not the
+            # "must resolve under ..." wording.
+            reason = "local_dir is not a valid path"
+        elif verdict.kind == "reserved":
+            reason = ("local_dir must not be under hf-ui's own "
+                      "state/civitai/cache sub-paths")
+        else:  # "reserved_ancestor" (Arch Minor 6, round 3)
+            reason = ("local_dir must not contain hf-ui's own "
+                      "state/civitai/cache sub-paths")
         return None, AddRefusal(reason=reason, status_code=400)
 
     name = (name or "").strip()
@@ -224,6 +254,35 @@ def add_one(*, source: str, name: str | None, local_dir: str | None,
         return None, AddRefusal(
             reason=f"model already tracked (civitai model id {cid})",
             status_code=409)
+
+    # Bugs MEDIUM (themed review, round 3): the add route was the
+    # ONE entry point that never ran the single-owner scan — two
+    # records added with the SAME local_dir would each let the
+    # other's delete rmtree its files (the set-local-dir route and
+    # the destination-dir import both run the scan; this route
+    # created records neither ever saw). F-1 (themed review,
+    # round 4): the entry scan is now containment-aware
+    # (find_local_dir_overlap) — two records with NESTED local_dirs
+    # would be mutually destructive on delete/update, so creation
+    # is refused (the equality case is the special case of the
+    # overlap).
+    if local_dir is not None:
+        owner = find_local_dir_overlap(st, local_dir)
+        if owner is not None:
+            return None, AddRefusal(
+                reason=f"destination dir overlaps the local_dir of "
+                       f"record {owner}",
+                status_code=409)
+        # H2 (themed review, round 5): the entry scan was
+        # local_dir->local_dir only — a candidate claiming ANOTHER
+        # record's derived hot artifact passed entry and merged into
+        # the incumbent's serving dir at download time.
+        art_owner = find_artifact_overlap(st, local_dir)
+        if art_owner is not None:
+            return None, AddRefusal(
+                reason=f"destination dir overlaps the hot artifact of "
+                       f"record {art_owner}",
+                status_code=409)
 
     rec = state_mod.new_record(
         id=mid,

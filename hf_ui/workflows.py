@@ -14,6 +14,7 @@ from datetime import datetime
 
 from . import config, discovery
 from . import state as state_mod
+from .local_dir import check_hot_artifact_destination
 from .records import MUTATING_STATUSES
 from .sizes import hot_size, record_size
 from .sources import get_source
@@ -196,7 +197,23 @@ def job_download(record_id: str, updating: bool = False) -> None:
             # destination-dir make-hot was introduced) re-seeds the hot
             # snapshots from the just-refreshed destination dir.
             try:
-                src.make_hot(record)
+                # C1 (themed review): the resync calls src.make_hot,
+                # so it needs the same destination-side gate as
+                # job_make_hot — the artifact is derived from the
+                # persisted local_dir (no route-time check has ever
+                # seen it). A refusal flows into the existing settle
+                # below ("update applied to cold copy but hot resync
+                # failed: hot resync refused: ..."), keeping hot=True:
+                # the cold update succeeded, the stale hot copy is
+                # still the last working copy.
+                reason = check_hot_artifact_destination(st, record)
+                if reason is not None:
+                    raise RuntimeError(f"hot resync refused: {reason}")
+                # Perf-F2 (themed review, round 2): forward the job's
+                # progress sink so the (now hours-long) hot resync
+                # reports progress on /update and /redownload instead
+                # of zero progress.
+                src.make_hot(record, on_progress=_report_progress)
             except Exception as e:
                 # R6-B1: the cold update already succeeded — settle
                 # from the scrubbed exception text only (make_hot may
@@ -251,6 +268,16 @@ def job_make_hot(record_id: str) -> None:
     record = st.get(record_id)
     if not record:
         return
+    # Bugs F2 (themed review, round 4): a RETRY after a failed
+    # make-hot fetches a record whose persisted message is the
+    # previous failure ("make hot failed: ..."). _persist_job_success
+    # settles "message" from THIS dict, so the stale message would
+    # ride status=done into state.json — and the source's falsy-only
+    # notices (the offline-skip notice) would be suppressed by it.
+    # Clear the dict's message at job start (the store-side
+    # "making_hot..." write below is the transient status, not the
+    # terminal value).
+    record["message"] = ""
     label = record.get("repo_id") or record.get("name") or record_id
     # F10: get_source() inside the try (same rationale as job_download).
     st.update(record_id, status="making_hot", message="making hot...",
@@ -268,6 +295,18 @@ def job_make_hot(record_id: str) -> None:
         def _report_progress(message: str) -> None:
             st.update(record_id, message=message)
 
+        # C1 (themed review): validate the make-hot ARTIFACT
+        # destination (derived from the persisted local_dir — see
+        # check_hot_artifact_destination) BEFORE src.make_hot merges
+        # into it. The raise flows into the existing except below, so
+        # the refusal settles "make hot failed: <reason>" with
+        # op="make_hot" — retryable once the user resolves the
+        # collision (the make-hot route accepts error_op="make_hot"
+        # records for retry).
+        reason = check_hot_artifact_destination(st, record)
+        if reason is not None:
+            log.error("%s: make-hot refused: %s", label, reason)
+            raise RuntimeError(reason)
         src.make_hot(record, on_progress=_report_progress)
         _apply_job_changes(record_id, before, record)
         # MEDIUM-2: measure + persist sizes BEFORE settling status=done —
@@ -323,6 +362,15 @@ def job_delete(record_id: str) -> None:
                  record_id, record.get("source"))
         return
     try:
+        # C1 (themed review): validate the make-hot ARTIFACT the
+        # delete's rmtree would remove (derived from the persisted
+        # local_dir — see check_hot_artifact_destination). A refusal
+        # settles "delete failed: <reason>" with op="delete" through
+        # the existing except below: the record stays (retryable once
+        # the user resolves the collision) and NOTHING is rmtree'd.
+        reason = check_hot_artifact_destination(st, record)
+        if reason is not None:
+            raise RuntimeError(reason)
         src.start_delete(record)
     except Exception as e:
         # Security L-1: scrub the traceback (same treatment as job_download).

@@ -280,6 +280,67 @@ def test_load_heals_missing_status_key(tmp_path, caplog):
     assert any("m4" in m for m in msgs)
 
 
+def test_load_heals_non_string_local_dir(tmp_path, caplog):
+    """Bugs-replay M1-M3: a record whose `local_dir` is a NON-STRING
+    (hand-edited state.json — the README documents state.json as
+    hand-writable) is healed at load time to None ("no local_dir"),
+    so the make-hot rework's local_dir consumers — hot_size()'s poll
+    chain (realpath TypeError -> 500 on every GET /api/models poll),
+    find_local_dir_overlap's containment-aware ownership scan (the
+    entry points' single-owner lookup for local_dir assignment +
+    destination-dir import — non-string values are skipped by the
+    scan, so a poisoned record would be silently invisible to it),
+    and start_delete's policy
+    gate (non-retryable TypeError settle = a permanent stuck-delete
+    loop) — see the value they already treat as 'nothing to do'."""
+    p = str(tmp_path / "state.json")
+    rec = new_record(id="ldint", name="int-local-dir")
+    rec["local_dir"] = 42
+    _write(p, json.dumps({"version": 1, "models": {"ldint": rec}}))
+
+    with caplog.at_level(logging.WARNING, logger="hf_ui.state"):
+        s = StateStore(p)
+
+    loaded = s.get("ldint")
+    assert loaded["local_dir"] is None
+
+    with open(p) as f:
+        data = json.load(f)
+    assert data["models"]["ldint"]["local_dir"] is None
+
+    msgs = [r.getMessage() for r in caplog.records]
+    assert any("ldint" in m for m in msgs)
+
+
+def test_load_heals_null_byte_local_dir(tmp_path, caplog):
+    """Bugs LOW (themed review, round 3): a record whose `local_dir`
+    is a NUL-byte STRING value (hand-edited state.json from before
+    the load-heal existed) passes the non-string check above but
+    kills every consumer — realpath() raises ValueError -> 500 on
+    every GET /api/models poll, plus stuck unhot/delete (the same
+    class the non-string heal fixes). Healed the same way: cleared
+    in place to None ("no local_dir"), the healed file is persisted
+    (re-read from disk), and the warning names the record id. Same
+    heal-not-backup path as the non-string case: no .corrupt-*.bak."""
+    p = str(tmp_path / "state.json")
+    rec = new_record(id="ldnul", name="null-local-dir")
+    rec["local_dir"] = "/models/a\x00b"
+    _write(p, json.dumps({"version": 1, "models": {"ldnul": rec}}))
+
+    with caplog.at_level(logging.WARNING, logger="hf_ui.state"):
+        s = StateStore(p)
+
+    loaded = s.get("ldnul")
+    assert loaded["local_dir"] is None
+
+    with open(p) as f:
+        data = json.load(f)
+    assert data["models"]["ldnul"]["local_dir"] is None
+
+    msgs = [r.getMessage() for r in caplog.records]
+    assert any("ldnul" in m for m in msgs)
+
+
 def test_load_all_seven_valid_statuses_untouched(tmp_path):
     """Bugs MEDIUM-1 (round 7) inverse pin: every status the app writes
     (KNOWN_STATUSES — the 7-value vocabulary) loads UNTOUCHED: no heal,

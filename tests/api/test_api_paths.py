@@ -778,3 +778,309 @@ def test_api_logs_scrub_paths_and_secrets(client):
     assert config.MODEL_ROOT not in joined, \
         "raw container paths must not reach the logs API ($VAR scrubbing)"
     assert "$MODEL_ROOT" in joined
+
+
+# ---------------------------------------------------------------------------
+# Themed review round 3: add-route entry pins
+# ---------------------------------------------------------------------------
+
+def test_add_model_second_record_same_local_dir_409(client, monkeypatch):
+    """Bugs MEDIUM (themed review, round 3), trigger 2: the add route
+    was the ONE entry point that never ran the single-owner scan —
+    two huggingface records added with the SAME local_dir would each
+    let the other's delete rmtree its files. The add route now runs
+    the single-owner scan before creating the record: the second add
+    gets 409 BEFORE any record creation or download. F-1 (themed
+    review, round 4): the scan is containment-aware
+    (find_local_dir_overlap — equality / under / containing) and the
+    refusal renders 'destination dir overlaps the local_dir of record
+    {owner}' (the round-3 equality-only scan rendered
+    'local_dir already tracked by {owner}'; the equality case is
+    pinned by this test — the containment directions by
+    test_add_model_nested_local_dir_409_both_directions). The first
+    record's download job has its network boundary faked (raising ->
+    the job settles status='error' deterministically, fully offline —
+    the Tests M-1 idiom from test_add_model_safe_local_dir_accepted_202)."""
+    def fake_snapshot_download(*args, **kwargs):
+        raise RuntimeError("offline pin: the test network is closed")
+
+    monkeypatch.setattr(huggingface_hub, "snapshot_download",
+                        fake_snapshot_download)
+
+    local_dir = os.path.join(config.MODEL_ROOT, "owned-dir")
+    os.makedirs(local_dir, exist_ok=True)
+
+    # First record claims the dir (202 — accepted, job queued) --------
+    r1 = client.post("/api/models",
+                     json={"source": "huggingface",
+                           "name": "org/ld-own-a",
+                           "local_dir": local_dir})
+    assert r1.status_code == 202, r1.text
+    mid_a = r1.json()["id"]
+    assert mid_a == "org--ld-own-a"
+
+    # Settle the first record's doomed job to a terminal state so no
+    # live job outlives the test (Tests M-1 hygiene).
+    st = state_mod.store()
+    deadline = time.time() + 10
+    while time.time() < deadline:
+        rec = st.get(mid_a)
+        if rec and rec["status"] in ("done", "error"):
+            break
+        time.sleep(0.05)
+    assert st.get(mid_a)["status"] == "error", \
+        "the raising fake must settle the job to 'error'"
+    _wait_runner_settled(mid_a)
+
+    # Second record with the SAME local_dir -> 409, naming the owner --
+    r2 = client.post("/api/models",
+                     json={"source": "huggingface",
+                           "name": "org/ld-own-b",
+                           "local_dir": local_dir})
+    assert r2.status_code == 409, r2.text
+    err = r2.json()["error"]
+    # F-1 (themed review, round 4): containment-aware scan wording
+    # (was 'local_dir already tracked by {owner}').
+    assert "destination dir overlaps the local_dir of record" in err, err
+    assert mid_a in err, f"the refusal must name the owner's id: {err!r}"
+    assert st.get("org--ld-own-b") is None, \
+        "a refused add must not create a record"
+
+
+def test_add_model_traversal_revision_refused_400(client, monkeypatch):
+    """Security-LOW-3 (themed review, round 3): a revision-shaped
+    traversal value ('../x') would point huggingface_hub's
+    offline branch-resolution file read (refs/<revision> inside the
+    repo dir) outside refs/. The add route now validates `revision`
+    against the git-ref-shape allowlist (no '..' components, not
+    absolute, <=255 chars, [A-Za-z0-9._/-]+) and refuses with 400
+    BEFORE any record creation or download. Control: the shape-valid
+    revision 'main' is NOT refused on shape — it proceeds to the
+    normal flow (accepted 202, stored on the record). The control
+    record's job gets the same raising offline fake so nothing
+    outlives the test."""
+    def fake_snapshot_download(*args, **kwargs):
+        raise RuntimeError("offline pin: the test network is closed")
+
+    monkeypatch.setattr(huggingface_hub, "snapshot_download",
+                        fake_snapshot_download)
+
+    # traversal-shaped value -> 400, no record --------------------------
+    r = client.post("/api/models",
+                    json={"source": "huggingface",
+                          "name": "org/revtrav",
+                          "revision": "../x"})
+    assert r.status_code == 400, r.text
+    assert "revision is not a valid git ref name" in r.json()["error"]
+    assert state_mod.store().get("org--revtrav") is None, \
+        "a refused add must not create a record"
+
+    # Control: shape-valid 'main' proceeds to the normal flow ----------
+    r2 = client.post("/api/models",
+                     json={"source": "huggingface",
+                           "name": "org/revmain",
+                           "revision": "main"})
+    assert r2.status_code == 202, r2.text
+    assert "revision is not a valid git ref name" not in r2.text
+    mid = r2.json()["id"]
+    rec = state_mod.store().get(mid)
+    assert rec["revision"] == "main", \
+        "the shape-valid revision must be stored on the record"
+    # Settle the queued (failing) job so no live job outlives the test.
+    deadline = time.time() + 10
+    while time.time() < deadline:
+        rec = state_mod.store().get(mid)
+        if rec and rec["status"] in ("done", "error"):
+            break
+        time.sleep(0.05)
+    assert state_mod.store().get(mid)["status"] == "error", \
+        "the raising fake must settle the control job to 'error'"
+    _wait_runner_settled(mid)
+
+
+def test_models_list_200_after_null_byte_local_dir_load_heal(
+        client, monkeypatch):
+    """Bugs LOW (themed review, round 3): a record whose local_dir is
+    a NUL-byte STRING in state.json (hand-edited file pre-dating the
+    round-3 heal) used to 500 the WHOLE list endpoint on every UI
+    poll — the value reached os.path.realpath() in TWO consumers: the
+    size poll chain (hot_size's derivation) and the discovered-panel
+    derivation (discovery's tracked-local_dirs realpath set).
+    Round 3: the load-heal clears the value to None ('treated as
+    unset') at store construction — the same warning class as the
+    existing non-string heal (pinned in
+    tests/unit/test_state_schema.py) — so this same poisoned file
+    now loads healed and the list endpoint answers 200 with the
+    record listed and local_dir=None.
+
+    The setup writes the poisoned file BEFORE the store is
+    constructed (a fresh StateStore monkeypatched onto the singleton)
+    because the autouse _clean_state fixture installs its own empty
+    store at test start — heal only runs at construction time, on
+    the file present then."""
+    path = config.STATE_FILE
+    rec = state_mod.new_record(id="org--nulldir", source="huggingface",
+                               name="org/nulldir", repo_id="org/nulldir",
+                               status="done")
+    rec["local_dir"] = os.path.join(config.MODEL_ROOT, "a\x00b")
+    rec["hot"] = True
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w") as f:
+        json.dump({"version": 1, "models": {"org--nulldir": rec}}, f)
+
+    monkeypatch.setattr(state_mod, "_store", state_mod.StateStore(path))
+
+    # The load-heal fired at construction ----------------------------
+    assert state_mod.store().get("org--nulldir")["local_dir"] is None, \
+        "the NUL-byte local_dir must be healed to None at load time"
+
+    # The list endpoint answers 200 (used to 500 via realpath
+    # ValueError) and still lists the record -------------------------
+    r = client.get("/api/models")
+    assert r.status_code == 200, \
+        (f"the healed poisoned record must not 500 the list endpoint: "
+         f"{r.status_code} {r.text[:200]}")
+    models = r.json()["models"]
+    listed = next((m for m in models if m["id"] == "org--nulldir"), None)
+    assert listed is not None, "the healed record must still be listed"
+    assert listed["hot_size_bytes"] is None, \
+        "unmeasurable -> None (never a fake 0, never a crash)"
+
+
+def test_add_model_nested_local_dir_409_both_directions(client):
+    """F-1 (themed review, round 4): the add route's entry scan is
+    CONTAINMENT-AWARE (find_local_dir_overlap) — a candidate
+    local_dir that EQUALS, is UNDER, or CONTAINS another record's
+    local_dir is refused with 409 'destination dir overlaps the
+    local_dir of record {owner}' BEFORE any record creation or
+    download (two records with NESTED local_dirs would be mutually
+    destructive on delete/update). test_add_model_second_record_
+    same_local_dir_409 pins the equality case (the round-4 scan
+    subsumes it); this test pins the two containment directions."""
+    st = state_mod.store()
+    outer = os.path.join(config.MODEL_ROOT, "nest-a")
+    os.makedirs(os.path.join(outer, "b"), exist_ok=True)
+    st.upsert(state_mod.new_record(
+        id="org--outer", source="huggingface", name="org/outer",
+        repo_id="org/outer", status="done", local_dir=outer))
+
+    # Direction 1: candidate NESTED UNDER the other record's dir ----
+    r1 = client.post("/api/models", json={
+        "source": "huggingface", "name": "org/inner",
+        "local_dir": "nest-a/b"})
+    assert r1.status_code == 409, r1.text
+    err1 = r1.json()["error"]
+    assert "destination dir overlaps the local_dir of record" in err1, \
+        err1
+    assert "org--outer" in err1, \
+        f"the refusal must name the owner's id: {err1!r}"
+    assert st.get("org--inner") is None, \
+        "a refused add must not create a record"
+
+    # Direction 2: candidate CONTAINING the other record's dir ------
+    nest2 = os.path.join(config.MODEL_ROOT, "nest2")
+    inner2 = os.path.join(nest2, "b")
+    os.makedirs(inner2, exist_ok=True)
+    st.upsert(state_mod.new_record(
+        id="org--innerrec", source="huggingface", name="org/innerrec",
+        repo_id="org/innerrec", status="done", local_dir=inner2))
+    r2 = client.post("/api/models", json={
+        "source": "huggingface", "name": "org/outer2",
+        "local_dir": nest2})
+    assert r2.status_code == 409, r2.text
+    err2 = r2.json()["error"]
+    assert "destination dir overlaps the local_dir of record" in err2, \
+        err2
+    assert "org--innerrec" in err2, \
+        f"the refusal must name the owner's id: {err2!r}"
+    assert st.get("org--outer2") is None, \
+        "a refused add must not create a record"
+
+
+def test_add_model_nul_byte_local_dir_400(client):
+    """Security LOW-1 (themed review, round 4): a NUL byte in the
+    client's local_dir used to 500 the add route (realpath ValueError
+    downstream of the entry policy) — now refused at ENTRY with
+    400 'local_dir is not a valid path' BEFORE any record creation
+    or download. The invalid verdict fires BEFORE the containment
+    verdict (the value below is outside both roots — pre-round-4 it
+    would have rendered the 'must resolve' wording or crashed)."""
+    r = client.post("/api/models", json={
+        "source": "huggingface", "name": "org/nuladd",
+        "local_dir": "/models/x\x00y"})
+    assert r.status_code == 400, \
+        (f"a NUL-byte local_dir must be a 400 (was a 500): "
+         f"{r.status_code} {r.text[:200]}")
+    assert "local_dir is not a valid path" in r.json()["error"]
+    assert state_mod.store().get("org--nuladd") is None, \
+        "a refused add must not create a record"
+
+
+def test_add_model_overlaps_other_record_hot_artifact_409(client):
+    """H2 (themed review, round 5): the add route's entry scan was
+    local_dir->local_dir ONLY (find_local_dir_overlap) — a candidate
+    claiming ANOTHER record's DERIVED hot artifact passed the F-1
+    scan (its own containment check sees no local_dir collision) and
+    would merge into the incumbent's serving dir at download time.
+    The reverse-direction arm (find_artifact_overlap) now refuses the
+    add with 409 'destination dir overlaps the hot artifact of
+    record {owner}' BEFORE any record creation or download."""
+    st = state_mod.store()
+    # Incumbent: local_dir under $MODEL_ROOT -> derived artifact
+    # $HOT_MODEL_ROOT/artbar2.
+    b_ld = os.path.join(config.MODEL_ROOT, "artbar2")
+    os.makedirs(b_ld, exist_ok=True)
+    st.upsert(state_mod.new_record(
+        id="org--artowner2", source="huggingface", name="org/artowner2",
+        repo_id="org/artowner2", status="done", local_dir=b_ld))
+
+    # Candidate claims the incumbent's DERIVED artifact path.
+    r = client.post("/api/models", json={
+        "source": "huggingface", "name": "org/artclaim2",
+        "local_dir": os.path.join(config.HOT_MODEL_ROOT, "artbar2")})
+    assert r.status_code == 409, r.text
+    err = r.json()["error"]
+    assert "destination dir overlaps the hot artifact of record " \
+           "org--artowner2" in err, err
+    assert st.get("org--artclaim2") is None, \
+        "a refused add must not create a record"
+
+
+def test_add_model_invalid_git_ref_names_refused(client):
+    """Security LOW-3 (themed review, round 4) + B2d (themed review,
+    round 6): the entry-time git-ref-shape allowlist's arms BEYOND
+    traversal ('../x' is pinned in
+    test_add_model_traversal_revision_refused_400). B2d aligned
+    AddModelRequest.revision's max_length with
+    util.valid_git_ref_name's <=255 bound (256 -> 255), so the 256-char
+    revision is now refused at the SCHEMA layer: Pydantic rejects the
+    body before the route runs -> 422 through the single {"error":
+    ...} envelope (the sibling note-cap pin
+    test_add_model_over_length_note_is_422_envelope documents the
+    envelope idiom; pre-B2d max_length=256 let this value through the
+    schema to the app layer's 400 — the over-cap arm moved classes in
+    round 6, this pin updated in place). Traversal/shape violations
+    that PASS the schema (absolute path '/x', off-allowlist charset
+    'a$b') are refused at the app layer with 400 'revision is not a
+    valid git ref name' BEFORE any record creation or download.
+    The pin now asserts BOTH refusal layers: 422 at the schema,
+    400 at the app."""
+    # The schema-layer arm: 256 chars -> 422 envelope --------------
+    r = client.post("/api/models", json={
+        "source": "huggingface", "name": "org/revbad",
+        "revision": "a" * 256})
+    assert r.status_code == 422, f"'a'*256: {r.text}"
+    assert r.json() == {"error": "revision: String should have at most "
+                          "255 characters"}
+    assert state_mod.store().get("org--revbad") is None, \
+        "a schema-refused add must not create a record"
+    # The app-layer arms: shape violations that pass the schema ----
+    for bad in ("/x", "a$b"):
+        r = client.post("/api/models", json={
+            "source": "huggingface", "name": "org/revbad",
+            "revision": bad})
+        assert r.status_code == 400, f"{bad!r}: {r.text}"
+        assert "revision is not a valid git ref name" in \
+            r.json()["error"]
+        assert state_mod.store().get("org--revbad") is None, \
+            f"{bad!r}: a refused add must not create a record"

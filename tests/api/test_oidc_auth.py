@@ -564,3 +564,33 @@ class TestStartupWarning:
         assert "WITHOUT authentication" not in proc.stderr
         assert "not https://" in proc.stderr
         assert "trust anchor" in proc.stderr
+
+    def test_roots_conflict_warns_at_import(self, tmp_path):
+        """Arch Major-1 (themed review round 3): MODEL_ROOT ==
+        HOT_MODEL_ROOT (a misconfigured env) used to let the gate's
+        reserved-ancestor check refuse EVERY local_dir assignment —
+        every user dir now 'contains' the reserved cold/hot HF home.
+        Startup now names the contradiction at import time
+        (config.roots_conflict(): the two roots' realpaths are equal)
+        (subprocess-import pin, same technique as the siblings).
+        tmp_path (round-5 hygiene) keeps the fixture dir inside
+        pytest's cleanup — the pre-round-5 tempfile.mkdtemp dir
+        leaked."""
+        proc = self._import_stderr({"MODEL_ROOT": str(tmp_path),
+                                    "HOT_MODEL_ROOT": str(tmp_path)})
+        assert "roots conflict" in proc.stderr
+
+    def test_distinct_roots_no_conflict_warning(self, tmp_path):
+        """Arch Major-1 (themed review round 3) control: two DISTINCT
+        root directories are the normal layout — the 'roots conflict'
+        startup warning must NOT fire (subprocess-import pin, same
+        technique as the siblings). tmp_path (round-5 hygiene) keeps
+        the fixture dirs inside pytest's cleanup — the pre-round-5
+        tempfile.mkdtemp dirs leaked."""
+        a = tmp_path / "root-a"
+        b = tmp_path / "root-b"
+        a.mkdir()
+        b.mkdir()
+        proc = self._import_stderr({"MODEL_ROOT": str(a),
+                                    "HOT_MODEL_ROOT": str(b)})
+        assert "roots conflict" not in proc.stderr

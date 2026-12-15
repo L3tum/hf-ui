@@ -417,7 +417,9 @@ function noteHtml(m) {
 // dir from the untracked dirs discovery found under $MODEL_ROOT (the
 // same list the import panel offers — already-tracked dirs never appear).
 // Assigning sets the record's local_dir: updates sync INTO it, make-hot
-// seeds the hot cache from it, and Delete removes it (the title warns).
+// copies the plain model dir under $HOT_MODEL_ROOT (mirroring refs/ +
+// trees/ into the hot HF home repo dir — not a snapshots/<sha>/ seed),
+// and Delete removes it (the title warns).
 // pure (no DOM access) so it stays testable in the marked block: the
 // untracked destination-dir list is passed IN by render(), never read
 // from global state.
@@ -430,15 +432,16 @@ function destSelHtml(m, discovered) {
   for (const d of dests) opts.push(`<option value="${esc(d.dest_dir)}">${esc(d.dest_dir)}</option>`);
   if (cur) opts.push(`<option value="__clear__">clear assignment</option>`);
   return `<select class="dest-sel" data-dest-for="${esc(m.id)}" ${m.busy ? "disabled" : ""}
-      title="destination dir under $MODEL_ROOT — updates sync into it, make-hot seeds from it; Delete removes the dir">${opts.join("")}</select>`;
+      title="destination dir under $MODEL_ROOT — updates sync into it, make-hot copies it under $HOT_MODEL_ROOT; Delete removes the dir">${opts.join("")}</select>`;
 }
 function rowHtml(m, discovered) {
   // `busy` comes from the API (single source of truth = BUSY_STATUSES in
   // server.py; the JS no longer mirrors that list — Ponytail N1).
   const busy = !!m.busy;
   const canAct = !busy;
-  // local_dir models ARE make-hottable now: make-hot seeds the hot cache
-  // from the destination dir (snapshots/<sha>/ + refs), so the button is
+  // local_dir models ARE make-hottable now: make-hot copies the plain
+  // model dir under $HOT_MODEL_ROOT and mirrors refs/ + trees/ into the
+  // hot HF home repo dir (not a snapshots/<sha>/ seed), so the button is
   // offered for every actionable record.
   const canMakeHot = canAct;
   // Round-14: a record pinned to an HF revision shows it next to the repo id.
