@@ -10,7 +10,7 @@
 #     -H "Authorization: Bearer $TOKEN" \
 #     -H "Accept: application/vnd.oci.image.index.v1+json" \
 #     | grep -i docker-content-digest
-FROM python:3.12-slim-bookworm@sha256:44cf1793efa7c7a476bb0f2cff81443f4a072c90c1cb127e2924933daa3e8c64
+FROM python:3.15-slim-bookworm@sha256:3f1c57229e6d4d05e1ddeedf43f48c5b8f9ed327b1a6983702b933012d737f3e
 
 # The server writes to /models and /hot_models (bind mounts) and /app.
 # Run as an unprivileged user. TWO ways to control which uid/gid:
