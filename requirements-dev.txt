@@ -3,8 +3,9 @@
 # Install with: pip install -r requirements.txt -r requirements-dev.txt
 -r requirements.txt
 
-pytest==9.1.1 \
-    --hash=sha256:37a86b45efb9a47a61a36449063e8e18d0cab3161329fc099eb21783169c4f0c
+pytest==9.2.0 \
+    --hash=sha256:07acdcf88ec174f907dc01af70bf52d49b014bbab03faeeade31c96b18c2e588 \
+    --hash=sha256:97c4f3b1f3c7414aa36465e09b8220f1d03627993bd51b1282e193753c80557b
 ruff==0.16.1 \
     --hash=sha256:39897739f112253ee4fdd2e8aa9a4f9ded99fb2be367d5f31dfa4ded6025584c
 # S-1: coverage gate (see .coveragerc, fail_under=95).
