@@ -7,6 +7,7 @@ with a `None` size (never measured) trigger a live walk. Pinned here
 with call counters instead of timing (deterministic, no flake).
 """
 import os
+import time
 
 from hf_ui import config
 from hf_ui import discovery as discovery_mod
@@ -15,6 +16,18 @@ from hf_ui import state as state_mod
 from hf_ui.sources.huggingface import hf_head_commit as real_hf_head_commit
 from hf_ui.sources.huggingface import hf_repo_size as real_hf_repo_size
 from hf_ui.util import dir_size as real_dir_size
+
+
+def _age_size_cache(seconds: float, monkeypatch) -> None:
+    """Age the shared measurement TTL cache by `seconds` through the
+    cache's own clock seam (Arch #6, themed review). These tests used to
+    reach into sizes' cache dict and rewrite the stored
+    (timestamp, value) tuple; the cache owns its storage now and
+    hf_ui/ttlcache.py exposes a clock precisely so expiry can be
+    simulated without sleeping or touching internals."""
+    real = time.time
+    monkeypatch.setattr(sizes_mod.discover_cache, "clock",
+                        lambda: real() + seconds)
 
 
 def test_poll_serves_persisted_sizes_without_disk_walks(client, monkeypatch):
@@ -102,8 +115,7 @@ def test_poll_walk_is_ttl_cached_within_window(client, monkeypatch):
                         lambda rec: walks.__setitem__("n", walks["n"] + 1)
                         or 99)
     # fresh TTL cache for determinism (module-global across tests)
-    with sizes_mod.discover_cache_lock:
-        sizes_mod.discover_cache.clear()
+    sizes_mod.discover_cache.clear()
 
     client.get("/api/models")
     client.get("/api/models")
@@ -112,10 +124,8 @@ def test_poll_walk_is_ttl_cached_within_window(client, monkeypatch):
 
     # simulate expiry: age the cache entry past POLL_SIZE_TTL_SECONDS
     key = ("poll-size", "huggingface", "org--ttl")
-    with sizes_mod.discover_cache_lock:
-        ts, val = sizes_mod.discover_cache[key]
-        sizes_mod.discover_cache[key] = (ts - sizes_mod.POLL_SIZE_TTL_SECONDS - 1,
-                                        val)
+    assert key in sizes_mod.discover_cache
+    _age_size_cache(sizes_mod.POLL_SIZE_TTL_SECONDS + 1, monkeypatch)
 
     client.get("/api/models")
     assert walks["n"] == 2, "an expired TTL entry must walk again"
@@ -168,7 +178,7 @@ def test_discover_repo_size_serves_second_call_from_ttl_cache(monkeypatch):
     untested — asymmetric with the already-pinned poll_record_size
     twin above. Two identical calls inside DISCOVER_TTL_SECONDS must
     invoke the real hf_repo_size exactly ONCE (the second call is
-    served from stats._discover_cache) and return the same value."""
+    served from the shared sizes.discover_cache) and return the same value."""
     sha = "1" * 40
     snap = os.path.join(config.HF_HOME_COLD, "hub", "models--org--ttl-repo",
                         "snapshots", sha)
@@ -266,7 +276,7 @@ def test_api_models_listing_cached_across_polls(client, monkeypatch):
          f"listed {hits['civitai']}")
 
 
-def test_discover_listing_expiry_rereads_and_missing_root_is_empty():
+def test_discover_listing_expiry_rereads_and_missing_root_is_empty(monkeypatch):
     """Perf M-2: the listing TTL expiry half — a cached entry aged past
     DISCOVER_LIST_TTL_SECONDS must be re-listed (a dir copied between
     polls then shows up once the window expires), and a missing root
@@ -277,10 +287,8 @@ def test_discover_listing_expiry_rereads_and_missing_root_is_empty():
     # (name, cold_is_dir, hot_is_dir).
     discovery_mod.discover_listing(root, root)
     key = ("discover-listing", root)
-    with sizes_mod.discover_cache_lock:
-        ts, val = sizes_mod.discover_cache[key]
-        sizes_mod.discover_cache[key] = (ts - discovery_mod.DISCOVER_LIST_TTL_SECONDS - 1,
-                                        val)
+    assert key in sizes_mod.discover_cache
+    _age_size_cache(discovery_mod.DISCOVER_LIST_TTL_SECONDS + 1, monkeypatch)
 
     late = os.path.join(root, "models--org--late-arrival")
     os.makedirs(late, exist_ok=True)

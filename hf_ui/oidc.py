@@ -25,13 +25,16 @@ Design decisions (deliberate, documented per repo convention):
   holding a second session secret: there is nothing else to forge,
   session lifetime == token lifetime, and logout = drop the cookie.
 
-- Single-process assumption (docs/SECURITY.md): the state store and the
-  metadata/JWKS caches are module-level dicts + threading.Lock — the
-  same treatment as every other in-process cache in this codebase
-  (no file locks).
+- Single-process assumption (docs/SECURITY.md): the state store is a
+  module-level dict + threading.Lock and the metadata/JWKS +
+  public-key caches are module-level ttlcache.TtlCache instances (their
+  own lock inside) — the same treatment as every other in-process cache
+  in this codebase (no file locks). Arch #6 (themed project-wide
+  review) is what moved them off the hand-rolled dict + lock +
+  lookup/store pair this module used to carry.
 
 - Every error message that escapes this module (logs / HTTP responses)
-  passes through _scrub() — util.scrub_error (managed-root paths + the
+  passes through scrub_oidc_message() — util.scrub_error (managed-root paths + the
   Civitai API key / HF token) PLUS the OIDC client_secret, which is not
   in util.scrub_error's fixed leaf-module list (util.scrub_secrets takes
   caller-supplied secrets by design).
@@ -57,7 +60,7 @@ from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, RedirectResponse
 from starlette.responses import Response
 
-from . import config
+from . import config, ttlcache
 from .util import public_origin, scrub_error, scrub_secrets
 
 # ---------------------------------------------------------------------------
@@ -98,44 +101,32 @@ class OIDCError(ValueError):
 
 
 # ---------------------------------------------------------------------------
-# TTL caches (module-level dict + lock, the sizes.py idiom)
+# TTL caches (Arch #6, themed project-wide review: the ONE
+# ttlcache.TtlCache implementation — this module used to hand-roll its
+# own dict + lock + _cache_lookup / _cache_store pair, the app's fourth
+# copy of that shape. Same keys, same windows, same negative-cache
+# answer; the deltas are that expired entries now get evicted and the
+# entry count is bounded.)
 # ---------------------------------------------------------------------------
 
-_oidc_cache: dict[str, tuple[float, object]] = {}   # key -> (stored_at, value)
-_oidc_cache_lock = threading.Lock()
+_oidc_cache = ttlcache.TtlCache()
 
 # Cached value marking "the last fetch for this key FAILED" (negative
-# cache). A sentinel, not a raw answer, so _cache_lookup() can select
-# the short NEGATIVE_TTL_SECONDS for it (discovery.py's miss-cache
-# idiom, where the cached None selects HEAD_MISS_TTL_SECONDS).
+# cache). A sentinel, not a raw answer, so a failure is stored with its
+# own short NEGATIVE_TTL_SECONDS window instead of the success ttl
+# (discovery.py's miss-cache idiom, where a cached None selects
+# HEAD_MISS_TTL_SECONDS). Arch #6 moved that choice from the read to
+# the write, where the answer is already in hand — same duration for
+# the same answer, and the cache can now see which of its entries have
+# expired.
 _FAIL = object()
-
-
-def _cache_lookup(key: str, ttl: int) -> tuple[object, bool]:
-    """(value, hit) — hit is True iff the entry exists and is younger
-    than its TTL. A cached failure (_FAIL) selects its own short
-    NEGATIVE_TTL_SECONDS instead of the success `ttl` (discovery.py's
-    miss-cache idiom)."""
-    with _oidc_cache_lock:
-        ent = _oidc_cache.get(key)
-    if ent is None:
-        return None, False
-    eff_ttl = NEGATIVE_TTL_SECONDS if ent[1] is _FAIL else ttl
-    if time.time() - ent[0] < eff_ttl:
-        return ent[1], True
-    return None, False
-
-
-def _cache_store(key: str, value: object) -> None:
-    with _oidc_cache_lock:
-        _oidc_cache[key] = (time.time(), value)
 
 
 # ---------------------------------------------------------------------------
 # Error scrubbing
 # ---------------------------------------------------------------------------
 
-def _scrub(msg: object) -> str:
+def scrub_oidc_message(msg: object) -> str:
     """util.scrub_error + the OIDC client_secret. The secret is
     caller-supplied here (util.scrub_secrets' contract) because
     scrub_error's fixed list is owned by the leaf util module."""
@@ -156,35 +147,36 @@ def load_oidc_metadata(issuer: str) -> dict:
     FAILED inside the NEGATIVE_TTL_SECONDS window (the failure is
     negative-cached, so the cached error names that state)."""
     key = "metadata:" + issuer
-    value, hit = _cache_lookup(key, METADATA_TTL_SECONDS)
-    if hit:
-        if value is _FAIL:
+    cached = _oidc_cache.get(key)
+    if cached is not ttlcache.MISS:
+        if cached is _FAIL:
             # Negative-cache hit: the last fetch failed recently — answer
             # with the same OIDCError the failure raised, WITHOUT paying
             # another 10 s round trip (themed review: outage-amplification
             # fix).
-            raise OIDCError(_scrub("issuer metadata fetch failed (recent "
+            raise OIDCError(scrub_oidc_message("issuer metadata fetch failed (recent "
                                    "failure still cached; retry shortly)"))
-        return value
+        return cached
     url = issuer.rstrip("/") + "/.well-known/openid-configuration"
     try:
         resp = requests.get(url, timeout=_HTTP_TIMEOUT_SECONDS)
         resp.raise_for_status()
         doc = resp.json()
     except (requests.RequestException, ValueError) as e:
-        _cache_store(key, _FAIL)   # negative-cache the failure (15 s)
-        raise OIDCError(_scrub(f"issuer metadata fetch failed: {e}")) from e
+        # negative-cache the failure for NEGATIVE_TTL_SECONDS
+        _oidc_cache.set(key, _FAIL, NEGATIVE_TTL_SECONDS)
+        raise OIDCError(scrub_oidc_message(f"issuer metadata fetch failed: {e}")) from e
     # A valid-JSON list / string / number has no .get — the IdP can
     # serve any JSON shape; normalize it to OIDCError at the source
     # instead of letting doc.get(...) AttributeError into a 500-class
     # crash (themed review).
     if not isinstance(doc, dict):
-        raise OIDCError(_scrub("issuer metadata is not a JSON object"))
+        raise OIDCError(scrub_oidc_message("issuer metadata is not a JSON object"))
     for field in ("authorization_endpoint", "token_endpoint",
                   "jwks_uri", "issuer"):
         if not doc.get(field):
-            raise OIDCError(_scrub(f"issuer metadata missing {field!r}"))
-    _cache_store(key, doc)
+            raise OIDCError(scrub_oidc_message(f"issuer metadata missing {field!r}"))
+    _oidc_cache.set(key, doc, METADATA_TTL_SECONDS)
     return doc
 
 
@@ -195,34 +187,35 @@ def fetch_jwks(jwks_uri: str) -> dict:
     including the negative-cache case (a fetch that failed inside the
     last NEGATIVE_TTL_SECONDS window)."""
     key = "jwks:" + jwks_uri
-    value, hit = _cache_lookup(key, JWKS_TTL_SECONDS)
-    if hit:
-        if value is _FAIL:
-            raise OIDCError(_scrub("JWKS fetch failed (recent failure "
+    cached = _oidc_cache.get(key)
+    if cached is not ttlcache.MISS:
+        if cached is _FAIL:
+            raise OIDCError(scrub_oidc_message("JWKS fetch failed (recent failure "
                                    "still cached; retry shortly)"))
-        return value
+        return cached
     try:
         resp = requests.get(jwks_uri, timeout=_HTTP_TIMEOUT_SECONDS)
         resp.raise_for_status()
         doc = resp.json()
     except (requests.RequestException, ValueError) as e:
-        _cache_store(key, _FAIL)   # negative-cache the failure (15 s)
-        raise OIDCError(_scrub(f"JWKS fetch failed: {e}")) from e
+        # negative-cache the failure for NEGATIVE_TTL_SECONDS
+        _oidc_cache.set(key, _FAIL, NEGATIVE_TTL_SECONDS)
+        raise OIDCError(scrub_oidc_message(f"JWKS fetch failed: {e}")) from e
     if not isinstance(doc, dict):
-        raise OIDCError(_scrub("JWKS document is not a JSON object"))
+        raise OIDCError(scrub_oidc_message("JWKS document is not a JSON object"))
     keys = doc.get("keys")
     if not isinstance(keys, list) or not keys:
-        raise OIDCError(_scrub("JWKS document has no keys"))
+        raise OIDCError(scrub_oidc_message("JWKS document has no keys"))
     # Every entry must be an object: a non-dict entry (e.g.
     # {"keys": [1]}) used to AttributeError at k.get("kid") OUTSIDE the
     # fetch try — normalize to OIDCError at the source (themed review:
     # never a 500-class crash).
     if any(not isinstance(k, dict) for k in keys):
-        raise OIDCError(_scrub("JWKS document contains a non-object key entry"))
+        raise OIDCError(scrub_oidc_message("JWKS document contains a non-object key entry"))
     result = {k.get("kid"): k for k in keys if k.get("kid")}
     if not result:
-        raise OIDCError(_scrub("JWKS keys carry no kid"))
-    _cache_store(key, result)
+        raise OIDCError(scrub_oidc_message("JWKS keys carry no kid"))
+    _oidc_cache.set(key, result, JWKS_TTL_SECONDS)
     return result
 
 
@@ -289,13 +282,16 @@ def _jwk_to_public_key(entry: dict) -> RSAPublicKey | EllipticCurvePublicKey:
 # drift). Only SUCCESSFUL conversions are cached — _jwk_to_public_key
 # raises OIDCError for malformed entries, and an entry that fails once
 # keeps failing (caching the failure would change the "error at the kid
-# requested" semantics). Unbounded growth is a non-concern: a JWKS
-# document carries a handful of keys, so the cache is bounded by the
-# distinct (uri, kid, entry-content) tuples ever seen — no eviction
-# machinery (Ponytail: no needless machinery).
-_public_key_cache: dict[tuple[str, str, str],
-                        RSAPublicKey | EllipticCurvePublicKey] = {}
-_public_key_cache_lock = threading.Lock()
+# requested" semantics). Arch #6 (themed project-wide review) moved it
+# onto the shared ttlcache.TtlCache so it stops being a fourth bespoke
+# dict + lock pair; the entry is stored with ttl=None (never expires),
+# which is what the hand-rolled dict did. The one delta is the memory
+# half of the finding: the entry count is now bounded by
+# ttlcache.MAX_ENTRIES instead of growing with every distinct
+# (uri, kid, entry-content) tuple ever seen — a JWKS carries a handful
+# of keys, so the bound is a backstop that a real IdP rotation never
+# reaches.
+_public_key_cache = ttlcache.TtlCache()
 
 
 def _public_key_for(jwks_uri: str, kid: str, entry: dict
@@ -310,13 +306,13 @@ def _public_key_for(jwks_uri: str, kid: str, entry: dict
         json.dumps(entry, sort_keys=True).encode()
     ).hexdigest()
     cache_key = (jwks_uri, kid, entry_hash)
-    with _public_key_cache_lock:
-        cached = _public_key_cache.get(cache_key)
-    if cached is not None:
+    cached = _public_key_cache.get(cache_key)
+    # MISS is the only "not cached" answer (the hand-rolled version
+    # compared against None, and only key objects are ever stored here).
+    if cached is not ttlcache.MISS:
         return cached
     key = _jwk_to_public_key(entry)   # OIDCError propagates; not cached
-    with _public_key_cache_lock:
-        _public_key_cache[cache_key] = key
+    _public_key_cache.set(cache_key, key, None)   # never expires, as before
     return key
 
 
@@ -339,15 +335,15 @@ def verify_id_token(token: str, *, client_id: str, issuer: str) -> dict:
     try:
         header = jwt.get_unverified_header(token)
     except jwt.exceptions.PyJWTError as e:
-        raise OIDCError(_scrub(f"malformed id_token: {e}")) from e
+        raise OIDCError(scrub_oidc_message(f"malformed id_token: {e}")) from e
     kid = header.get("kid")
     if not kid:
-        raise OIDCError(_scrub("id_token header has no kid"))
+        raise OIDCError(scrub_oidc_message("id_token header has no kid"))
     meta = load_oidc_metadata(issuer)
     jwks = fetch_jwks(meta["jwks_uri"])
     entry = jwks.get(kid)
     if entry is None:
-        raise OIDCError(_scrub(f"unknown signing key (kid {kid!r})"))
+        raise OIDCError(scrub_oidc_message(f"unknown signing key (kid {kid!r})"))
     try:
         # _public_key_for wraps _jwk_to_public_key in the (jwks_uri,
         # kid, entry-content) cache (Perf MEDIUM-1, themed project-
@@ -359,7 +355,7 @@ def verify_id_token(token: str, *, client_id: str, issuer: str) -> dict:
         claims = jwt.decode(token, key, algorithms=["RS256", "ES256"],
                             audience=client_id, issuer=issuer)
     except (jwt.exceptions.PyJWTError, ValueError, TypeError) as e:
-        raise OIDCError(_scrub(f"id_token verification failed: {e}")) from e
+        raise OIDCError(scrub_oidc_message(f"id_token verification failed: {e}")) from e
     # L-1 (themed project-wide review): OIDC Core §3.1.3.12 — if
     # present, token_use MUST be "id" on an ID token. This check runs
     # AFTER the try/except ON PURPOSE: OIDCError subclasses ValueError,
@@ -370,7 +366,7 @@ def verify_id_token(token: str, *, client_id: str, issuer: str) -> dict:
     # token_use stays accepted (most IdPs omit it on ID tokens).
     token_use = claims.get("token_use")
     if token_use is not None and token_use != "id":
-        raise OIDCError(_scrub(f"id_token verification failed: "
+        raise OIDCError(scrub_oidc_message(f"id_token verification failed: "
                                f"token_use claim is {token_use!r}, "
                                f"expected 'id'"))
     return claims
@@ -588,7 +584,8 @@ def callback(request: Request) -> Response:
         # library exception — becomes the existing 401 envelope, never
         # a 500-class crash.
         return JSONResponse(status_code=401,
-                            content={"error": _scrub(f"token exchange failed: {e}")})
+                            content={"error": scrub_oidc_message(
+                                f"token exchange failed: {e}")})
     id_token = body.get("id_token") if isinstance(body, dict) else None
     if not id_token:
         return JSONResponse(status_code=401,
@@ -611,7 +608,7 @@ def callback(request: Request) -> Response:
         # envelope, never a 500 (themed review endpoint-level
         # tightening).
         return JSONResponse(status_code=401,
-                            content={"error": _scrub(str(e))})
+                            content={"error": scrub_oidc_message(str(e))})
 
     # Cookie Max-Age == the token's remaining lifetime (exp was just
     # verified, so it is in the future): session lifetime == token

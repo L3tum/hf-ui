@@ -529,3 +529,27 @@ deployment story); the wiring-level mode matrix is pinned by
   same recorded version id could fire the badge), and records imported
   without version metadata settle on their first successful update
   check.
+- **The SSE stream's authentication is connect-only (accepted
+  limitation).** `/api/events` is authorized once, at the moment the
+  browser opens the stream, and never again for the life of that stream:
+  the route is auth-exempt at the middleware (`/api/events` in
+  `hf_ui/auth.py`'s `_AUTH_EXEMPT_PATHS` — an exempt path passes the gate
+  BEFORE any auth decision) and does its own check at entry
+  (`events_route`'s `auth.is_exempt("/api/events")`). OIDC mode rides the
+  same-origin `samesite=lax` cookie the browser attaches automatically;
+  Basic mode is deliberately excluded — `maybeStartSse()` returns before
+  `new EventSource` because EventSource cannot carry an Authorization
+  header, and per spec a 401 would close the stream permanently — so
+  Basic keeps polling. Consequences stated plainly: revoking or rotating a
+  session does NOT close an already-open stream (the Logout non-revocation
+  above, but for the socket itself — an open stream outlives logout until
+  the page reloads), and mid-stream event writes carry no per-frame
+  identity (the middleware's request-scoped `audit_actor` does not
+  survive the queue handoff into the generator — writes fall back to the
+  connect-time-captured identity or `system`). The stream carries only
+  job/model/log events — no privileged read — so the exposure equals
+  "events keep flowing to a page that was authorized when it connected".
+  Accepted for the single-operator trust model. Stream-lifetime
+  mechanics are pinned by `tests/unit/test_sse.py` (backpressure,
+  disconnect liveness) + `tests/api/test_sse_events.py` (envelope,
+  heartbeat, MAX_SUBSCRIBERS 503).

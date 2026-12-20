@@ -68,6 +68,14 @@ port 8080 is reachable beyond your LAN.
   that exists as a real file is skipped, never clobbered; re-runs are
   idempotent. Embedding GGUFs are a FALLBACK for `model.gguf` (only
   when no main-quant pattern matched) — not an overwrite.
+- **Live updates (SSE)**: the UI subscribes to `GET /api/events` (a
+  server-sent-events stream) and refreshes on record mutations instead
+  of only on the 5 s/15 s adaptive poll; log lines reach the Logs tab
+  within ~0.5 s instead of up to 4 s. While the stream is alive the
+  adaptive poll relaxes to a 60 s safety-net timer. In **basic-auth**
+  deployments the stream cannot authenticate (EventSource cannot set
+  an `Authorization` header) and the UI permanently falls back to
+  polling — today's behavior, not a regression (see Notes / limitations).
 ## Building the image
 
 ```bash
@@ -213,6 +221,8 @@ All paths are env-overridable (defaults match the container setup):
 | `HF_TOKEN` | `""` | HF Hub token (gated repos) |
 | `CIVITAI_API_KEY` | `""` | Civitai API key (optional; only needed for gated downloads) |
 | `STATE_FILE` | `$MODEL_ROOT/.hf-ui/state.json` | JSON state file |
+| `AUDIT_FILE` | `$MODEL_ROOT/.hf-ui/audit.jsonl` | persistent task/audit log (JSONL, append-only — see "Audit log") |
+| `HF_UI_AUDIT_MAX_BYTES` | `5242880` | rotation threshold in bytes for the audit log's current generation (`0` or a negative value disables rotation entirely — the audit is kept indefinitely) |
 | `HF_UI_PORT` | `8080` | UI port |
 | `HF_UI_USERNAME` | `""` | HTTP Basic auth user (auth is OFF when unset) |
 | `HF_UI_PASSWORD` | `""` | HTTP Basic auth password |
@@ -346,13 +356,15 @@ Civitai files live in `$MODEL_ROOT/civitai/<modelId>-<slug>/` (cold) and
 | DELETE | `/api/models/{id}` | queue delete → 202 |
 | POST | `/api/models/{id}/check-updates` | check this model now |
 | POST | `/api/models/check-updates` | check all → 202 background job — body `{"force": bool}` required (422 without); `{"queued": true, "force": ...}` when accepted, `{"queued": false, "reason": "check already running"}` when the job is already running |
+| GET | `/api/audit` | the persistent task/audit log, incrementally (`?after=<seq>`) — events survive restarts (see "Audit log") |
+| GET | `/api/events` | SSE live-update stream: `data: {"type":"model","id":...,"status":...}` per record mutation (status `null` on remove) and `data: {"type":"logs","entries":[...],"last":...}` batches of server log lines (same `seq` values as `/api/logs` — the UI cursor dedupes); idle streams get a `: keepalive` comment every 20 s; NOT auth-exempt (log lines can carry sensitive paths) — 503 envelope past the 16-subscriber cap |
 | GET | `/api/auth/status` | auth-mode probe: `{"mode": "oidc"\|"basic"\|"open", "authenticated": bool, "user": {sub,name,email}\|null}` — auth-exempt (the UI calls it on load) |
 | GET | `/api/auth/login` | OIDC mode only: 302 to the IdP's authorization endpoint (400 envelope when OIDC is not configured; 502 envelope when the IdP's metadata fetch fails) |
 | GET | `/api/auth/callback?code=&state=` | OIDC mode only: ends the flow — sets the session cookie + 302 to `/` (unknown/expired `state` → 400 envelope; code exchange / id_token verification failure → 401 envelope) |
 | POST | `/api/auth/logout` | deletes the session cookie → `{"ok": true}`; no auth required by design |
 | POST | `/api/models/{id}/local-dir` | assign (or clear) a destination dir on a tracked HF record (`{"local_dir": path}` / `null`); validated like the add route (containment, reserved paths, must exist) + single-ownership 409; updates sync into it, make-hot seeds from it, delete removes it |
 | POST | `/api/discovered/import` | track an existing on-disk model without downloading; for Civitai dirs a best-effort remote metadata fetch records version id + files so the update badge settles; for HF destination dirs pass `local_dir` (plus `repo_id`) |
-| POST | `/api/discovered/import-all` | import every unmanaged on-disk model → 202 background job — `{"queued": true}` whenever the runner accepts (even for a fully-managed library; the job then logs its no-op summary and exits); refusals are `{"queued": false, "reason": "import already running"}` while a previous import-all still holds the key, or `{"queued": false, "reason": "server is shutting down"}` when the JobRunner has shut down (server exiting) |
+| POST | `/api/discovered/import-all` | import every unmanaged on-disk model → 202 background job — `{"queued": true}` whenever the runner accepts (even for a fully-managed library; the job then logs its no-op summary and exits); refusals are `{"queued": false, "reason": "import already running"}` while a previous import-all still holds the key, or `503 {"error": "server is shutting down"}` when the JobRunner has shut down (server exiting — every queue route answers the same 503 envelope for "not accepting work") |
 | POST | `/api/normalize-gguf` | create the `model.gguf` / `mmproj.gguf` / `draft.gguf` symlinks in every dir under `$MODEL_ROOT/gguf`; returns the per-dir summary (`{linked, unchanged, skipped, missing, dirs[]}`) |
 
 Notes on the API:
@@ -420,6 +432,64 @@ by hand; records carry `source`, `repo_id` / `civitai_model_id`,
 `files[]`, `hot`, `status`, `note` (free-form user note; `null` = none),
 `remote_sha`, `update_available`, etc.
 
+Hand-edits are expected, so both edges of the file are governed by ONE
+declarative table — `hf_ui/schema.py` (`FIELDS`, 27 persisted keys): the
+**load** edge repairs, the **save** edge refuses. On **load**: a file that
+is not valid JSON (or whose envelope is not `{"version": …, "models": {…}}`)
+is moved aside to `state.json.corrupt-<timestamp>.bak` and the app starts
+with an empty library — the damaged file is kept under the backup name for
+you to fix by hand. Inside a readable file, a `models` entry that is not an
+object is dropped, that ONE entry only — sibling records are untouched. A
+key the schema does not name is **kept verbatim** (hand-edits and a newer
+build's fields are your data, and the app never reads a key it does not
+name): it is reported once per load by a warning naming it, survives every
+future write, and alone never rewrites the file. A known field with a
+wrong-typed value is **repaired** to its declared default and the healed
+file is persisted: a non-bool `hot` — even `1`, never coerced — becomes
+`false`; a wrong-typed or NUL-containing path string (`local_dir`,
+`civitai_dir`, `revision`) is cleared to unset (treated as "no destination
+dir"); a non-int `size_bytes` becomes "not yet measured" (a live re-walk,
+never a fake 0); in `include` / `files` only the unusable ELEMENTS are
+dropped, the good ones are kept. `id` is forced to equal its key under
+`models` (the key is canonical); a missing or unknown `status` becomes
+`"error"` with the explanation in `error` — never `"pending"`, which would
+freeze the record behind the busy guards forever; a null `added_at` heals to
+`""` rather than an invented timestamp (which would silently re-sort your
+list). Absent optional keys stay absent and a clean minimal record is never
+rewritten, so a hand-written file keeps its shape. A `version` this build
+does not know still loads AS-IS, with one warning line. On the **save**
+side the rules are stricter, and they police the app rather than you: an
+unknown key raises before anything mutates (a typo'd field name can never
+be persisted), and a wrong-typed VALUE arriving from a remote payload is
+logged at ERROR and dropped — that one key only, the rest of the write
+applies — so the file never stores a value the app cannot vouch for.
+
+## Audit log
+
+hf-ui keeps a persistent task/audit log next to the state file:
+every user command (add, note, make-hot, delete, check, import, ...),
+each background job's lifecycle (queued / started / finished / failed),
+and every record-field transition (field, before → after value) is one
+JSONL line in `$MODEL_ROOT/.hf-ui/audit.jsonl` (env: `AUDIT_FILE`,
+rotation cap `HF_UI_AUDIT_MAX_BYTES`). Each line carries **who** (the
+authenticated identity — the OIDC `sub` claim (a verified token
+WITHOUT a `sub` claim is attributed to the sentinel `oidc-nosub`,
+never `anonymous`) or the Basic username;
+`anonymous` in open mode), **what** (`kind` + `action`), **which record**,
+and the result; the UI's **Activity** panel (header button) tails it
+incrementally, and because the file survives restarts it doubles as
+"what happened to my library" history. In a genuinely multi-user OIDC
+deployment, note that `GET /api/audit` is readable by any authenticated
+principal (and by anyone who can reach the port in open mode), so the
+log discloses every OTHER user's identity + actions — a documented
+design decision (scope it later if multi-user use is pursued). The log is best-effort by
+design: writes never raise into app code (the same swallow contract as
+the server log buffer), and it is deliberately WEAKER than
+`state.json`'s durability — no per-line fsync, so a crash at worst
+loses the most recent events, never the library. When the current
+generation outgrows its byte cap it rotates to `audit.jsonl.1` (one
+generation kept on disk for manual inspection, never served).
+
 ## Notes / limitations
 
 - Civitai **anonymous** downloads work for public files; gated/restricted
@@ -480,6 +550,24 @@ by hand; records carry `source`, `repo_id` / `civitai_model_id`,
   machinery was removed (review High #8): its only remaining call site
   was a per-file progress string, so at LAN state-file sizes immediate
   writes are the simpler, lower-risk behavior.
+- **Live updates (SSE):** `GET /api/events` pushes record mutations
+  ("state changed, refetch" notifications — no payload duplication) and
+  batched log lines to the UI. The stream passes through the standard
+  `/api` auth gate like every other route (it is NOT in the
+  auth-exempt set — log lines can carry sensitive paths). In
+  **basic-auth** mode the browser's `EventSource` cannot send an
+  `Authorization` header, so the gate 401s the stream and the browser
+  closes it permanently — the UI then stays on its existing 5 s/15 s
+  adaptive polling forever (today's behavior; open mode and OIDC mode
+  both stream for free — the OIDC cookie is sent automatically by
+  EventSource). The server caps live streams at 16 per process (DoS
+  guard for open-mode LAN deployments) and answers a 503 envelope to
+  the overflowed subscriber; per-subscriber queues are bounded and
+  SLOW subscribers DROP (events are regenerable — the next mutation or
+  the 60 s safety-net poll heals the UI). Behind a proxy that strips
+  response headers (e.g. some nginx setups), set `proxy_buffering off;`
+  on this location or the stream will not arrive in real time; the
+  response already sets `X-Accel-Buffering: no` for stock nginx.
 - **State `version` field (Arch L-4):** the `version` field in
   `state.json` (currently `1`) is surfaced but not yet used for
   migrations — informational only; a future schema change would bump

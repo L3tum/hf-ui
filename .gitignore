@@ -11,3 +11,8 @@ venv/
 # R11-LintM1: scratch dir for scripts/lint-js.mjs's extracted script
 .lint-tmp/
 node_modules/
+
+# coverage annotate() output (`hf_ui/audit.py,cover`): a generated
+# per-file copy of the module next to its source, never a review
+# artifact — same reason .coverage above is ignored.
+*,cover

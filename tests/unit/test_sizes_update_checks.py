@@ -8,42 +8,81 @@ import time
 import hf_ui.sources.civitai as civ
 from hf_ui import discovery as discovery_mod
 from hf_ui import sizes as sizes_mod
-from hf_ui import update_checks
+from hf_ui import ttlcache, update_checks
 from hf_ui.sources.civitai import CivitaiSource
 from hf_ui.util import dir_size
 
 
 # ------------------------------------------------------------------ P1-2: TTL
 def test_ttl_lookup_hit_before_expiry():
-    sizes_mod.ttl_store("k-hit", 42)
-    assert sizes_mod.ttl_lookup("k-hit",
-                                discovery_mod.DISCOVER_TTL_SECONDS) == 42
+    """A stored answer inside its window is served from the cache.
+
+    Arch #6 (themed review): this drove sizes' hand-rolled
+    ttl_store/ttl_lookup pair, which is now the shared
+    ttlcache.TtlCache — the TTL is declared at the write (set) and the
+    read (get) answers it."""
+    sizes_mod.discover_cache.set(
+        "k-hit", 42, discovery_mod.DISCOVER_TTL_SECONDS)
+    assert sizes_mod.discover_cache.get("k-hit") == 42
+
+
+def _fake_clock(shift: dict):
+    """Clock-seam helper (Arch #6): real time plus a per-test offset the
+    test can move in one step."""
+    return lambda: time.time() + shift["s"]
 
 
 def test_ttl_lookup_miss_after_expiry(monkeypatch):
-    """A cache entry older than the requested TTL is a miss —
-    round-13 H-2: the miss answer is the _TTL_MISS sentinel, NOT None
-    (a raw None is a cacheable value now)."""
-    sizes_mod.ttl_store("k-expire", 42)
-    _real_time = time.time
-    # Round-13 (H-3): _ttl_lookup resolves time through the sizes-module
-    # global, so the clock patch rides there.
-    monkeypatch.setattr(
-        sizes_mod.time, "time",
-        lambda: _real_time() + discovery_mod.DISCOVER_TTL_SECONDS + 1)
-    assert sizes_mod.ttl_lookup("k-expire",
-                                discovery_mod.DISCOVER_TTL_SECONDS) \
-        is sizes_mod.TTL_MISS
+    """A cache entry older than its TTL is a miss — round-13 H-2: the
+    miss answer is the TTL_MISS sentinel, NOT None (a raw None is a
+    cacheable value now).
+
+    Arch #6: the window is exercised through the cache's clock seam.
+    The pre-Arch-#6 version monkeypatched the `time` global of the
+    sizes module (a stdlib-wide patch that only worked because the
+    hand-rolled helper resolved time.time through it); the cache now
+    takes its own clock, so the test moves the entry's age instead of
+    the world clock — and pins the strictness of the boundary on both
+    sides of it."""
+    cache = sizes_mod.discover_cache
+    shift = {"s": 0.0}
+    monkeypatch.setattr(cache, "clock", _fake_clock(shift))
+    ttl = discovery_mod.DISCOVER_TTL_SECONDS
+    cache.set("k-expire", 42, ttl)
+    shift["s"] = ttl - 1
+    assert cache.get("k-expire") == 42, \
+        "one second inside the window must still be a hit"
+    shift["s"] = ttl
+    assert cache.get("k-expire") is sizes_mod.TTL_MISS, \
+        "an entry at exactly its TTL is expired (strict <, as before)"
 
 
-def test_ttl_cache_no_speculative_eviction():
-    """N3 (Ponytail): the former >512 evict-oldest pass was speculative —
-    the cache is bounded by the number of model dirs on disk, which a
-    LAN tool does not have thousands of. Entries are simply stored."""
+def test_ttl_cache_stores_a_library_sized_flood_and_stays_bounded():
+    """N3 (Ponytail) stays in force, and Arch #6 (themed review) adds
+    the half it lacked: a library-sized flood of 600 entries is simply
+    stored (the cache is bounded in practice by the number of model dirs
+    on disk, which a LAN tool does not have thousands of) — but the
+    entry count is now hard-bounded by ttlcache.MAX_ENTRIES, where the
+    four hand-rolled caches grew without limit.
+
+    (The former name of this test pinned 'no speculative eviction' —
+    eviction of EXPIRED entries on write is the intended behavioural
+    delta of Arch #6 and is pinned in test_ttlcache.py.)"""
+    cache = sizes_mod.discover_cache
     for i in range(600):
-        sizes_mod.ttl_store(("flood", i), i)
-    assert len([k for k in sizes_mod.discover_cache if k[0] == "flood"]) == 600
-    sizes_mod.discover_cache.clear()
+        cache.set(("flood", i), i, discovery_mod.DISCOVER_TTL_SECONDS)
+    assert len([k for k in cache if k[0] == "flood"]) == 600
+    assert len(cache) <= ttlcache.MAX_ENTRIES
+
+    # Past the bound the cache sheds its oldest writes instead of
+    # growing forever.
+    for i in range(ttlcache.MAX_ENTRIES + 200):
+        cache.set(("flood2", i), i, discovery_mod.DISCOVER_TTL_SECONDS)
+    assert len(cache) <= ttlcache.MAX_ENTRIES, \
+        "Arch #6: the measurement cache must not grow without bound"
+    assert ("flood2", ttlcache.MAX_ENTRIES + 199) in cache, \
+        "eviction takes the OLDEST writes, never the newest"
+    cache.clear()
 
 
 def test_poll_size_ttl_exceeds_ui_active_poll_interval():

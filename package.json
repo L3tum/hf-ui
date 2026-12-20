@@ -6,6 +6,7 @@
     "globals": "^17.15.0"
   },
   "scripts": {
-    "lint:js": "node scripts/lint-js.mjs"
+    "lint:js": "node scripts/lint-js.mjs",
+    "test:js:coverage": "node --test --experimental-test-coverage --test-coverage-lines=99 --test-coverage-branches=95 --test-coverage-functions=94 \"tests/frontend/*.test.mjs\""
   }
 }

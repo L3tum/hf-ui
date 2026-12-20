@@ -39,6 +39,7 @@
 import json
 import logging
 import os
+import time
 from types import SimpleNamespace
 
 import hf_ui.sources.huggingface as hf_src
@@ -462,13 +463,19 @@ def test_poll_hot_size_unmeasurable_expiry_recomputes(monkeypatch):
     assert calls["n"] == 1
 
     key = ("poll-hot-size", "huggingface", "org--badhead-exp")
-    with sizes_mod.discover_cache_lock:
-        ts, val = sizes_mod.discover_cache[key]
-        # Round-13 H-2: the cached answer is the raw None itself now
-        # (the _SIZE_UNMEASURABLE sentinel is gone).
-        assert val is None
-        sizes_mod.discover_cache[key] = (ts - sizes_mod.POLL_SIZE_TTL_SECONDS - 1,
-                                        val)
+    # Round-13 H-2: the cached answer is the raw None itself now (the
+    # _SIZE_UNMEASURABLE sentinel is gone) — a cached None is a HIT,
+    # TTL_MISS is the "no entry" answer.
+    assert sizes_mod.discover_cache.get(key) is None
+    # Arch #6 (themed review): aged through the cache's own clock seam.
+    # This test used to reach into sizes' cache dict and rewrite the
+    # stored (timestamp, value) tuple; the shared ttlcache.TtlCache
+    # keeps its storage private now, and exposes a clock for exactly
+    # this kind of deterministic expiry.
+    shift = {"s": 0.0}
+    monkeypatch.setattr(sizes_mod.discover_cache, "clock",
+                        lambda: time.time() + shift["s"])
+    shift["s"] = sizes_mod.POLL_SIZE_TTL_SECONDS + 1
 
     sizes_mod.poll_hot_size(rec)
     assert calls["n"] == 2, \

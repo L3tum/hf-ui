@@ -3,5 +3,42 @@
 line-length = 100
 
 [lint]
-select = ["E", "F", "I", "B", "UP", "SIM"]
-ignore = ["BLE001"]  # broad Exception in job wrappers is deliberate (UI tool)
+select = ["E", "F", "I", "B", "UP", "SIM", "BLE", "RUF100"]
+# RUF100 (unused `# noqa`) joins the set for the same reason BLE001 did:
+# a suppression that suppresses nothing is how the Lint m1 dead pair hid.
+# Lint m1 (round-14 lint review): BLE001 used to sit in `ignore`, which
+# did nothing useful (BLE was not even in `select`) and made the explicit
+# `# noqa: BLE001` comments in this repo dead no-ops. The rule is enabled
+# now, so a blind `except Exception` has to justify itself at the site
+# that catches it: a `# noqa: BLE001` plus the reason, next to the code
+# that keeps the promise (the shape now used in hf_ui/audit.py,
+# hf_ui/auth.py, hf_ui/events.py and hf_ui/workflows.py — job wrappers,
+# the never-raise audit contract, the auth fail-closed backstop, the
+# never-raise event bus).
+# The per-file exemptions below are the sites that still need their own
+# annotation: a migration backlog, not a standing verdict about those
+# modules. Each entry names the line(s) to annotate, so it can be
+# deleted as soon as the site carries its own `# noqa: BLE001`.
+[lint.per-file-ignores]
+# Job runner: the worker must settle the Future it was handed rather
+# than die with it (line 100 catches BaseException on purpose).
+"hf_ui/jobs.py" = ["BLE001"]                          # :100
+# logging.Handler.emit() must never raise back into the app.
+"hf_ui/logbuf.py" = ["BLE001"]                        # :54
+# Both OIDC endpoints turn ANY failure into the 401 envelope — a library
+# surprise must never reach the browser as a 500.
+"hf_ui/oidc.py" = ["BLE001"]                          # :580, :604
+# Size polling runs on every 5 s check: one warning per record, no crash.
+"hf_ui/sizes.py" = ["BLE001"]                         # :120
+# Remote metadata fetch at import time: the record settles without it.
+"hf_ui/discovery.py" = ["BLE001"]                     # :590
+# Loading a corrupt state file backs it up and starts clean.
+"hf_ui/state.py" = ["BLE001"]                         # :197
+# Source adapters: a remote failure is a warning / failed-download state,
+# and the per-record check paths are contractually non-raising.
+"hf_ui/sources/civitai.py" = ["BLE001"]               # :275, :577
+"hf_ui/sources/huggingface.py" = ["BLE001"]           # :89, :308, :470, :524, :843
+# Threaded stress harnesses: the worker collects whatever it raises so
+# the test can assert on it.
+"tests/unit/test_state_concurrency.py" = ["BLE001"]   # :27
+"tests/unit/test_ttlcache.py" = ["BLE001"]            # :212, :222

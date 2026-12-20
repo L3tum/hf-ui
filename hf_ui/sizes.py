@@ -6,10 +6,14 @@ discovery-path TTL caches, and update-check logic — and reached into
 provider implementations instead of the base ABC. This module owns
 the measurement dispatch (record_size / hot_size) and the poll-path
 TTL caches (poll_record_size / poll_hot_size), plus the shared
-measurement-result TTL machinery (discover_cache + ttl_lookup /
-ttl_store): discovery.py's discover-path caches ride the SAME dict
-(namespaced keys) because both cache families are measurement answers
-the 5-15 s UI poll re-derives. update_checks.py owns the
+measurement-result cache `discover_cache`: discovery.py's discover-path
+caches ride the SAME cache instance (namespaced keys) because both
+cache families are measurement answers the 5-15 s UI poll re-derives.
+Arch #6 (themed review) moved the cache IMPLEMENTATION to
+hf_ui/ttlcache.py — this module no longer hand-rolls a dict + lock +
+ttl_lookup / ttl_store, and discovery drives the shared instance
+through TtlCache's public get / set / invalidate_prefix instead of
+reaching in here. update_checks.py owns the
 update-check logic. (The former stats.py re-export façade that kept
 the old import sites working during the round-13 migration was
 deleted once every site imported from the owning modules.)
@@ -24,11 +28,8 @@ Contract notes (carried over from stats.py):
   [Ponytail S4 (themed project-wide review)]).
 """
 import logging
-import threading
-import time
-from typing import Any
 
-from . import sources
+from . import sources, ttlcache
 from .records import ModelRecord
 
 log = logging.getLogger("hf_ui.sizes")
@@ -52,32 +53,24 @@ log = logging.getLogger("hf_ui.sizes")
 # warning + the same TTL window, and miss answers still ride their own
 # short TTLs where the value itself selects them — see
 # discovery.discover_head_commit.)
-TTL_MISS = object()
+TTL_MISS = ttlcache.MISS
 
 # R6-P1: values are ints (sizes) or str heads (discover_head_commit);
 # round-13 H-2: or None (an unmeasurable/absent answer — cacheable like
 # any other value now).
-discover_cache: dict[tuple, tuple[float, int | str | None]] = {}
-discover_cache_lock = threading.Lock()
-
-
-def ttl_lookup(key: tuple, ttl_seconds: int) -> Any:
-    """Value if the entry exists and is younger than `ttl_seconds`, else
-    TTL_MISS (round-13 H-2: the miss answer is a sentinel, not None —
-    see the TTL_MISS comment above for the bug class this closes)."""
-    with discover_cache_lock:
-        ent = discover_cache.get(key)
-        if ent is not None and time.time() - ent[0] < ttl_seconds:
-            return ent[1]
-    return TTL_MISS
-
-
-def ttl_store(key: tuple, value: int | str | None) -> None:
-    with discover_cache_lock:
-        # N3 (Ponytail): no speculative eviction — the cache is bounded by
-        # the number of model dirs on disk, which a LAN tool does not have
-        # thousands of.
-        discover_cache[key] = (time.time(), value)
+#
+# Arch #6 (themed review): this was a bare dict + a threading.Lock + the
+# ttl_lookup / ttl_store helpers this module hand-rolled, in the same
+# shape oidc.py and discovery.py hand-rolled theirs. All four now share
+# ttlcache.TtlCache. The INSTANCE stays here and stays the single
+# shared one (poll + discover paths, namespaced keys) because those are
+# measurement answers the same UI poll re-derives, and because
+# tests/conftest.py's cache-isolation fixture reaches it by this name.
+# The two intended consequences of consolidating: an expired entry is
+# evicted on the next write and the entry count is bounded by
+# ttlcache.MAX_ENTRIES — TTL durations, cache keys and invalidation
+# timing are unchanged.
+discover_cache = ttlcache.TtlCache()
 
 
 # Perf P-1 (round 7): record ids whose record_size() failure has already
@@ -158,11 +151,11 @@ def poll_record_size(record: dict) -> int | None:
     cache identically, and a failure still keeps its one-time warning +
     window (record_size's _size_fail_warned + this cache)."""
     key = ("poll-size", record.get("source"), record.get("id"))
-    cached = ttl_lookup(key, POLL_SIZE_TTL_SECONDS)
+    cached = discover_cache.get(key)
     if cached is not TTL_MISS:
         return cached
     value = record_size(record)
-    ttl_store(key, value)
+    discover_cache.set(key, value, POLL_SIZE_TTL_SECONDS)
     return value
 
 
@@ -173,14 +166,15 @@ def poll_hot_size(record: dict) -> int | None:
     HF head; see its docstring). Round-13 H-2: that None caches
     directly under its own key (pre-round-13 it rode the
     _SIZE_UNMEASURABLE sentinel — same window semantics, no longer
-    needing a value tag because ttl_lookup() distinguishes "no entry"
-    from "the answer is None" now)."""
+    needing a value tag because the shared cache's MISS sentinel
+    distinguishes "no entry" from "the answer is None"; Arch #6 moved
+    this cache to hf_ui/ttlcache.py and kept that distinction)."""
     key = ("poll-hot-size", record.get("source"), record.get("id"))
-    cached = ttl_lookup(key, POLL_SIZE_TTL_SECONDS)
+    cached = discover_cache.get(key)
     if cached is not TTL_MISS:
         return cached
     value = hot_size(record)
-    ttl_store(key, value)
+    discover_cache.set(key, value, POLL_SIZE_TTL_SECONDS)
     return value
 
 

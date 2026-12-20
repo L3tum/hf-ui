@@ -24,7 +24,7 @@ check_local_dir — ENTRY-POINT policy (client-supplied values):
      ValueError -> an unauthenticated HTTP 500)
   -> anchor relative input under $MODEL_ROOT (the documented client
      contract: a bare "gguf/my-model" means "under the models root")
-  -> strict containment (sources.base.is_safe_model_path: STRICTLY
+  -> strict containment (paths.is_safe_model_path: STRICTLY
      inside $MODEL_ROOT or $HOT_MODEL_ROOT — never a managed root
      itself, so start_delete() can never rmtree the root)
   -> reserved-path refusal (config.is_reserved_model_path: hf-ui's
@@ -60,11 +60,14 @@ check_persisted_local_dir — JOB-TIME policy (values persisted in
   refused it. Optional existence (the _seed_hot site's os.path.isdir
   gate).
 
-Leaf module on purpose: stdlib + .config + .sources.base only. The
-sources.base import is DEFERRED to call time (see check_local_dir):
+Leaf module on purpose: stdlib + .config + .paths only. Arch #5
+(themed review, Medium): the containment primitives used to live in
+.sources.base, which forced FUNCTION-LEVEL imports here because
 hf_ui/sources/__init__.py eagerly imports .huggingface (registry
 instantiation) and huggingface.py imports THIS module for its job-time
-re-checks, so a module-level import from either side is a cycle.
+re-checks. hf_ui/paths.py is the leaf that owns those primitives now
+(stdlib + .config, no .sources/* and no .local_dir), so both containment
+sites import at module level and the cycle is gone rather than deferred.
 """
 import logging
 import os
@@ -72,6 +75,7 @@ import shutil
 from dataclasses import dataclass
 
 from . import config
+from .paths import is_safe_model_path  # Arch #5 leaf, see module docstring
 
 log = logging.getLogger("hf_ui.local_dir")
 
@@ -105,7 +109,7 @@ def check_local_dir(raw: str | None, *, require_existing: bool = False,
     project-wide review): normalize (strip; relative -> under
     $MODEL_ROOT) -> invalid-path refusal (a NUL byte in the value ->
     kind="invalid"; Security LOW-1, themed review round 4) ->
-    strict containment (sources.base.is_safe_model_path)
+    strict containment (paths.is_safe_model_path)
     -> reserved-path refusal (config.is_reserved_model_path) ->
     ancestor-of-reserved refusal (find_reserved_infra_in: the value's
     own rmtree would destroy reserved infrastructure — F1, themed
@@ -122,13 +126,6 @@ def check_local_dir(raw: str | None, *, require_existing: bool = False,
     Sites keep their own message wording: entry points render this as
     HTTP refusals (the add route / set-local-dir route / destination-dir
     import); each site renders its own wording per kind."""
-    # Deferred import (import cycle): a module-level
-    # `from .sources.base import is_safe_model_path` would trigger
-    # hf_ui/sources/__init__.py, which eagerly imports .huggingface —
-    # and huggingface.py imports THIS module for its job-time
-    # re-checks. At call time every module is fully loaded, so the
-    # lazy bind is just a sys.modules lookup.
-    from .sources.base import is_safe_model_path
     path = (raw or "").strip() or None
     if path is None:
         # No path = nothing to validate (the add-route idiom: an
@@ -239,13 +236,13 @@ def check_persisted_local_dir(raw: str | None, *,
     pre-H1 sites did.
 
     (Linting m1, themed review: the make-hot rework added a FOURTH
-    job-time consumer — _remove_hot_local_dir_artifact, the unhot +
+    job-time consumer — remove_hot_local_dir_artifact, the unhot +
     delete artifact step — which re-runs this same gate on the
-    persisted local_dir before touching the derived artifact.)"""
-    # Deferred import (import cycle): see check_local_dir's note —
-    # hf_ui/sources/__init__.py eagerly imports .huggingface, which
-    # imports THIS module.
-    from .sources.base import is_safe_model_path
+    persisted local_dir before touching the derived artifact.
+
+    Arch #5 (themed review): the containment predicate comes from the
+    hf_ui/paths.py leaf (module-level import above), not from the plugin
+    layer.)"""
     if not raw:
         # The old sites' `if local_dir:` guard: None or "" = no value
         # = nothing to validate (the sites' own guard already skips
@@ -320,7 +317,7 @@ def reserved_infra_collision(path: str) -> str | None:
     destinations (Arch M1 + Ponytail S1, themed review round 3) —
     shared by every artifact-destination site (the mutation gate in
     workflows, _seed_hot_local_dir's backstop,
-    _remove_hot_local_dir_artifact's backstop, start_delete's
+    remove_hot_local_dir_artifact's backstop, start_delete's
     pre-rmtree artifact check): previously each spelled out
     `config.is_reserved_model_path(artifact) or
     find_reserved_infra_in(artifact)` by hand, and a new
@@ -540,7 +537,7 @@ def check_hot_artifact_destination(st, record: dict) -> str | None:
     by a hand-edited state.json, and config.reserved_model_paths()
     moved for exactly that reason). So the source layer carries a
     CONFIG-only backstop at its mutation site
-    (_seed_hot_local_dir's copy), and _remove_hot_local_dir_artifact
+    (_seed_hot_local_dir's copy), and remove_hot_local_dir_artifact
     — relocated into this module next to this gate (A1-cause,
     themed review round 6) — carries the same pure-config backstop
     at its rmtree site: the pure-config-knowable reserved case (a),
@@ -671,7 +668,7 @@ def check_hot_artifact_destination(st, record: dict) -> str | None:
     return None
 
 
-def _remove_hot_local_dir_artifact(repo_label: str, local_dir: str, *,
+def remove_hot_local_dir_artifact(repo_label: str, local_dir: str, *,
                                    strict: bool) -> None:
     """Remove the make-hot ARTIFACT derived from a persisted local_dir
     (the plain model dir under $HOT_MODEL_ROOT) — shared by unhot(),

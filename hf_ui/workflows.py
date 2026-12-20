@@ -12,7 +12,7 @@ import traceback
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 
-from . import config, discovery
+from . import audit, config, discovery
 from . import state as state_mod
 from .local_dir import check_hot_artifact_destination
 from .records import MUTATING_STATUSES
@@ -43,7 +43,27 @@ IMPORT_RETRY_DELAY_SECONDS = 2
 # Job wrappers (run in the ThreadPoolExecutor; never crash the server)
 # ---------------------------------------------------------------------------
 
-def _persist_sizes(record_id: str) -> None:
+def _emit_changed(record_id: str, before: dict | None,
+                  after_fields: dict, *, actor: str = "anonymous",
+                  action: str = "fields.changed") -> None:
+    """The state-change audit event for `after_fields` (field -> new
+    value) applied on top of the record's pre-update copy `before`
+    — emits only the fields that actually CHANGED (a no-op settle
+    writes nothing). Never raises (audit.record's contract)."""
+    if before is None:
+        return
+    changes = {k: (before.get(k), v) for k, v in after_fields.items()
+               if before.get(k) != v}
+    if not changes:
+        return
+    model = {"id": record_id}
+    if before.get("name"):
+        model["name"] = before["name"]
+    audit.record("state-change", action, actor=actor, model=model,
+                 changes=changes)
+
+
+def _persist_sizes(record_id: str, actor: str = "anonymous") -> None:
     """H6: persist size_bytes/hot_size_bytes on completion so the 5 s poll
     does not have to re-walk every model directory. A persisted 0 is a
     measured zero (genuinely empty model) and stops future re-walks (F10);
@@ -74,11 +94,13 @@ def _persist_sizes(record_id: str) -> None:
         # full serialize+fsync state save that changes no field.
         if fields:
             st.update(record_id, **fields)
+            _emit_changed(record_id, rec, fields, actor=actor)
     except Exception:
         log.exception("%s: size persistence failed", record_id)
 
 
-def _apply_job_changes(record_id: str, before: dict, after: dict) -> None:
+def _apply_job_changes(record_id: str, before: dict, after: dict,
+                       actor: str = "anonymous") -> None:
     """Persist only the fields the job changed (Arch M1).
 
     A whole-record upsert written from the job-start snapshot would clobber
@@ -106,10 +128,14 @@ def _apply_job_changes(record_id: str, before: dict, after: dict) -> None:
                if k != "status" and before.get(k) != v}
     if changed:
         st.update(record_id, **changed)
+        # The delta's own values are the after side; the pre-job
+        # snapshot is the before side.
+        _emit_changed(record_id, before, changed, actor=actor)
 
 
 def _persist_job_success(record_id: str, record: dict,
-                         extra: dict | None = None) -> None:
+                         extra: dict | None = None,
+                         actor: str = "anonymous") -> None:
     """Persist the job's terminal state explicitly (F1).
 
     The status/message a job settles to ("done" + cleared message) can be
@@ -121,17 +147,21 @@ def _persist_job_success(record_id: str, record: dict,
     DELETE/UPDATE/MAKE-HOT/check until a restart).
     """
     st = state_mod.store()
-    if st.get(record_id) is None:
+    cur = st.get(record_id)
+    if cur is None:
         return  # removed mid-job — nothing to settle
     fields = {"status": "done", "message": record.get("message", ""),
               "error": None, "error_op": None}
     if extra:
         fields.update(extra)
     st.update(record_id, **fields)
+    _emit_changed(record_id, cur, fields, actor=actor,
+                  action="status.changed")
 
 
 def _settle_error(record_id: str, message: str,
-                  op: str | None = None) -> None:
+                  op: str | None = None,
+                  actor: str = "anonymous") -> None:
     """R8-S1: the shared job error-settle tail (was triplicated across
     job_download/job_make_hot/job_delete, plus job_download's
     hot-resync settle). Writes status="error" + message + error in one
@@ -145,12 +175,28 @@ def _settle_error(record_id: str, message: str,
     failed download (must retry the download first — Bugs MEDIUM-1).
     Job-start updates and _persist_job_success clear the tag."""
     st = state_mod.store()
-    if st.get(record_id) is not None:
-        st.update(record_id, status="error", message=message, error=message,
-                  error_op=op)
+    cur = st.get(record_id)
+    if cur is not None:
+        fields = {"status": "error", "message": message, "error": message,
+                  "error_op": op}
+        st.update(record_id, **fields)
+        _emit_changed(record_id, cur, fields, actor=actor,
+                      action="status.changed")
 
 
-def job_download(record_id: str, updating: bool = False) -> None:
+def job_download(record_id: str, updating: bool = False,
+                 actor: str = "anonymous") -> None:
+    """Run the download job for `record_id` on a worker thread (updating
+    =True re-downloads the latest version instead of the first fetch).
+
+    Guarantees the caller (the job queue) a function that never raises:
+    every failure — including an unknown `source` value in a hand-edited
+    state.json — settles on the record as status="error" + a scrubbed,
+    truncated message tagged error_op="download", and the measured
+    (possibly partial) size is persisted either way. A record deleted
+    mid-job ends the job quietly: no resurrect, no error write.
+    Success goes through _apply_job_changes + _persist_sizes +
+    _persist_job_success, in that order."""
     st = state_mod.store()
     record = st.get(record_id)
     if not record:
@@ -179,10 +225,14 @@ def job_download(record_id: str, updating: bool = False) -> None:
         # no longer touches the state singleton at all (see
         # ModelSource.start_download's contract).
         def _report_progress(message: str) -> None:
+            """Progress sink: lands the source's phase/percent text in the
+            record's poll-visible `message`, keyed by record_id (the store
+            key) rather than record["id"] — transient, never persisted as
+            a terminal state."""
             st.update(record_id, message=message)
 
         src.start_download(record, on_progress=_report_progress)
-        _apply_job_changes(record_id, before, record)
+        _apply_job_changes(record_id, before, record, actor=actor)
         # R6-B1: updating a HOT model re-downloads into the COLD root
         # only — without this the hot copy (what downstream consumers
         # actually load) silently keeps serving the old snapshot while
@@ -214,7 +264,7 @@ def job_download(record_id: str, updating: bool = False) -> None:
                 # reports progress on /update and /redownload instead
                 # of zero progress.
                 src.make_hot(record, on_progress=_report_progress)
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001 — job boundary: settle, never re-raise
                 # R6-B1: the cold update already succeeded — settle
                 # from the scrubbed exception text only (make_hot may
                 # have partially mutated `record`), and keep
@@ -232,22 +282,23 @@ def job_download(record_id: str, updating: bool = False) -> None:
                 # is hot=True here, so the make-hot route can never
                 # be reached for it — the recovery path is re-running
                 # the update.
-                _settle_error(record_id, msg)
-                _persist_sizes(record_id)
+                _settle_error(record_id, msg, actor=actor)
+                _persist_sizes(record_id, actor=actor)
                 return
         # MEDIUM-2: measure + persist sizes BEFORE settling status=done —
         # _persist_sizes() re-reads the record via st.get() and no-ops if
         # it is gone; persisting "done" first would leave a record that
         # was deleted mid-success without its measured size ever stored.
-        _persist_sizes(record_id)
+        _persist_sizes(record_id, actor=actor)
         # F1: explicitly persist the terminal status/message (see above).
         # F5: a successful update has by definition caught the record up
         # to date — clear the "new version" badge it was driven by.
         _persist_job_success(
             record_id, record,
-            {"update_available": False} if updating else None)
+            {"update_available": False} if updating else None,
+            actor=actor)
         log.info("%s: %s done", label, status)
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 — job wrapper: settle, never re-raise
         # Security L-1: scrub the traceback before it hits the log —
         # requests exceptions can embed URLs with token=..., while the
         # state.json values below already go through scrub_error().
@@ -256,14 +307,24 @@ def job_download(record_id: str, updating: bool = False) -> None:
         # R8-S1: shared error-settle tail (arg already scrubbed +
         # truncated).
         _settle_error(record_id, scrub_error(e)[:ERR_MESSAGE_MAX],
-                      op="download")
+                      op="download", actor=actor)
         # Perf M-1 / Arch M1: persist the (partial) size on the failure
         # path too — otherwise size_bytes stays None and every 5 s poll
         # re-walks the model directory forever.
-        _persist_sizes(record_id)
+        _persist_sizes(record_id, actor=actor)
 
 
-def job_make_hot(record_id: str) -> None:
+def job_make_hot(record_id: str, actor: str = "anonymous") -> None:
+    """Run the make-hot job for `record_id`: hand the record to the
+    source's make_hot so the serving copy under $HOT_MODEL_ROOT exists,
+    after check_hot_artifact_destination has approved that destination.
+
+    Never raises either: a policy refusal or any source failure settles
+    status="error" + scrubbed message with error_op="make_hot" (what
+    makes the make-hot route offer a retry), and sizes are persisted on
+    the failure path too. A record deleted mid-job ends the job quietly.
+    The record's `hot` flag ends up wherever src.make_hot got to — a
+    partial pass is reported, not rolled back."""
     st = state_mod.store()
     record = st.get(record_id)
     if not record:
@@ -293,6 +354,9 @@ def job_make_hot(record_id: str) -> None:
         # the record's poll-visible message — same protocol as
         # job_download's _report_progress.
         def _report_progress(message: str) -> None:
+            """Progress sink (same protocol as job_download's): the
+            source's make-hot phase text becomes the record's poll-visible
+            `message` until the job's terminal write replaces it."""
             st.update(record_id, message=message)
 
         # C1 (themed review): validate the make-hot ARTIFACT
@@ -308,16 +372,16 @@ def job_make_hot(record_id: str) -> None:
             log.error("%s: make-hot refused: %s", label, reason)
             raise RuntimeError(reason)
         src.make_hot(record, on_progress=_report_progress)
-        _apply_job_changes(record_id, before, record)
+        _apply_job_changes(record_id, before, record, actor=actor)
         # MEDIUM-2: measure + persist sizes BEFORE settling status=done —
         # _persist_sizes() re-reads the record via st.get() and no-ops if
         # it is gone; persisting "done" first would leave a record that
         # was deleted mid-success without its measured size ever stored.
-        _persist_sizes(record_id)
+        _persist_sizes(record_id, actor=actor)
         # F1: explicitly persist the terminal status/message.
-        _persist_job_success(record_id, record)
+        _persist_job_success(record_id, record, actor=actor)
         log.info("%s: make-hot done", label)
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 — job wrapper: settle, never re-raise
         # Security L-1: scrub the traceback (same treatment as job_download).
         log.error("%s: make-hot failed:\n%s", label,
                   scrub_error(traceback.format_exc()))
@@ -325,11 +389,11 @@ def job_make_hot(record_id: str) -> None:
         # truncated).
         _settle_error(record_id,
                       f"make hot failed: {scrub_error(e)}"[:ERR_MESSAGE_MAX],
-                      op="make_hot")
-        _persist_sizes(record_id)   # Perf M-1 / Arch M1
+                      op="make_hot", actor=actor)
+        _persist_sizes(record_id, actor=actor)   # Perf M-1 / Arch M1
 
 
-def job_delete(record_id: str) -> None:
+def job_delete(record_id: str, actor: str = "anonymous") -> None:
     """F10 (review High #2) + R12-BugsL2 (round-12 review Bugs LOW-2):
     an unknown/corrupt `source` value in state is settled OUT instead
     of leaving the record stuck in status="deleting" forever — and
@@ -372,7 +436,7 @@ def job_delete(record_id: str) -> None:
         if reason is not None:
             raise RuntimeError(reason)
         src.start_delete(record)
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 — job wrapper: settle, never re-raise
         # Security L-1: scrub the traceback (same treatment as job_download).
         log.error("%s: delete failed:\n%s", label,
                   scrub_error(traceback.format_exc()))
@@ -380,7 +444,7 @@ def job_delete(record_id: str) -> None:
         # truncated).
         _settle_error(record_id,
                       f"delete failed: {scrub_error(e)}"[:ERR_MESSAGE_MAX],
-                      op="delete")
+                      op="delete", actor=actor)
         return
     st.remove(record_id)
     # Discovery-listing invalidation: without it the deleted model kept
@@ -394,10 +458,16 @@ def job_delete(record_id: str) -> None:
     # (see _gc_orphaned_hot_blobs docstring).
 
 
-def job_check_all(force: bool = False) -> None:
+def job_check_all(force: bool = False, actor: str = "anonymous") -> None:
     """F-6: run the all-models update check as a tracked background job
     instead of synchronously in a request thread (no per-model <=30 s remote
     calls blocking the API, no thread-pool pinning).
+
+    `actor` is the enqueuer (threaded through jobs.JobRunner.submit)
+    — it attributes this job's job-lifecycle audit events (jobs.py)
+    AND rides into every per-model ``update_checks.check_record`` call
+    below, which emits its own state-change audit event when a check
+    changes a field.
 
     Arch M2 / Perf F3: records in a busy status are skipped (their files
     are being mutated), checks fan out to a bounded pool instead of
@@ -443,7 +513,7 @@ def job_check_all(force: bool = False) -> None:
         with ThreadPoolExecutor(
                 max_workers=config.MAX_CONCURRENT_REMOTE_CALLS,
                 thread_name_prefix="check") as pool:
-            for fut in [pool.submit(check_record, r, mid)
+            for fut in [pool.submit(check_record, r, mid, actor=actor)
                         for mid, r in due]:
                 try:
                     fut.result()
@@ -454,10 +524,16 @@ def job_check_all(force: bool = False) -> None:
              checked, skipped)
 
 
-def job_import_all() -> None:
+def job_import_all(actor: str = "anonymous") -> None:
     """F-6: import-everything runs as a tracked background job —
     never synchronously on the request path — because each Civitai
     item can cost up to ~30 s of remote metadata fetches.
+
+    `actor` is accepted (and unused here) so the runner can pass the
+    enqueuer through uniformly — see job_check_all's note on the
+    per-item audit scope (each imported record's creation is observable
+    via the record itself in state.json; this job's queued/started/
+    finished events cover the batch run).
 
     Sequential by design (no nested pool): REMOTE_LOOKUP_SEM admits
     MAX_CONCURRENT_REMOTE_CALLS (4) concurrent remote lookups, so a
@@ -561,7 +637,7 @@ def job_import_all() -> None:
                 failed += 1
                 log.warning("import-all: %s not imported: %s",
                             label, refusal.reason)
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 — per-item: count failed, keep sweeping
             # util.scrub_error — exception text may embed secrets.
             # Themed review (Arch Medium-5): log.exception() appends the
             # RAW traceback (unscrubbed str(e)) after the formatted

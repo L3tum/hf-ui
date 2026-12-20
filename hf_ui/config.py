@@ -9,6 +9,10 @@ import os
 
 
 def _env(name: str, default: str) -> str:
+    """Read one setting from the process env exactly once, at import:
+    the value verbatim (no trimming or validation — the callers below
+    capture it into a module constant, so a container that changes its
+    env later does not change a running process)."""
     return os.environ.get(name, default)
 
 
@@ -91,6 +95,44 @@ def auth_configured() -> bool:
 
 
 STATE_FILE = _env("STATE_FILE", os.path.join(MODEL_ROOT, ".hf-ui", "state.json"))
+
+# Persistent task/audit log (hf_ui.audit): append-only JSONL next to
+# state.json — every user command + state transition gets one line
+# (who / what / which record / before-after values / result).
+AUDIT_FILE = _env("AUDIT_FILE", os.path.join(os.path.dirname(STATE_FILE),
+                                             "audit.jsonl"))
+
+
+def _env_int(name: str, default: int) -> int:
+    """Int-valued env var captured at import time; a malformed value
+    falls back to `default` (an audit-log knob must never crash the
+    app at import).
+
+    Deliberate duplicate of util.env_int's read-parse core — do NOT
+    "obviously" deduplicate it into an import of util here: util
+    imports config (util.scrub_error reads the managed-root
+    constants), so config importing util would create an import cycle.
+    The semantics also DIVERGE on purpose: this one falls back
+    SILENTLY at import time (logging is not set up yet), while
+    util.env_int returns (value, raw) so each caller warns on its OWN
+    channel (stderr in __main__, log.warning in update_checks)."""
+    raw = (os.environ.get(name) or "").strip()
+    if not raw:
+        return default
+    try:
+        return int(raw)
+    except ValueError:
+        return default
+
+
+# Cap for the audit log's CURRENT generation (bytes); beyond it
+# audit.py rotates audit.jsonl -> audit.jsonl.1 (one generation kept
+# on disk for manual inspection). A value <= 0 DISABLES rotation
+# entirely (themed review, finding 4: the rotation condition is
+# `AUDIT_MAX_BYTES > 0 and getsize > AUDIT_MAX_BYTES` — pre-fix a 0 or
+# negative cap rotated on EVERY write, because any non-empty file
+# exceeds 0, so the audit never persisted past one line).
+AUDIT_MAX_BYTES = _env_int("HF_UI_AUDIT_MAX_BYTES", 5 * 1024 * 1024)
 
 CIVITAI_DIR_COLD = os.path.join(MODEL_ROOT, "civitai")
 CIVITAI_DIR_HOT = os.path.join(HOT_MODEL_ROOT, "civitai")

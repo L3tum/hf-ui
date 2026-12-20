@@ -1416,7 +1416,7 @@ def test_unhot_does_not_remove_a_local_dir_that_is_the_hot_copy():
 # -------------------------------------------------------- review fixes
 # Pins for the review round's fixes to unhot()/start_delete() and the
 # local_dir make-hot path: the shared artifact-removal helper with its
-# policy gate (_remove_hot_local_dir_artifact), the hot-root-FIRST
+# policy gate (remove_hot_local_dir_artifact), the hot-root-FIRST
 # ordering of hot_local_dir_copy() (Ponytail N1), the selective
 # cold-subtree mirror (F4), config.roots_conflict() (High-2), and the
 # offline no-pin message (Security LOW-1).
@@ -1427,7 +1427,7 @@ def test_unhot_poisoned_reserved_local_dir_skips_artifact_removal(
     """Security M-1 fix: a poisoned state.json local_dir that IS a
     reserved hf-ui infrastructure path (config.HF_HOME_COLD) must NOT
     make unhot rmtree it — the new policy gate in the shared
-    _remove_hot_local_dir_artifact helper (the L-3/H1 job-time
+    remove_hot_local_dir_artifact helper (the L-3/H1 job-time
     re-validation, now applied to the unhot site too) refuses the
     artifact removal with a WARNING (unhot is a synchronous
     request-path op: refuse + skip, never raise) and still settles
@@ -2080,31 +2080,31 @@ def test_hf_make_hot_reserved_artifact_parent_refused():
 
 
 def test_remove_hot_artifact_reserved_parent_strict_raises():
-    """C1 (themed review): _remove_hot_local_dir_artifact(strict=True)
+    """C1 (themed review): remove_hot_local_dir_artifact(strict=True)
     — start_delete's arm — refuses LOUDLY when the DERIVED artifact
     would destroy a reserved infrastructure path (local_dir=
     $MODEL_ROOT/huggingface derives artifact $HOT_MODEL_ROOT/
     huggingface, the PARENT of the default HF_HOME_HOT). The local_dir
     itself passes the entry policy; only the derived DESTINATION is
     reserved-adjacent — the containment check alone cannot see this."""
-    from hf_ui.local_dir import _remove_hot_local_dir_artifact
+    from hf_ui.local_dir import remove_hot_local_dir_artifact
 
     local_dir = os.path.join(config.MODEL_ROOT, "huggingface")
     os.makedirs(local_dir, exist_ok=True)
 
     with pytest.raises(RuntimeError,
                        match="reserved infrastructure path"):
-        _remove_hot_local_dir_artifact("org/x", local_dir, strict=True)
+        remove_hot_local_dir_artifact("org/x", local_dir, strict=True)
 
 
 def test_remove_hot_artifact_reserved_parent_nonstrict_warns_and_skips(
         caplog):
-    """C1 (themed review): _remove_hot_local_dir_artifact(strict=False)
+    """C1 (themed review): remove_hot_local_dir_artifact(strict=False)
     — unhot's arm — refuses the same reserved-ancestor artifact by
     LOGGING A WARNING and SKIPPING: the artifact's files SURVIVE
     (unhot still settles hot=False at its call site). This is the arm
     that protects the synchronous unhot request path."""
-    from hf_ui.local_dir import _remove_hot_local_dir_artifact
+    from hf_ui.local_dir import remove_hot_local_dir_artifact
 
     local_dir = os.path.join(config.MODEL_ROOT, "huggingface")
     os.makedirs(local_dir, exist_ok=True)
@@ -2115,7 +2115,7 @@ def test_remove_hot_artifact_reserved_parent_nonstrict_warns_and_skips(
         f.write("data that must survive the refusal")
 
     with caplog.at_level("WARNING"):
-        _remove_hot_local_dir_artifact("org/x", local_dir, strict=False)
+        remove_hot_local_dir_artifact("org/x", local_dir, strict=False)
 
     assert os.path.isfile(sentinel), \
         "a non-strict refusal must SKIP the removal (files survive)"
@@ -2175,7 +2175,7 @@ def test_start_delete_f1_ancestor_of_custom_hf_home_cold_refused(
 
 def test_remove_hot_artifact_inside_reserved_strict_raises(monkeypatch):
     """ARM X (themed review, round 2): the 'artifact IS inside a
-    reserved path' arm of _remove_hot_local_dir_artifact — sibling
+    reserved path' arm of remove_hot_local_dir_artifact — sibling
     of the reserved-PARENT arms pinned above. UNREACHABLE under the
     DEFAULT layout: any local_dir that passes the source gate
     derives artifact $HOT_MODEL_ROOT/<relpath>, and getting that
@@ -2189,7 +2189,7 @@ def test_remove_hot_artifact_inside_reserved_strict_raises(monkeypatch):
     its artifact $HOT_MODEL_ROOT/huggingface/.cache/sub sits
     INSIDE the default HF_HOME_HOT -> the strict arm must raise the
     exact reserved wording before any rmtree."""
-    from hf_ui.local_dir import _remove_hot_local_dir_artifact
+    from hf_ui.local_dir import remove_hot_local_dir_artifact
 
     monkeypatch.setattr(config, "HF_HOME_COLD",
                         os.path.join(config.MODEL_ROOT, "coldcache"))
@@ -2202,7 +2202,7 @@ def test_remove_hot_artifact_inside_reserved_strict_raises(monkeypatch):
 
     with pytest.raises(RuntimeError,
                        match="reserved hf-ui infrastructure path"):
-        _remove_hot_local_dir_artifact("org/x", local_dir, strict=True)
+        remove_hot_local_dir_artifact("org/x", local_dir, strict=True)
 
 
 def test_remove_hot_artifact_inside_reserved_nonstrict_warns_and_skips(
@@ -2211,7 +2211,7 @@ def test_remove_hot_artifact_inside_reserved_nonstrict_warns_and_skips(
     caller): the same custom-layout artifact-inside-reserved case
     must LOG A WARNING and SKIP — the artifact's files SURVIVE
     (unhot still settles hot=False at its call site)."""
-    from hf_ui.local_dir import _remove_hot_local_dir_artifact
+    from hf_ui.local_dir import remove_hot_local_dir_artifact
 
     monkeypatch.setattr(config, "HF_HOME_COLD",
                         os.path.join(config.MODEL_ROOT, "coldcache"))
@@ -2226,7 +2226,7 @@ def test_remove_hot_artifact_inside_reserved_nonstrict_warns_and_skips(
         f.write("data that must survive the refusal")
 
     with caplog.at_level("WARNING"):
-        _remove_hot_local_dir_artifact("org/x", local_dir, strict=False)
+        remove_hot_local_dir_artifact("org/x", local_dir, strict=False)
 
     assert os.path.isfile(sentinel), \
         "the non-strict ARM-X refusal must SKIP the removal " \
@@ -2276,13 +2276,13 @@ def test_remove_hot_artifact_nul_and_nonstring_local_dir_noop(monkeypatch,
     """Security LOW-2 (themed review, round 4): a NUL-containing or
     NON-STRING persisted local_dir (hand-edited state.json past the
     load-heal) has no derivable artifact —
-    _remove_hot_local_dir_artifact must return early (no raise, no
+    remove_hot_local_dir_artifact must return early (no raise, no
     rmtree anywhere) instead of feeding the value to realpath() (a
     NUL string raises ValueError there) or the path derivation
     (non-str would TypeError). Round 3 added the non-string guard;
     round 4 completes the documented poison class with the NUL
     string — this pin covers both sides of the guard."""
-    from hf_ui.local_dir import _remove_hot_local_dir_artifact
+    from hf_ui.local_dir import remove_hot_local_dir_artifact
 
     # A user model dir that the early return must leave untouched --
     user_dir = os.path.join(config.MODEL_ROOT, "nul-ld")
@@ -2298,9 +2298,9 @@ def test_remove_hot_artifact_nul_and_nonstring_local_dir_noop(monkeypatch,
         f.write(b"x" * 16)
 
     # NUL string (pre-round-4: ValueError from realpath) ----------
-    _remove_hot_local_dir_artifact("org/x", "a\x00b", strict=True)
+    remove_hot_local_dir_artifact("org/x", "a\x00b", strict=True)
     # Non-string (round-3 guard) ----------------------------------
-    _remove_hot_local_dir_artifact("org/x", 12345, strict=True)
+    remove_hot_local_dir_artifact("org/x", 12345, strict=True)
 
     assert os.path.isfile(sentinel), \
         "the early return must rmtree NOTHING (user dir intact)"

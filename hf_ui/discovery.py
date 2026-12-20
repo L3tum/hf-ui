@@ -11,40 +11,81 @@ runner).
 
 Round-13 (Arch H-3): the discover-path TTL caches moved here from
 stats.py, next to their only caller (discover_untracked).
+
+Arch #3 (themed review, Medium): this module used to import SEVEN
+concrete HF/Civitai functions directly (plus reconcile.py importing
+Civitai's model_dirname) — "add a provider by implementing
+ModelSource" was false for anything touching disk layout. The
+layout knowledge now sits behind the discovery-side hooks in
+sources/base.py and this module scans the SOURCES registry; the
+hf_* names that remain here are documented call-time shims (see the
+block below the imports), and the only provider-specific code left
+inline is _import_hf_local_dir (an HF local_dir serving-mode record,
+a documented exception).
 """
 import logging
 import os
-import re
-import time
-from dataclasses import dataclass
 
 from . import config
 from . import state as state_mod
 from .local_dir import check_local_dir, find_artifact_overlap, find_local_dir_overlap
 from .records import ModelRecord, record_id_for
-from .sizes import (
-    TTL_MISS,
-    discover_cache,
-    discover_cache_lock,
-    record_size,
-    ttl_lookup,
-    ttl_store,
-)
-from .sources import get_source
-from .sources.base import CIVITAI_BASES, REMOTE_LOOKUP_SEM, slugify
-from .sources.civitai import version_files_as_records, version_meta_stamps
-from .sources.huggingface import (
-    hf_head_commit,
-    hf_head_commit_dir,
-    hf_repo_cache_dir,
-    hf_repo_dir_on_disk,
-    hf_repo_size,
-    remote_head_commit,
+from .sizes import TTL_MISS, discover_cache, record_size
+from .sources import SOURCES, get_source
+from .sources.base import (
+    CIVITAI_BASES,
+    REMOTE_LOOKUP_SEM,
+    DiscoverMeasure,
+    ImportRefusal,
+    ImportServices,
 )
 from .state import StateStore
-from .util import dir_size, scrub_error
+from .util import dir_size
 
 log = logging.getLogger("hf_ui.discovery")
+
+
+# ---------------------------------------------------------------------------
+# Arch #3 compat shims (see the module docstring).
+#
+# These five module-level NAMES are NOT provider logic — they are
+# compatibility dispatchers onto the registered HuggingFaceSource, kept
+# ONLY because existing green pins outside this change set
+# (tests/api/test_poll_perf.py, tests/api/test_import_all.py,
+# tests/unit/test_round12_pins.py, tests/unit/test_dest_dirs.py)
+# monkeypatch THESE names on THIS module, and every consumer
+# (discover_head_commit / discover_repo_size / _import_hf_local_dir /
+# the ImportServices bag) resolves them through module globals at CALL
+# time — so replacing a shim replaces the provider hop exactly the way
+# replacing the old concrete function did. When those pins move to
+# hook-level patches, the shims retire together with the dispatcher
+# methods on HuggingFaceSource. The answers themselves are HF layout
+# knowledge and live in sources/huggingface.py.
+# ---------------------------------------------------------------------------
+
+def hf_head_commit(repo_id: str) -> str | None:
+    """Shim -> HuggingFaceSource.local_head_commit."""
+    return get_source("huggingface").local_head_commit(repo_id)
+
+
+def hf_head_commit_dir(repo_dir: str) -> str | None:
+    """Shim -> HuggingFaceSource.local_head_commit_at_dir."""
+    return get_source("huggingface").local_head_commit_at_dir(repo_dir)
+
+
+def hf_repo_cache_dir(home: str, repo_id: str) -> str:
+    """Shim -> HuggingFaceSource.repo_cache_dir."""
+    return get_source("huggingface").repo_cache_dir(home, repo_id)
+
+
+def hf_repo_size(repo_dir: str, head_commit: str | None) -> int | None:
+    """Shim -> HuggingFaceSource.repo_size_at."""
+    return get_source("huggingface").repo_size_at(repo_dir, head_commit)
+
+
+def remote_head_commit(repo_id: str, revision: str | None = None) -> str | None:
+    """Shim -> HuggingFaceSource.remote_head."""
+    return get_source("huggingface").remote_head(repo_id, revision)
 
 
 def tracked_sets(records: dict[str, ModelRecord]) -> dict[str, set]:
@@ -91,74 +132,53 @@ def discover_untracked(tracked_repo_ids: set, tracked_civitai_dirs: set,
     repo id is not recoverable from loose files, so the row carries
     repo_id=None and the UI asks for 'org/repo' before importing
     (import_one's local_dir branch verifies the repo exists remotely).
+
+    Arch #3: the per-provider loops are now ONE registry scan — every
+    registered source whose discover_roots() is not None lists its own
+    cold root, claims its own entries (owns_dir_entry), matches the
+    tracked sets (is_tracked_dir) and builds its own row
+    (discover_row). Sources sharing one cold root are deduped to the
+    first registrant (both Civitai hosts; the Arch M9 host-default
+    note lives with CivitaiSource.discover_row), and registry order
+    (huggingface, civitai.com, civitai.red) preserves the row ORDER
+    the old hardcoded loops produced. The destination-dir scan below
+    stays inline: it is a $MODEL_ROOT-wide HF local_dir convention, a
+    documented exception, not provider-owned layout.
     """
-    discovered = []
-    hub_cold = os.path.join(config.HF_HOME_COLD, "hub")
-    hub_hot = os.path.join(config.HF_HOME_HOT, "hub")
-    # Perf M-2 (round-12 review) + round-13 H-2/Perf F-2: the listing
-    # itself is now TTL-cached (discover_listing, local now) AND
-    # carries per-entry is-dir flags for both roots in the cached
-    # tuples — pre-round-13 every 5-15 s poll re-listed both cold
-    # roots AND re-statted every entry live.
-    for entry, is_dir, hot_dir in discover_listing(hub_cold, hub_hot):
-        if not entry.startswith("models--") or not is_dir:
+    tracked = {"ids": tracked_ids,
+               "repo_ids": tracked_repo_ids,
+               "civitai_dirs": tracked_civitai_dirs,
+               "local_dirs": tracked_local_dirs}
+    # The TTL-cached measurement bag rows are annotated with
+    # (DiscoverMeasure, base.py): the caches + their patched seams
+    # live HERE, the row shape lives with the provider.
+    measure = DiscoverMeasure(head_commit=discover_head_commit,
+                              repo_size=discover_repo_size,
+                              dir_size=discover_dir_size)
+    discovered: list[dict] = []
+    scanned: set[tuple[str, str]] = set()
+    for src in SOURCES.values():
+        roots = src.discover_roots()
+        if roots is None or roots in scanned:
             continue
-        # Review Arch m8 / Security L-4: match tracked record-ids FIRST.
-        # The naive inverse ("--" -> "/") is lossy for repo names that
-        # contain "--" themselves; reversing such a dir fabricates a repo
-        # id that imports "successfully" as a permanently dead record.
-        # R10-H1: a case-variant on-disk dir (original-case download on
-        # a case-sensitive FS, the flow R8-F4's import now enables)
-        # would otherwise stay listed as discovered next to its tracked
-        # twin forever — re-import -> 409, and a "deleted" model
-        # resurrects on the next poll (ghost loop). tracked ids and
-        # repo_ids are lowercase by construction -> lowercase the
-        # on-disk side.
-        if entry[len("models--"):].lower() in tracked_ids:
-            continue
-        repo_id = entry[len("models--"):].replace("--", "/", 1)
-        if repo_id.lower() in tracked_repo_ids:
-            continue
-        # R6-P1: TTL-cached — re-reading every untracked repo's refs
-        # head on every 5-15 s poll was the one uncached per-poll
-        # disk access that scales with library size (NFS/SMB
-        # $MODEL_ROOT).
-        head = discover_head_commit(repo_id)
-        discovered.append({
-            "source": "huggingface",
-            "cache_dir": entry,
-            "repo_id": repo_id,
-            # HP-3: TTL-cached so the 5 s poll does not re-walk
-            # untracked repos every cycle.
-            "size_bytes": discover_repo_size(config.HF_HOME_COLD, repo_id, head),
-            # Round-13 Perf F-2: the flag rides in the cached tuple.
-            "hot": hot_dir,
-        })
-    for entry, is_dir, hot_dir in discover_listing(config.CIVITAI_DIR_COLD,
-                                                   config.CIVITAI_DIR_HOT):
-        d = os.path.join(config.CIVITAI_DIR_COLD, entry)
-        if not is_dir or entry in tracked_civitai_dirs:
-            continue
-        m = re.match(r"^(\d+)-(.*)$", entry)
-        discovered.append({
-            # Arch M9: host identity is not recoverable from disk, so
-            # discovered civitai dirs default to civitai.com — the
-            # import route only accepts "civitai.com"/"civitai.red",
-            # and the old bare "civitai" value was not a usable source
-            # id (which is why the UI hardcoded "civitai.com"). A
-            # civitai.red-origin dir imported this way is
-            # checked/downloaded through civitai.com — documented
-            # limitation; the UI pass switches index.html to send
-            # d.source verbatim, making the server the single owner
-            # of the default.
-            "source": "civitai.com",
-            "cache_dir": entry,
-            "model_dir": entry,
-            "model_id": int(m.group(1)) if m else None,
-            "size_bytes": discover_dir_size(d),
-            # Round-13 Perf F-2: the flag rides in the cached tuple.
-            "hot": hot_dir,
-        })
+        scanned.add(roots)
+        cold_root, hot_root = roots
+        # Perf M-2 (round-12 review) + round-13 H-2/Perf F-2: the
+        # listing itself is TTL-cached (discover_listing) AND carries
+        # per-entry is-dir flags for both roots in the cached tuples —
+        # pre-round-13 every 5-15 s poll re-listed both cold roots AND
+        # re-statted every entry live.
+        for entry, is_dir, hot_dir in discover_listing(cold_root, hot_root):
+            if not is_dir or not src.owns_dir_entry(entry):
+                continue
+            # Review Arch m8 / Security L-4 / R10-H1 (the ghost-loop
+            # matching: "--"-lossy ids, case-variant twins): the
+            # tracked-set rules moved WITH the layout to the provider
+            # that owns it (HuggingFaceSource.is_tracked_dir).
+            if src.is_tracked_dir(entry, tracked):
+                continue
+            discovered.append(src.discover_row(entry, cold_root=cold_root,
+                                               hot=hot_dir, measure=measure))
     for dest in discover_destination_dirs_cached(set(tracked_local_dirs)):
         discovered.append({
             "source": "huggingface",
@@ -255,11 +275,11 @@ def discover_destination_dirs_cached(tracked_local_dirs: set) -> list[str]:
     drops this key too, so an import/delete refreshes the panel (and the
     assign-dropdown source) immediately instead of up to one TTL later."""
     key = ("discover-dest-dirs",)
-    cached = ttl_lookup(key, DISCOVER_LIST_TTL_SECONDS)
+    cached = discover_cache.get(key)
     if cached is not TTL_MISS:
         return cached
     v = discover_destination_dirs(tracked_local_dirs)
-    ttl_store(key, v)
+    discover_cache.set(key, v, DISCOVER_LIST_TTL_SECONDS)
     return v
 
 
@@ -308,47 +328,30 @@ def settle_imported(st: StateStore, rec: ModelRecord, log_label: str) -> dict:
 
 
 def invalidate_discover_listing() -> None:
-    """Drop the TTL-cached root listings ("discover-listing" keys in
-    sizes.discover_cache) so the NEXT poll re-lists the roots live.
+    """Drop the TTL-cached root listings (the "discover-listing" keys
+    and the "discover-dest-dirs" key) so the NEXT poll re-lists the
+    roots live.
 
     Without this, a just-deleted model kept showing up in the UI's
     'unmanaged on disk' panel for up to DISCOVER_LIST_TTL_SECONDS (30 s)
     after a successful delete — indistinguishable from 'delete didn't
-    remove everything'. Called by the delete job and the import tail."""
-    with discover_cache_lock:
-        stale = [k for k in discover_cache
-                 if k[0] in ("discover-listing", "discover-dest-dirs")]
-        for k in stale:
-            discover_cache.pop(k, None)
+    remove everything'. Called by the delete job and the import tail.
+
+    Arch #6 (themed review): this is the call site that breached the
+    module boundary — it walked sizes' cache dict under sizes' lock and
+    popped the keys by hand, so the invalidation depended on another
+    module's private storage shape (the reason the caches could not be
+    consolidated while it stood). It now asks the shared cache to drop
+    its own key groups through the public
+    ttlcache.TtlCache.invalidate_prefix: same keys, same moment, no
+    cross-module mutation."""
+    discover_cache.invalidate_prefix(("discover-listing",))
+    discover_cache.invalidate_prefix(("discover-dest-dirs",))
 
 
 # ---------------------------------------------------------------------------
 # Per-model import core (round-15 F-6: import-all)
 # ---------------------------------------------------------------------------
-
-@dataclass(frozen=True, slots=True)
-class ImportRefusal:
-    """An expected import precondition failure: the human-readable
-    reason (byte-identical to the old route error text) + the HTTP
-    status code the route maps it to.
-
-    Themed review, Arch Medium-4 ("the most fragile seam"): the route
-    used to recover 409-vs-429-vs-400 from reason-string PREFIXES
-    (server._import_reason_status()) — the wording WAS load-bearing
-    control flow. The code now rides with the reason AT THE SOURCE,
-    so renaming a message can never change a status code (and the
-    import-all job classifies its skipped/failed counters on the
-    code, not the text).
-
-    Themed review (Ponytail S-1): frozen slots dataclass — the hand-rolled
-    __slots__ + __init__ it used to carry is exactly what
-    @dataclass(frozen=True, slots=True) generates for free, and field
-    access (refusal.reason / refusal.status_code) stays byte-identical
-    for the consumers in server.py / workflows.py / tests."""
-
-    reason: str
-    status_code: int
-
 
 def _refuse(reason: str, status_code: int) -> tuple[None, ImportRefusal]:
     """import_one()'s refusal shape: (None, ImportRefusal)."""
@@ -475,8 +478,9 @@ def import_one(st: StateStore, source: str, *, repo_id: str | None = None,
     old route-side reason-prefix -> status recovery is gone — see
     ImportRefusal).
 
-    Civitai best-effort fetch (F4): for a Civitai dir this makes the
-    same best-effort remote metadata fetch the route used to make, so
+    Civitai best-effort fetch (F4): for a Civitai dir the PROVIDER's
+    import_discovered() makes the same best-effort remote metadata
+    fetch the route used to make, so
     the imported record settles AT IMPORT TIME: recording the
     ``civitai_version_id`` + ``files`` list now keeps the first update
     check a true comparison — a record without them settles only on its
@@ -492,7 +496,22 @@ def import_one(st: StateStore, source: str, *, repo_id: str | None = None,
     budget-exhausted answer has no side effects). A fetch failure keeps
     the (unresolved) record; it settles on the first successful update
     check instead.
+
+    Arch #3: the branch bodies moved into the providers'
+    import_discovered() (the registry dispatch below). What stays HERE
+    is the state side of the contract (the ImportServices wiring, the
+    new_record + settle tail) and one documented exception: the
+    huggingface repo_id format/lowercase dispatch and its
+    destination-dir (local_dir) variant — a local_dir record is HF
+    serving-mode SCHEMA, not a directory-layout claim, and its
+    validation (_import_hf_local_dir: containment, overlap scans,
+    remote sha capture) is transport-free state work that belongs in
+    this module next to settle_imported().
     """
+    try:
+        src = get_source(source)
+    except ValueError:
+        return _refuse(f"cannot import source: {source}", 400)
     if source == "huggingface":
         if not repo_id or "/" not in repo_id:
             return _refuse("repo_id 'org/repo' required", 400)
@@ -502,109 +521,43 @@ def import_one(st: StateStore, source: str, *, repo_id: str | None = None,
         # case-sensitive).
         repo_id = repo_id.lower()
         # Destination-dir import (UI request): loose files under
-        # $MODEL_ROOT claimed as an HF record. The cache-dir existence
-        # check below does not apply — these files were never in a
-        # cache layout; the destination dir itself is the evidence the
-        # model exists on disk.
+        # $MODEL_ROOT claimed as an HF record. The cache-mode hook
+        # below does not apply — these files were never in a cache
+        # layout; the destination dir itself is the evidence the model
+        # exists on disk.
         if local_dir is not None:
             return _import_hf_local_dir(st, repo_id, local_dir)
-        # Arch m10: verify the repo actually exists in the local cold
-        # cache before tracking it — otherwise a client could fabricate
-        # status="done" records for repos that are not on disk.
-        cache_dir = hf_repo_cache_dir(config.HF_HOME_COLD, repo_id)
-        if not os.path.isdir(cache_dir):
-            # R8-F4: on a case-sensitive FS the on-disk dir keeps the
-            # ORIGINAL case (a download outside hf-ui) — match it the
-            # way _discover() lists it, then track the canonical
-            # (lowercased) id.
-            cache_dir = hf_repo_dir_on_disk(config.HF_HOME_COLD, repo_id)
-            if cache_dir is None:
-                return _refuse(f"repo {repo_id} not found in the local HF "
-                               f"cache", 400)
-        mid = record_id_for("huggingface", repo_id=repo_id)
-        if st.get(mid):
-            return _refuse(f"model already tracked: {mid}", 409)
-        rec = state_mod.new_record(
-            id=mid, source="huggingface", name=repo_id, repo_id=repo_id,
-            status="done", message="imported (pre-existing model)",
-            # R8-F4: read the refs head from the ACTUAL on-disk dir (the
-            # lowercased path may not exist on a case-sensitive FS).
-            remote_sha=hf_head_commit_dir(cache_dir),
-        )
-        return settle_imported(st, rec, f"HF model: {repo_id}"), None
-    # R8-ArchM1: registry-derived (same rationale as add_model) — the
-    # fetch branch below runs only for sources the registry knows as
-    # Civitai hosts, bounded by REMOTE_LOOKUP_SEM (R6-P4).
-    if source in CIVITAI_BASES:
-        model_dir = (model_dir or "").strip()
-        # C1: model_dir is caller-supplied and later feeds into rmtree
-        # paths, so it must be a single existing directory name directly
-        # under the cold civitai root — no slashes, no "."/"..", must
-        # exist.
-        bad = (not model_dir or "/" in model_dir
-               or model_dir in (".", "..")
-               or not os.path.isdir(os.path.join(config.CIVITAI_DIR_COLD, model_dir)))
-        if bad:
-            return _refuse("model_dir must be an existing directory directly "
-                           "under $MODEL_ROOT/civitai", 400)
-        d = os.path.realpath(os.path.join(config.CIVITAI_DIR_COLD, model_dir))
-        if not d.startswith(os.path.realpath(config.CIVITAI_DIR_COLD) + os.sep):
-            return _refuse("model_dir escapes the civitai root", 400)
-        m = re.match(r"^(\d+)-(.*)$", model_dir)
-        model_id = int(m.group(1)) if m else None
-        # Review Bugs LOW-5: slugify the suffix so the record-id matches
-        # what the add route derives for the same remote model — an
-        # unslugged suffix would track one model twice under two record
-        # ids.
-        slug = slugify(m.group(2) if m else model_dir)
-        mid = record_id_for(source, civitai_model_id=model_id, slug=slug)
-        if st.get(mid):
-            return _refuse(f"model already tracked: {mid}", 409)
-        rec = state_mod.new_record(
-            id=mid, source=source, name=slug,
-            civitai_model_id=model_id, civitai_dir=model_dir,
-            status="done", message="imported (pre-existing model)",
-        )
-        # F4: settle the record — record the remote version + files so
-        # update checks work and no permanent false "new version"
-        # badge. Best-effort: an import must not fail on a network
-        # blip, so a fetch failure keeps the (unresolved) record and
-        # the first successful update check settles it instead.
-        if model_id is not None:
-            # R6-P4 (Security M-3): the metadata fetch is a synchronous
-            # remote call — same non-blocking acquire + 429-class answer
-            # as the add-route resolve. The record upsert happens AFTER
-            # this block, so a budget-exhausted answer has no side
-            # effects.
-            if not REMOTE_LOOKUP_SEM.acquire(blocking=False):
-                return _refuse("too many concurrent imports in flight; "
-                               "retry shortly", 429)
-            try:
-                src = get_source(source)
-                # R8-S2: fetch_model()/latest_version() are the single
-                # public set (the old delegation shells were deleted).
-                model = src.fetch_model(model_id)
-                version = src.latest_version(model)
-                # R6-S1: shared stamp trio + files-record builder.
-                rec.update(version_meta_stamps(model, version))
-                rec["files"] = version_files_as_records(version)
-            except Exception as e:
-                log.warning("%s: remote metadata fetch failed at import "
-                            "(%s); record settles on the first update check",
-                            model_dir, scrub_error(e))
-            finally:
-                # R6-P4: release only what was acquired.
-                REMOTE_LOOKUP_SEM.release()
-        return settle_imported(st, rec, f"Civitai model dir: {model_dir}"), None
-    return _refuse(f"cannot import source: {source}", 400)
+    # R8-ArchM1 (registry-derived, same rationale as add_model) +
+    # Arch #3: the layout-specific import body (HF cache-dir discovery
+    # + refs head, Civitai dir containment + F4 fetch + 429) runs in
+    # the provider object. The services bag hands it the caller-side
+    # answers WITHOUT a state-singleton import (Arch M3): get_record
+    # answers "already tracked?", head_commit_at_dir reads a refs head
+    # through THIS module's hf_head_commit_dir name (the green pins'
+    # monkeypatch point — bound at call time, ImportServices
+    # docstring). The settle (size + upsert + invalidation + log) is
+    # the shared tail every import takes.
+    services = ImportServices(get_record=st.get,
+                              head_commit_at_dir=hf_head_commit_dir)
+    fields, log_label, refusal = src.import_discovered(
+        source=source, repo_id=repo_id, model_dir=model_dir,
+        services=services)
+    if refusal is not None:
+        return None, refusal
+    rec = state_mod.new_record(**fields)
+    return settle_imported(st, rec, log_label), None
 
 
 # ---------------------------------------------------------------------------
 # Discover-path TTL caches (round-13 H-3: moved here from stats.py,
 # next to their only caller — discover_untracked() above). They ride
-# sizes.discover_cache — the SAME dict as the poll-path size caches —
-# because both cache families are measurement answers the 5-15 s UI
-# poll re-derives; keys are namespaced per-function.
+# the shared ttlcache.TtlCache instance that sizes.discover_cache names
+# — the SAME cache as the poll-path size caches — because both cache
+# families are measurement answers the 5-15 s UI poll re-derives; keys
+# are namespaced per-function. Arch #6 (themed review) removed the
+# hand-rolled half of that arrangement: this module calls the cache's
+# own get / set / invalidate_prefix and never touches a dict or a lock
+# of its own. The TTL durations below are unchanged.
 # ---------------------------------------------------------------------------
 
 DISCOVER_TTL_SECONDS = 300  # 5 min is plenty for "what is on disk" answers
@@ -617,33 +570,33 @@ def discover_repo_size(home: str, repo_id: str, head_commit: str | None) -> int 
     (unmeasurable head; see its docstring).
 
     H-1 (round-12 pass re-review) + round-13 H-2: that None caches
-    directly under its own key now (sizes.ttl_lookup() distinguishes
-    "no entry" from "the answer is None") — pre-round-12 the cached
-    None read as "no entry", so the walk was recomputed AND the
-    'not a git sha' warning re-logged on every poll; round-13 retired
-    the _SIZE_UNMEASURABLE sentinel that had worked around it.
+    directly under its own key now (the shared cache's MISS sentinel
+    distinguishes "no entry" from "the answer is None") — pre-round-12
+    the cached None read as "no entry", so the walk was recomputed AND
+    the 'not a git sha' warning re-logged on every poll; round-13
+    retired the _SIZE_UNMEASURABLE sentinel that had worked around it.
 
     Round-13 H-2: the home + repo_id pair resolves to the lowercased
     on-disk cache dir via hf_repo_cache_dir() (kept for the cache-key
     + call-site API) — hf_repo_size() now receives the resolved dir,
     the same layout both call sites used all along."""
     key = ("hf", home, repo_id, head_commit)
-    cached = ttl_lookup(key, DISCOVER_TTL_SECONDS)
+    cached = discover_cache.get(key)
     if cached is not TTL_MISS:
         return cached
     v = hf_repo_size(hf_repo_cache_dir(home, repo_id), head_commit)
-    ttl_store(key, v)
+    discover_cache.set(key, v, DISCOVER_TTL_SECONDS)
     return v
 
 
 def discover_dir_size(path: str) -> int:
     """TTL-cached dir size for the poll hot path."""
     key = ("dir", path)
-    cached = ttl_lookup(key, DISCOVER_TTL_SECONDS)
+    cached = discover_cache.get(key)
     if cached is not TTL_MISS:
         return cached
     v = dir_size(path)
-    ttl_store(key, v)
+    discover_cache.set(key, v, DISCOVER_TTL_SECONDS)
     return v
 
 
@@ -668,6 +621,20 @@ def discover_listing(cold_root: str, hot_root: str) -> list[tuple[str, bool, boo
     outer list is the one aliasing-capable shape, see
     sizes.discover_cache).
 
+    Degradation policy (Tests #7 observation, fixed this round): a
+    cold_root that IS a directory but raises OSError on os.listdir
+    (unreadable) answers the SAME empty listing — refused, not crashed,
+    the policy its sibling enumerator
+    sources.huggingface.hf_repo_dirs_on_disk has held since R10-H1
+    ("[] when the hub dir is missing or os.listdir raises OSError").
+    Pre-fix the listdir below was unguarded while every consumer of
+    this listing is the 5-15 s poll path: one unreadable hub root made
+    GET /api/models answer 500 instead of the discovered section simply
+    coming up empty (pinned by tests/unit/test_refused_not_crashed.
+    test_unreadable_cold_hub_root_degrades_to_empty_listing). Like the
+    missing-root answer, the degraded [] rides the TTL — a root that
+    becomes readable again heals within DISCOVER_LIST_TTL_SECONDS.
+
     Round-13 (Perf F-2): pre-round-13 this returned bare names and
     discover_untracked() re-ran a live os.path.isdir() stat per
     untracked entry on EVERY 5-15 s poll — the last uncached per-poll
@@ -677,16 +644,23 @@ def discover_listing(cold_root: str, hot_root: str) -> list[tuple[str, bool, boo
     ever delays a discovered model's hot-badge by the window — the
     same staleness the listing itself already has)."""
     key = ("discover-listing", cold_root)
-    cached = ttl_lookup(key, DISCOVER_LIST_TTL_SECONDS)
+    cached = discover_cache.get(key)
     if cached is not TTL_MISS:
         return list(cached)
     entries: list[tuple[str, bool, bool]] = []
     if os.path.isdir(cold_root):
-        for name in sorted(os.listdir(cold_root)):
+        try:
+            names = sorted(os.listdir(cold_root))
+        except OSError:
+            # The degradation policy from the docstring: an unreadable
+            # root answers like the missing one (pre-fix this raised
+            # through discover_untracked into the route — a 500).
+            names = []
+        for name in names:
             entries.append((name,
                             os.path.isdir(os.path.join(cold_root, name)),
                             os.path.isdir(os.path.join(hot_root, name))))
-    ttl_store(key, entries)
+    discover_cache.set(key, entries, DISCOVER_LIST_TTL_SECONDS)
     return entries
 
 
@@ -711,17 +685,19 @@ def discover_head_commit(repo_id: str) -> str | None:
     download finishing).
 
     Round-13 (H-2): the miss answer is a cached None itself now — the
-    value selects its own short TTL (pre-round-13 the _HEAD_MISS
-    sentinel played that role because ttl_lookup() could not return a
-    raw None without it reading as "no entry")."""
+    answer selects its own short TTL (pre-round-13 the _HEAD_MISS
+    sentinel played that role because the hand-rolled lookup could not
+    return a raw None without it reading as "no entry"). Arch #6
+    (themed review) moved that choice from the READ to the WRITE, where
+    the answer is already in hand: the window is declared when the entry
+    is stored instead of re-derived from the stored value on every read.
+    Same window for the same answer."""
     key = ("hf-head", repo_id)
-    with discover_cache_lock:
-        ent = discover_cache.get(key)
-    if ent is not None:
-        ttl = (HEAD_MISS_TTL_SECONDS if ent[1] is None
-               else DISCOVER_TTL_SECONDS)
-        if time.time() - ent[0] < ttl:
-            return ent[1]
+    cached = discover_cache.get(key)
+    if cached is not TTL_MISS:
+        return cached
     v = hf_head_commit(repo_id)
-    ttl_store(key, v)
+    discover_cache.set(key, v,
+                       HEAD_MISS_TTL_SECONDS if v is None
+                       else DISCOVER_TTL_SECONDS)
     return v

@@ -30,7 +30,7 @@ def test_concurrent_add_same_model_is_202_not_503(client, monkeypatch):
     to 'error') — the concurrent request's job will run the download."""
     mid = "org--f3"
 
-    def refused_submit(key, fn, *args):
+    def refused_submit(key, fn, *args, **kwargs):
         return False   # runner.submit(): "a job with the same key is already running"
 
     monkeypatch.setattr(server.runner, "submit", refused_submit)
@@ -56,7 +56,7 @@ def test_closed_runner_still_503_when_nothing_in_flight(client, monkeypatch):
     branch runs (record settled to error, 'job queue closed')."""
     mid = "org--f3c"
 
-    def refused_submit(key, fn, *args):
+    def refused_submit(key, fn, *args, **kwargs):
         return False
 
     monkeypatch.setattr(server.runner, "submit", refused_submit)

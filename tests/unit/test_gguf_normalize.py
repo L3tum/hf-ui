@@ -9,12 +9,15 @@ real files at a destination never clobbered, idempotent re-runs. Plus
 the Perf MEDIUM-2 (themed project-wide review) performance pin:
 exactly ONE os.walk per model dir during a normalize run.
 """
+import fnmatch
 import logging
 import os
+import re
+from itertools import product
 
 import pytest
 
-from hf_ui import config
+from hf_ui import config, gguf
 from hf_ui.gguf import LINK_SPECS, _find_first_match, normalize_gguf_folders
 
 
@@ -28,6 +31,9 @@ def gguf_root(tmp_path, monkeypatch):
 
 
 def _link_spec(name):
+    """The (link_name, primary_patterns, fallback_patterns) entry for
+    `name`; KeyError if the link table no longer defines it (a rename
+    must break these pins, not silently test nothing)."""
     return next(s for s in LINK_SPECS if s[0] == name)
 
 
@@ -194,6 +200,8 @@ def test_single_walk_per_model_dir(gguf_root, monkeypatch, caplog):
     walked: list[str] = []
 
     def counting_walk(top, *args, **kwargs):
+        """os.walk passthrough that records each walked dir, so the
+        walk-count assertion below measures this run only."""
         walked.append(top)
         return real_walk(top, *args, **kwargs)
 
@@ -223,3 +231,156 @@ def test_single_walk_per_model_dir(gguf_root, monkeypatch, caplog):
     # Exactly ONE walk per model dir — the fallback consultation adds
     # no second walk (the old code took 7 walks over this root).
     assert sorted(walked) == sorted([str(d1), str(d2)])
+
+
+# ---------------------------------------------------------------------------
+# Lint N1 (round-14 lint review): the path-pattern arm of the matcher is
+# built with glob.translate() (public since 3.13) instead of the retired
+# hand-rolled glob->regex builder. The table below is the equivalence
+# proof, so the swap could be written FIRST: every (pattern, name) pair
+# is judged by the RETIRED translation (_legacy_decision, kept verbatim
+# here as the oracle) and by the live code path (_live_decision), and the
+# verdicts must agree — except for the pairs enumerated in
+# KNOWN_DIVERGENCES, which are pinned with their exact (old, new) verdict
+# so a future change to either arm fails here instead of silently
+# changing which GGUF file model.gguf/mmproj.gguf/draft.gguf point at.
+#
+# Pattern coverage (53): every LINK_SPECS pattern; bare patterns (no '/',
+# so the basename arm applies) and path patterns (anchored, matched
+# against the path relative to the model dir); '*', '?', '[...]',
+# unterminated '[', '**' as final segment / non-final segment / repeated
+# segment, '**' inside a segment ('a**b', 'MTP/**x'); leading '/'; empty
+# pattern; dot-prefixed segments; case variants ('*.GGUF', 'A/B/C');
+# regex-active literals that must stay literal ('+', '{', '\\', ']').
+# Name coverage (63): basenames, nested paths, empty segments ('//',
+# leading '/'), trailing '/', dot-files, '?'/ '[' in names, names ending
+# in '\n' (the anchor case) and the empty name.
+
+MATCH_PATTERNS = (
+    # --- bare patterns (no '/'): basename arm, fnmatch, case-insensitive -
+    "*", "?", "", "*.gguf", "*.GGUF", "x.gguf", "**", ".hidden.gguf",
+    "*Q*_*.gguf", "*NVFP4.gguf", "*UD-Q*.gguf", "*Embedding*.gguf",
+    "*mmproj-*.gguf", "*MMProj-*.gguf", "*MTP*.gguf",
+    "a?b.gguf", "[a-b]x.gguf", "*[0-9].gguf", "[]a]x", "weird[.gguf",
+    "UPPER.Q8_0.GGUF",
+    # --- path patterns (contain '/'): anchored arm -
+    "MTP/*.gguf", "MTP/**/*.gguf", "MTP/**/x", "MTP/**/**/x", "**/**/x",
+    "MTP/**x", "a**b/x", "a/**", "**/**", "**/*.gguf", "**/x", "*/x",
+    "*/*.gguf", "MTP/*", "*.*", "/abs/*.gguf", "dots/.hidden",
+    ".hid/*.gguf", "sub/dir/f.gguf", "MTP/sub/mtp.gguf", "A/B/C",
+    "a?b/x.gguf", "a/b?c/x", "?/x", "a[/]b/x", "[/]x", "weird[/x",
+    "MTP/[m]*.gguf", "a+x/y", "{a,b}/*.gguf", "x*/y*",
+)
+
+MATCH_NAMES = (
+    "", "x.gguf", "X.GGUF", "0.gguf", "a-Q8_0.gguf", "QWEN-Q8_0.GGUF",
+    "Qwen3-Embedding-0.6B.gguf", "mmproj-F16.gguf", "MMProj-Q8.gguf",
+    ".hidden.gguf", "a?b.gguf", "axb.gguf", "[ab].gguf", "a.gguf",
+    "b.gguf", "weird[.gguf", "x.gguf\n", "a\\b", "x/", "/", "//", "a/",
+    "/x", "a//b", "sub/x.gguf", "sub/deep/dir/f.gguf",
+    "sub/dir/f.gguf\n", "dots/.hidden", "dots/x", "abs/x.gguf",
+    "/abs/x.gguf", "UPPER/Q8.GGUF", "upper/q8.gguf", "a+x/y", "a+b/x",
+    "{a,b}/z.gguf", "A/B/C", "a?b/x", "axb/x", "[ab]/x", "a/x", "a/b",
+    "MTP", "MTP/x", "MTP/x/", "MTP//x", "MTP/a//x", "MTP/x\n",
+    "MTP/mtp-q8.gguf", "MTP/mtp-q8.gguf\n", "MTP/mtp.gguf", "MTP/x.gguf",
+    "MTP/.hidden.gguf", "MTP/[m]tp.gguf", "MTP/amtpp.gguf", "MTP/sub/x",
+    "MTP/a/x", "MTP/sub/deep/x", "mtp/x.gguf", "MTPx/x", "y/y.gguf",
+)
+
+# The one thing glob.translate() cannot reproduce: it anchors with \Z,
+# the retired builder anchored with '$' (which also matches immediately
+# before a trailing newline). This is an anchor difference in the NAME,
+# not a construct in the PATTERN, so no hand-rolled arm can absorb it.
+# Accepted: candidates come from os.walk over $MODEL_ROOT/gguf and the
+# app never creates a name ending in a newline.
+KNOWN_DIVERGENCES = {
+    ("MTP/*.gguf", "MTP/mtp-q8.gguf\n"): (True, False),
+    ("sub/dir/f.gguf", "sub/dir/f.gguf\n"): (True, False),
+    ("MTP/**x", "MTP/x\n"): (True, False),
+}
+
+
+def _legacy_decision(pattern: str, rel: str) -> bool:
+    """Match verdict under the RETIRED matcher (pre-Lint-N1 gguf.py),
+    kept verbatim as the equivalence oracle: a bare pattern is fnmatch'd
+    against the lowercased basename; a '/'-pattern is translated by the
+    hand-rolled builder (only '*' is magic, a '**' segment becomes
+    '.*') and matched against the lowercased relative path."""
+    pat = pattern.lower()
+    if "/" not in pat:
+        return fnmatch.fnmatchcase(os.path.basename(rel).lower(), pat)
+    regex = ""
+    segments = pat.split("/")
+    for i, seg in enumerate(segments):
+        if seg == "**":
+            regex += ".*"
+        else:
+            regex += re.escape(seg).replace(r"\*", "[^/]*")
+        if i < len(segments) - 1:
+            regex += "/"
+    return re.compile("^" + regex + "$", re.DOTALL).match(rel.lower()) \
+        is not None
+
+
+def _live_decision(pattern: str, rel: str) -> bool:
+    """Match verdict under the CURRENT matcher, through the real code
+    path (_compile_pattern + _match_candidates over a one-candidate
+    list) — so the table pins shipping behaviour rather than a copy of
+    it, and it keeps pinning the dispatch too (bare/None-regex arm vs
+    the compiled path arm)."""
+    rx = gguf._compile_pattern(pattern)
+    entries = [(rel, os.path.basename(rel))]
+    return gguf._match_candidates(entries, ((rx, pattern),)) == rel
+
+
+def test_matcher_corpus_is_big_enough():
+    """The equivalence pins are only worth something with real coverage:
+    >=25 patterns (the review's floor) including every pattern LINK_SPECS
+    actually ships, and no stale entry in KNOWN_DIVERGENCES."""
+    assert len(MATCH_PATTERNS) >= 25
+    assert len(set(MATCH_PATTERNS)) == len(MATCH_PATTERNS)
+    for spec in LINK_SPECS:
+        for group in spec[1:]:
+            assert set(group) <= set(MATCH_PATTERNS), \
+                f"LINK_SPECS pattern missing from the table: {group}"
+    all_pairs = set(product(MATCH_PATTERNS, MATCH_NAMES))
+    stale = set(KNOWN_DIVERGENCES) - all_pairs
+    assert not stale, f"pinned divergence outside the corpus: {stale}"
+
+
+@pytest.mark.parametrize("pattern", MATCH_PATTERNS)
+def test_glob_matcher_matches_the_retired_translator(pattern):
+    """Table-driven equivalence (Lint N1): for `pattern`, the live
+    matcher and the retired hand-rolled translator return the SAME
+    verdict for every name in the corpus, except where a
+    KNOWN_DIVERGENCES pin documents the difference."""
+    disagree = []
+    for name in MATCH_NAMES:
+        old = _legacy_decision(pattern, name)
+        new = _live_decision(pattern, name)
+        want = KNOWN_DIVERGENCES.get((pattern, name))
+        if want is not None:
+            # Pinned pairs carry their two verdicts, which differ, so
+            # this also proves each pin is a LIVE divergence (a pair
+            # that stops diverging fails here instead of hiding a
+            # future regression).
+            assert (old, new) == want, \
+                f"{pattern!r} vs {name!r}: pinned {want}, got {(old, new)}"
+        elif old != new:
+            disagree.append((name, old, new))
+    assert not disagree, \
+        f"{pattern!r} changed verdicts: {disagree}"
+
+
+def test_bare_patterns_match_basenames_at_any_depth():
+    """The bare/path split survives the swap (the review's CRITICAL
+    note): a bare pattern matches the BASENAME at any depth, so it finds
+    a draft asset anywhere in the model dir, while a path pattern stays
+    anchored there and its single '*' never reaches across a segment."""
+    for name in ("x.gguf", "sub/x.gguf", "a/b/c/x.gguf"):
+        assert _live_decision("x.gguf", name), name
+    assert _live_decision("*MTP*.gguf", "deep/er/MTP-Q8.gguf")
+    assert not _live_decision("MTP/*.gguf", "MTP/sub/x.gguf")
+    assert _live_decision("MTP/**/*.gguf", "MTP/sub/x.gguf")
+    assert not _live_decision("MTP/**/*.gguf", "MTP/x.gguf"), \
+        "a '**' segment keeps this app's 'one or more dirs' meaning"

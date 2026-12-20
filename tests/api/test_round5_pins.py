@@ -197,7 +197,12 @@ def test_add_model_remote_lookup_error_maps_to_400(client, monkeypatch):
 
     r = client.post("/api/models",
                     json={"source": "civitai.com", "name": "Some Model"})
-    assert r.status_code == 400, r.text
+    # Arch #7 completion (themed review): re-pinned DELIBERATELY from 400
+    # to 502. This pin asserted 400 for a simulated network failure, which
+    # is exactly the misclassification the review flagged — a client cannot
+    # retry an outage it was told was its own bad input. The message stays
+    # verbatim (only the status moved).
+    assert r.status_code == 502, r.text
     assert r.json()["error"].startswith("remote lookup failed")
     assert "simulated network failure" in r.json()["error"]
 

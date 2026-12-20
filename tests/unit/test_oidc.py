@@ -151,14 +151,32 @@ def _clean_oidc_state():
     """hf_ui.oidc's module-level caches/state store are process-global —
     clear them before every test so no minted state, aged cache entry,
     or cached public key leaks across tests (same reasoning as
-    conftest's _clean_ttl_cache)."""
-    with oidc._oidc_cache_lock:
-        oidc._oidc_cache.clear()
+    conftest's _clean_ttl_cache).
+
+    Arch #6 (themed review): the metadata/JWKS + public-key caches are
+    ttlcache.TtlCache instances, which take their own lock inside
+    clear() — there is no oidc-level cache lock left to hold here (the
+    single-use auth-code state store is still a dict + lock)."""
+    oidc._oidc_cache.clear()
     with oidc._state_store_lock:
         oidc._state_store.clear()
-    with oidc._public_key_cache_lock:
-        oidc._public_key_cache.clear()
+    oidc._public_key_cache.clear()
     yield
+
+
+def _age_oidc_cache(seconds: float, monkeypatch) -> None:
+    """Age hf_ui.oidc's metadata/JWKS cache by `seconds` through the
+    cache's own clock seam (Arch #6, themed review).
+
+    These tests used to monkeypatch the `time` global of the oidc
+    module, which only worked because the hand-rolled cache resolved
+    time.time through it; the cache now owns an injectable clock. (The
+    single-use auth-code state store is still a dict + lock reading
+    time.time, so the state-store TTL tests keep the old patch — they
+    are not testing the cache.)"""
+    real = time.time
+    monkeypatch.setattr(oidc._oidc_cache, "clock",
+                        lambda: real() + seconds)
 
 
 def _set_oidc_env(monkeypatch, *, issuer=ISSUER, client_id=CLIENT_ID,
@@ -273,9 +291,7 @@ class TestMetadataJwks:
 
     def test_metadata_ttl_expiry_refetches(self, net, monkeypatch):
         load_oidc_metadata(ISSUER)
-        real = time.time
-        monkeypatch.setattr(oidc.time, "time",
-                           lambda: real() + oidc.METADATA_TTL_SECONDS + 1)
+        _age_oidc_cache(oidc.METADATA_TTL_SECONDS + 1, monkeypatch)
         load_oidc_metadata(ISSUER)
         assert len(net["get"]) == 2
 
@@ -324,9 +340,7 @@ class TestMetadataJwks:
 
     def test_jwks_ttl_expiry(self, net, monkeypatch):
         fetch_jwks(JWKS_URI)
-        real = time.time
-        monkeypatch.setattr(oidc.time, "time",
-                           lambda: real() + oidc.JWKS_TTL_SECONDS + 1)
+        _age_oidc_cache(oidc.JWKS_TTL_SECONDS + 1, monkeypatch)
         fetch_jwks(JWKS_URI)
         assert net["get"].count(JWKS_URI) == 2
 
@@ -512,8 +526,7 @@ class TestPublicKeyCache:
         monkeypatch.setattr(oidc.requests, "get", fake_get)
         # Drop the metadata/JWKS TTL cache so fetch_jwks re-serves the
         # rotated document instead of the 15-min-cached one.
-        with oidc._oidc_cache_lock:
-            oidc._oidc_cache.clear()
+        oidc._oidc_cache.clear()
         token2 = _make_token(other_rsa_key)
         claims = verify_id_token(token2, client_id=CLIENT_ID, issuer=ISSUER)
         assert claims["sub"] == "user-1"   # the NEW key verified it
@@ -1125,7 +1138,7 @@ class TestGateBackstop:
                  "client": None}
         return Request(scope)
 
-    def test_raw_verify_exception_returns_false(self, monkeypatch):
+    def test_raw_verify_exception_returns_none(self, monkeypatch):
         _set_oidc_env(monkeypatch)
         monkeypatch.setattr(config, "HF_UI_USERNAME", "tom")
         monkeypatch.setattr(config, "HF_UI_PASSWORD", "s3cret")
@@ -1133,8 +1146,11 @@ class TestGateBackstop:
         def boom(*args, **kwargs):
             raise RuntimeError("raw verification failure")
         monkeypatch.setattr(auth, "verify_id_token", boom)
+        # is_authenticated now returns the actor identity (str) or None
+        # (the audit "who" contract) — a raw verification exception
+        # fails CLOSED to None, never to an accepted identity.
         assert auth.is_authenticated(
-            self._request_with_cookie_and_basic()) is False
+            self._request_with_cookie_and_basic()) is None
 
     def test_oidcerror_still_falls_through_to_basic_hatch(
             self, monkeypatch):
@@ -1148,8 +1164,12 @@ class TestGateBackstop:
         def expected_failure(*args, **kwargs):
             raise OIDCError("invalid id_token")
         monkeypatch.setattr(auth, "verify_id_token", expected_failure)
+        # The EXPECTED failure class (OIDCError) keeps the existing
+        # escape-hatch fall-through (pinned behavior: bad cookie +
+        # good Basic header -> authenticated AS the Basic username —
+        # is_authenticated returns the actor identity, not a bool).
         assert auth.is_authenticated(
-            self._request_with_cookie_and_basic()) is True
+            self._request_with_cookie_and_basic()) == "tom"
 
     def test_middleware_401_not_500_on_raw_verify_exception(
             self, monkeypatch):
@@ -1190,9 +1210,7 @@ class TestNegativeCache:
         assert calls["get"] == 1                  # NO second fetch
 
         # After the 15 s negative TTL expires the fetch happens again.
-        real = time.time
-        monkeypatch.setattr(oidc.time, "time",
-                           lambda: real() + oidc.NEGATIVE_TTL_SECONDS + 1)
+        _age_oidc_cache(oidc.NEGATIVE_TTL_SECONDS + 1, monkeypatch)
         with pytest.raises(OIDCError):
             load_oidc_metadata(ISSUER)            # TTL expired -> refetch
         assert calls["get"] == 2

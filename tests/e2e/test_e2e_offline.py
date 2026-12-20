@@ -76,22 +76,6 @@ def _wait_status(mid, want=("done", "error"), timeout=10):
                          f"last state: {state_mod.store().get(mid)}")
 
 
-def _wait_job_started(mid, timeout=10):
-    """Wait until the queued update job flipped the record off its
-    pre-job status ('done' -> 'updating'). Without this, _wait_status()
-    can return the STALE pre-job 'done' before the worker thread even
-    starts (the route returns 202 the moment the job is submitted,
-    not when it runs)."""
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        rec = state_mod.store().get(mid)
-        if rec and rec["status"] in ("updating", "error"):
-            return
-        time.sleep(0.02)
-    raise AssertionError(f"{mid}: update job never started; "
-                         f"last state: {state_mod.store().get(mid)}")
-
-
 def _wait_runner_settled(mid, timeout=10):
     """Race guard before RE-USING mid as a submit key (CI failure
     2026-12-06): both the download and the make-hot job are submitted
@@ -305,8 +289,34 @@ def test_update_of_hot_model_resyncs_hot_copy(client, monkeypatch):
     # UPDATE (re-download cold + re-sync hot) ---------------------------
     r = client.post(f"/api/models/{mid}/update")
     assert r.status_code == 202, r.text
-    _wait_job_started(mid)
-    rec = _wait_status(mid)
+
+    # Effect-based wait (review Tests HIGH-1 / CRITICAL fix): the
+    # record STARTS at status="done" (its own make-hot settle), so
+    # polling for the TRANSIENT "updating" the job writes at start
+    # can be raced past — on the fake remote the whole job
+    # (download + resync + settle) completes in ~3 ms, inside one
+    # 20 ms poll interval, and the transient status is never
+    # observed (the guaranteed 10 s timeout on fast machines). Wait
+    # on the job's OWN observable effect instead — the established
+    # idiom from tests/api/test_redownload.py et al.: hot refs/main
+    # tracking V2_SHA can only be written by THIS job's final
+    # resync step (pre-job value = SHA), so a stale pre-job "done"
+    # can never pair with the effect; a failed settle ("error")
+    # surfaces immediately and the next assert fails fast with the
+    # real message.
+    hot = os.path.join(config.HF_HOME_HOT, "hub", "models--org--e2e")
+    hot_refs = os.path.join(hot, "refs", "main")
+    deadline = time.time() + 10
+    while time.time() < deadline:
+        rec = state_mod.store().get(mid)
+        refs_now = None
+        if os.path.isfile(hot_refs):
+            with open(hot_refs, encoding="utf-8") as f:
+                refs_now = f.read().strip()
+        if rec and rec["status"] in ("done", "error") and refs_now == V2_SHA:
+            break
+        time.sleep(0.02)
+    rec = state_mod.store().get(mid)
     assert rec["status"] == "done", f"update failed: {rec.get('message')}"
 
     # The record bookkeeping --------------------------------------------
@@ -318,14 +328,13 @@ def test_update_of_hot_model_resyncs_hot_copy(client, monkeypatch):
         "hot size must be re-measured against the NEW hot copy"
 
     # The HOT snapshot dir serves v2, not v1 -----------------------------
-    hot = os.path.join(config.HF_HOME_HOT, "hub", "models--org--e2e")
     v2_path = os.path.join(hot, "snapshots", V2_SHA, "model.bin")
     assert os.path.isfile(v2_path), \
         "hot cache must contain the NEW version's snapshot dir"
     with open(v2_path, "rb") as f:
         assert f.read() == V2_CONTENT, \
             "hot copy must serve v2 bytes, not the old v1 bytes"
-    with open(os.path.join(hot, "refs", "main")) as f:
+    with open(hot_refs) as f:
         assert f.read().strip() == V2_SHA, \
             "hot refs/main must track the new head"
 
@@ -355,8 +364,21 @@ def test_update_hot_resync_failure_keeps_hot_and_settles_error(client,
 
     r = client.post(f"/api/models/{mid}/update")
     assert r.status_code == 202, r.text
-    _wait_job_started(mid)
-    rec = _wait_status(mid)
+
+    # Effect-based wait (review Tests HIGH-1 / CRITICAL fix): the
+    # expected outcome IS the record's own terminal state —
+    # status="error" can only be written by THIS job (pre-job status
+    # = "done", the make-hot settle; the route refuses a second
+    # update while one is busy), so waiting on it directly cannot
+    # race the ~3 ms fake-remote settle that the old transient-
+    # "updating" poll timed out on.
+    deadline = time.time() + 10
+    while time.time() < deadline:
+        rec = state_mod.store().get(mid)
+        if rec and rec["status"] == "error":
+            break
+        time.sleep(0.02)
+    rec = state_mod.store().get(mid)
 
     # Settled to error, hot kept True, message cites the resync failure -
     assert rec["status"] == "error", \
@@ -1008,7 +1030,7 @@ def test_delete_already_hot_self_serving_record_removes_dir(client):
     hot-side destination. No separate artifact exists to survive:
     hot_local_dir_copy() returns None for already-hot values, so
     start_delete's source-dir rmtree is the only removal and
-    _remove_hot_local_dir_artifact no-ops."""
+    remove_hot_local_dir_artifact no-ops."""
     ld = os.path.join(config.HOT_MODEL_ROOT, "self-del")
     os.makedirs(ld, exist_ok=True)
     with open(os.path.join(ld, "model.safetensors"), "wb") as f:

@@ -92,27 +92,87 @@
   button.danger { color: #ffb4ae; }
   button.danger:hover:not(:disabled) { background: #3a1d1c; border-color: #6e2a26; }
   button.small { padding: 4px 9px; font-size: 12px; }
+  /* Row-action hierarchy (UI/UX pass): secondary per-row actions
+     (verify / check / Note / Remove) are toned down — transparent
+     background, muted text, materializing on hover. Primary actions
+     (Update, Delete) keep their prominent styles. */
+  button.small.secondary { background: transparent; border-color: transparent; color: var(--muted); }
+  button.small.secondary:hover:not(:disabled) { background: #1b2433; border-color: var(--border); color: var(--text); }
 
   /* filter row */
   .filter-row { display: flex; gap: 8px; margin-bottom: 12px; }
   .filter-row button.active { background: var(--accent-dim); border-color: var(--accent-dim); color: #ffe6b3; }
 
-  /* Logs tab: monospace mirror of the server's log buffer */
-  #logs-toggle.active { background: var(--accent-dim); border-color: var(--accent-dim); color: #ffe6b3; }
-  #logs-out {
+  /* Status-filter chips + attention counts (UI/UX pass): per-status
+     counts over the full library; each chip toggles the status
+     filter. The error and updates-available chips carry a PERMANENT
+     accent so attention items are visible at a glance; the trailing
+     "N of M models" count line makes filtering visible on large
+     lists. */
+  .status-chips { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-bottom: 12px; }
+  .status-chip {
+    background: var(--panel2); border: 1px solid var(--border); color: var(--muted);
+    border-radius: 99px; padding: 2px 9px; font-size: 11px; cursor: pointer; font-family: inherit;
+  }
+  .status-chip:hover { border-color: #33405a; color: var(--text); }
+  .status-chip .chip-n { font-family: var(--mono); margin-left: 4px; }
+  .status-chip.active { background: var(--accent-dim); border-color: var(--accent-dim); color: #ffe6b3; }
+  .status-chip.attention { color: #ffb4ae; border-color: #6e2a26; }
+  .status-chip.attention.active { background: #3a1d1c; border-color: #6e2a26; color: #ffb4ae; }
+  .status-chip.updates { color: #ffab4a; border-color: #7a5218; }
+  .status-chip.updates.active { background: #33230a; border-color: #7a5218; color: #ffab4a; }
+  .model-count { font-family: var(--mono); font-size: 11px; color: var(--muted); margin-left: auto; }
+
+  /* Three-tab bar (UI/UX pass): Models / Logs / Activity as an
+     explicit segmented control (one active at a time — Models is the
+     base view, Logs and Activity open the toggle panels below it).
+     Replaces the old #logs-toggle.active / #activity-toggle.active
+     pair. */
+  .tab-group { display: inline-flex; border: 1px solid var(--border); border-radius: 6px; overflow: hidden; }
+  .tab-btn {
+    background: transparent; border: none; border-radius: 0;
+    color: var(--muted); font-size: 12px; padding: 4px 12px; cursor: pointer;
+    font-family: inherit;
+  }
+  .tab-btn + .tab-btn { border-left: 1px solid var(--border); }
+  .tab-btn:hover { background: #1b2433; color: var(--text); }
+  .tab-btn.active { background: var(--accent-dim); color: #ffe6b3; }
+  #logs-out, #activity-out {
     background: var(--panel2); border: 1px solid var(--border); border-radius: 6px;
     padding: 10px 12px; margin: 0; max-height: 320px; overflow: auto;
     font-family: var(--mono); font-size: 12px; line-height: 1.45;
     white-space: pre-wrap; word-break: break-word; color: var(--text);
   }
 
-  /* table */
-  table { width: 100%; border-collapse: collapse; }
-  th {
-    text-align: left; font-size: 11px; text-transform: uppercase; letter-spacing: 1px;
-    color: var(--muted); padding: 6px 8px; border-bottom: 1px solid var(--border);
+  /* table
+     UI/UX pass: the models table sits inside its own scroll container
+     (.table-wrap) — wide content scrolls HORIZONTALLY inside the
+     panel instead of blowing out the page layout, and a long list
+     scrolls vertically inside the same region, which is what lets the
+     sticky thead pin to the region's top (a sticky cell sticks to its
+     nearest scroll container, so an overflow wrapper is required for
+     it to engage at all). Density/typography pass: data cells 13px
+     (matching buttons/inputs), sub-lines 11px, uniform 10px cell
+     padding. */
+  .table-wrap {
+    overflow: auto; max-height: calc(100vh - 170px);
+    border: 1px solid var(--border); border-radius: 6px;
   }
-  td { padding: 9px 8px; border-bottom: 1px solid #1a2231; vertical-align: top; }
+  table.models { width: 100%; border-collapse: collapse; min-width: 920px; }
+  th {
+    position: sticky; top: 0; z-index: 1;
+    background: var(--panel);
+    text-align: left; font-size: 11px; text-transform: uppercase; letter-spacing: 1px;
+    color: var(--muted); padding: 7px 10px; white-space: nowrap;
+    /* box-shadow instead of border-bottom: with border-collapse the
+       sticky cell's bottom border does not reliably paint while the
+       scroll container scrolls. */
+    box-shadow: inset 0 -1px 0 var(--border);
+  }
+  th.sortable { cursor: pointer; user-select: none; }
+  th.sortable:hover { color: var(--text); }
+  th .sort-ind { color: var(--accent); margin-left: 4px; }
+  td { padding: 8px 10px; border-bottom: 1px solid #1a2231; vertical-align: top; font-size: 13px; line-height: 1.4; }
   tr:last-child td { border-bottom: none; }
   tr.empty td { color: var(--muted); text-align: center; padding: 22px; }
   .name-cell .nm { font-weight: 600; }
@@ -137,10 +197,20 @@
   .badge.hot { color: #ffd08a; background: #33270e; border-color: #6b521c; }
   .badge.st-done { color: var(--ok); background: #102815; border-color: #265433; }
   .badge.st-downloading, .badge.st-updating { color: var(--blue); background: #10203a; border-color: #24467a; }
-  .badge.st-making_hot { color: #ffd08a; background: #33270e; border-color: #6b521c; }
+  /* UI/UX pass (amber de-ambiguation): making_hot is an IN-FLIGHT JOB
+     STATUS -> the busy-blue family (with downloading/updating), no
+     longer sharing the gold pill with the HOT badge + "new version".
+     The three former-identical gold pills were indistinguishable at a
+     glance (they encode three unrelated facts). */
+  .badge.st-making_hot { color: var(--blue); background: #10203a; border-color: #24467a; }
   .badge.st-error { color: var(--err); background: #331313; border-color: #6e2a26; }
   .badge.st-pending, .badge.st-deleting { color: var(--muted); }
-  .badge.upd-new { color: #ffd08a; background: #33270e; border-color: #6b521c; }
+  /* UI/UX pass (amber de-ambiguation): "new version" gets its own
+     attention treatment — brighter orange + SQUARE corners (vs the
+     pill shape), distinct from the HOT gold pill and the blue
+     in-flight statuses. The HOT badge keeps the gold pill: it is
+     semantically "hot". */
+  .badge.upd-new { color: #ffab4a; background: #33230a; border-color: #7a5218; border-radius: 4px; }
   .badge.upd-ok { color: var(--ok); background: #102815; border-color: #265433; }
   .msg { display: block; font-size: 11px; color: var(--muted); margin-top: 3px; max-width: 320px; word-break: break-word; }
   .sz { font-family: var(--mono); font-size: 13px; white-space: nowrap; }
@@ -221,7 +291,14 @@
   <h1>hf<span class="dot">-</span>ui</h1>
   <span class="sub">model download manager &mdash; Hugging Face + Civitai</span>
   <span class="spacer"></span>
-  <button class="small" id="logs-toggle" title="Show/hide the server log">Logs</button>
+  <!-- Three-tab bar (UI/UX pass): Models = the base view (add form +
+       models table + discovery panel), Logs = the server-log mirror,
+       Activity = the persistent audit log. One active at a time. -->
+  <div class="tab-group">
+    <button class="tab-btn active" id="models-toggle">Models</button>
+    <button class="tab-btn" id="logs-toggle" title="Show/hide the server log">Logs</button>
+    <button class="tab-btn" id="activity-toggle" title="Show/hide the persistent activity log (task/audit history — survives restarts)">Activity</button>
+  </div>
   <span id="auth-area"></span>
 </header>
 
@@ -263,15 +340,25 @@
       <button class="small" id="check-all-btn">Check all for updates</button>
       <button class="small" id="normalize-gguf-btn" title="Create model.gguf / mmproj.gguf / draft.gguf symlinks in every folder under $MODEL_ROOT/gguf">Normalize GGUF links</button>
     </div>
-    <table>
-      <thead>
-        <tr>
-          <th>Name</th><th>Status</th><th>Size</th><th>Downloaded</th>
-          <th>Published</th><th>Update</th><th>Hot</th><th></th>
-        </tr>
-      </thead>
-      <tbody id="rows"><tr class="empty"><td colspan="8">loading...</td></tr></tbody>
-    </table>
+    <!-- Status-filter chips + attention counts + the "N of M models"
+         count line (UI/UX pass) — rendered by render() from
+         statusCounts() over the FULL library. -->
+    <div class="status-chips" id="status-chips"></div>
+    <div class="table-wrap">
+      <table class="models">
+        <thead>
+          <tr>
+            <th class="sortable" data-sort="name" title="Sort by name">Name<span class="sort-ind"></span></th>
+            <th class="sortable" data-sort="status" title="Sort by status">Status<span class="sort-ind"></span></th>
+            <th class="sortable" data-sort="size" title="Sort by size">Size<span class="sort-ind"></span></th>
+            <th class="sortable" data-sort="downloaded" title="Sort by download date">Downloaded<span class="sort-ind"></span></th>
+            <th class="sortable" data-sort="published" title="Sort by publish date">Published<span class="sort-ind"></span></th>
+            <th>Update</th><th>Hot</th><th></th>
+          </tr>
+        </thead>
+        <tbody id="rows"><tr class="empty"><td colspan="8">loading...</td></tr></tbody>
+      </table>
+    </div>
   </div>
 
   <div class="panel">
@@ -293,6 +380,20 @@
       <button class="small" id="logs-clear" title="Clear the view (the server buffer keeps filling)">Clear view</button>
     </div>
     <pre id="logs-out"></pre>
+  </div>
+
+  <!-- Activity tab: the persistent task/audit log (hf_ui.audit) via
+       GET /api/audit — the durable JSONL next to state.json.
+       Unlike the Server-log panel above, entries SURVIVE RESTARTS;
+       same seq-cursor polling protocol (the cursor re-syncs from
+       zero if the server rotated its log generation in between). -->
+  <div class="panel" id="activity-panel" hidden>
+    <div class="disc-head">
+      <h2>Activity (persistent)</h2>
+      <span style="flex:1"></span>
+      <button class="small" id="activity-clear" title="Clear the view (the server file keeps filling)">Clear view</button>
+    </div>
+    <pre id="activity-out"></pre>
   </div>
 
 </main>
@@ -347,6 +448,15 @@ let lastData = { models: [], discovered: [] };
 let lastRenderKey = null;
 let filter = "all";
 let searchQuery = "";   // #model-search value (lowercased at the source)
+// UI/UX pass: sortable-header state (sortKey null = the server's
+// record order, until the user clicks a header), the status-chip
+// filter, and the set of records with an in-flight single-model
+// update check (the row-level "checking…" indicator). All UI state —
+// never persisted.
+let sortKey = null;
+let sortDir = 1;
+let statusFilter = null;
+const checkingIds = new Set();
 let candPayload = null;   // {source, include, local_dir} from the add form
 let candListData = [];    // candidate objects from the 409 response
 let candChoice = null;
@@ -425,20 +535,45 @@ function noteHtml(m) {
 // from global state.
 function destSelHtml(m, discovered) {
   if (m.source !== "huggingface") return "";
-  const dests = (discovered || []).filter((d) => d.dest_dir);
   const cur = m.local_dir || "";
   const opts = [`<option value=""${cur ? "" : " selected"}>assign dir…</option>`];
   if (cur) opts.push(`<option value="${esc(cur)}" selected>${esc(cur)}</option>`);
-  for (const d of dests) opts.push(`<option value="${esc(d.dest_dir)}">${esc(d.dest_dir)}</option>`);
+  // Dedupe by path (themed round-16): an assigned dir that ALSO still
+  // shows up in the discovered list (render passes the untracked list,
+  // which excludes tracked dirs by contract, but a record whose
+  // local_dir was assigned while its dir sat untracked in the cached
+  // discovery snapshot reached this line as the SAME dir twice - two
+  // identical <option>s, one selected). Skip the discovered copy; the
+  // assigned one above already carries `selected` and the posted value
+  // is the same string either way.
+  for (const d of (discovered || []).filter((x) => x.dest_dir)) {
+    if (cur && d.dest_dir === cur) continue;
+    opts.push(`<option value="${esc(d.dest_dir)}">${esc(d.dest_dir)}</option>`);
+  }
   if (cur) opts.push(`<option value="__clear__">clear assignment</option>`);
   return `<select class="dest-sel" data-dest-for="${esc(m.id)}" ${m.busy ? "disabled" : ""}
       title="destination dir under $MODEL_ROOT — updates sync into it, make-hot copies it under $HOT_MODEL_ROOT; Delete removes the dir">${opts.join("")}</select>`;
 }
-function rowHtml(m, discovered) {
+function rowHtml(m, discovered, checkingSet) {
   // `busy` comes from the API (single source of truth = BUSY_STATUSES in
   // server.py; the JS no longer mirrors that list — Ponytail N1).
   const busy = !!m.busy;
   const canAct = !busy;
+  // UI/UX pass (in-flight indicator): while the caller's
+  // check-updates request for this record is in flight, the check
+  // button renders "checking…" + disabled. The check is synchronous
+  // server-side and changes NO record field until it completes, so
+  // without this client-side marker the row shows nothing until the
+  // next poll — the indicator is driven by the REQUEST LIFECYCLE
+  // (the caller's checkingIds set, passed in as `checkingSet` so the
+  // parameter no longer shadows the script-global, per the repo's
+  // no-shadow convention), not by events, so it works identically in
+  // SSE mode and polling-fallback mode, and survives table re-renders
+  // triggered by other models' events mid-check.
+  const checking = !!(checkingSet && checkingSet.has && checkingSet.has(m.id));
+  const checkBtn = checking
+    ? `<button class="small secondary" data-action="check-one" data-id="${esc(m.id)}" disabled>checking…</button>`
+    : `<button class="small secondary" data-action="check-one" data-id="${esc(m.id)}" ${busy ? "disabled" : ""}>check</button>`;
   // local_dir models ARE make-hottable now: make-hot copies the plain
   // model dir under $HOT_MODEL_ROOT and mirrors refs/ + trees/ into the
   // hot HF home repo dir (not a snapshots/<sha>/ seed), so the button is
@@ -450,19 +585,19 @@ function rowHtml(m, discovered) {
     : (m.civitai_model_id ? `${esc(m.source)} model #${esc(m.civitai_model_id)}` : esc(m.id));
   const updateCell =
     m.update_available === true
-      ? `<span class="badge upd-new">new version</span> ${canAct ? `<button class="small" data-action="update" data-id="${esc(m.id)}">Update</button>` : ""}`
+      ? `<span class="badge upd-new">new version</span> ${canAct ? `<button class="small primary" data-action="update" data-id="${esc(m.id)}">Update</button>` : ""}`
       : m.update_available === false
         ? `<span class="badge upd-ok">up to date</span>`
         : `<span class="badge">?</span>`;
   const hotCell = m.hot
-    ? `<span class="badge hot">HOT</span> ${canAct ? `<button class="small danger" data-action="unhot" data-id="${esc(m.id)}">Remove</button>` : ""}`
+    ? `<span class="badge hot">HOT</span> ${canAct ? `<button class="small secondary" data-action="unhot" data-id="${esc(m.id)}">Remove</button>` : ""}`
     : (canMakeHot ? `<button class="small" data-action="make-hot" data-id="${esc(m.id)}">Make Hot</button>` : `<span class="badge">—</span>`);
   // size_bytes = cold/managed bytes only; the hot copy size is additive.
   const sizeTxt = m.hot && m.hot_size_bytes
     ? `${humanSize(m.size_bytes)}<span class="msg">+ ${humanSize(m.hot_size_bytes)} hot</span>`
     : humanSize(m.size_bytes);
   const verifyBtn = m.source === "huggingface" && canAct
-    ? `<button class="small" data-action="redownload" data-id="${esc(m.id)}"
+    ? `<button class="small secondary" data-action="redownload" data-id="${esc(m.id)}"
         title="re-runs the download: HEAD-checks every file, fetches only missing/changed ones, re-verifies the hot copy">verify</button>`
     : "";
   return `<tr>
@@ -476,11 +611,11 @@ function rowHtml(m, discovered) {
     <td class="dt">${fmtDate(m.publish_date)}</td>
     <td><div class="act-cell">${updateCell}
         ${verifyBtn}
-        <button class="small" data-action="check-one" data-id="${esc(m.id)}" ${busy ? "disabled" : ""}>check</button></div></td>
+        ${checkBtn}</div></td>
     <td><div class="act-cell">${hotCell}</div></td>
     <td><div class="act-cell">
         ${destSelHtml(m, discovered)}
-        <button class="small" data-action="note" data-id="${esc(m.id)}">Note</button>
+        <button class="small secondary" data-action="note" data-id="${esc(m.id)}">Note</button>
         <button class="small danger" data-action="delete" data-id="${esc(m.id)}" ${busy ? "disabled" : ""}>Delete</button></div></td>
   </tr>`;
 }
@@ -528,12 +663,21 @@ function pickPollIntervalMs(changed) {
 // R8-T1 + UI-request search: the hot / not-hot / all filter predicate
 // plus a free-text search — query matches name / repo_id / id / note as
 // a case-insensitive substring (null/undefined fields are skipped).
-// Pure.
-function filterModels(models, mode, query) {
+// UI/UX pass: fourth argument — the status-chip dimension. "updates"
+// is the pseudo-status for the attention chip (update_available ===
+// true); any other truthy value must match m.status exactly.
+// Absent/null = no status constraint (byte-identical to the pre-pass
+// 3-arg behavior the existing node pins rely on). Pure.
+function filterModels(models, mode, query, status) {
   const q = (typeof query === "string" ? query : "").toLowerCase();
   return models.filter((m) => {
     if (mode === "hot" && m.hot !== true) return false;
     if (mode === "not-hot" && m.hot === true) return false;
+    if (status === "updates") {
+      if (m.update_available !== true) return false;
+    } else if (status) {
+      if (m.status !== status) return false;
+    }
     if (!q) return true;
     return [m.name, m.repo_id, m.id, m.note]
       .some((v) => typeof v === "string" && v.toLowerCase().includes(q));
@@ -625,6 +769,192 @@ function buildBasicAuthHeader(user, pass) {
 function pollAccepts(resp) {
   return !!resp && resp.status === 200 && resp.body != null
     && Array.isArray(resp.body.models);
+}
+// UI/UX pass: the sortable model-table columns' comparator.
+// key: "name" | "status" | "size" | "downloaded" | "published" (the
+// five data columns the table actually renders — last-check and
+// date-added are record fields the table does not show, so they are
+// not sortable). A null/unknown key returns the input ARRAY
+// UNCHANGED (the server's record order is the default until the user
+// clicks a header). dir: 1 = asc, -1 = desc. Strings compare
+// case-insensitively; size compares numerically; downloaded/published
+// compare as ISO-8601 strings (lexicographic == chronological for
+// this format). null/missing values sort LAST in BOTH directions —
+// an unmeasured size or never-set date is not "less than" anything.
+// Returns a NEW array — the input is never mutated. Pure, so the
+// node --test suite pins it.
+const SORT_KEYS = ["name", "status", "size", "downloaded", "published"];
+function sortModels(models, key, dir) {
+  if (!Array.isArray(models)) return [];
+  if (!key || !SORT_KEYS.includes(key)) return models;
+  const d = (dir === -1) ? -1 : 1;
+  const val = (m) => {
+    if (key === "name") return (typeof m.name === "string") ? m.name.toLowerCase() : null;
+    if (key === "status") return (typeof m.status === "string") ? m.status.toLowerCase() : null;
+    if (key === "size") return (typeof m.size_bytes === "number") ? m.size_bytes : null;
+    if (key === "downloaded") return (typeof m.downloaded_at === "string" && m.downloaded_at) ? m.downloaded_at : null;
+    if (key === "published") return (typeof m.publish_date === "string" && m.publish_date) ? m.publish_date : null;
+    return null;
+  };
+  const sorted = models.slice();
+  sorted.sort((a, b) => {
+    const va = val(a), vb = val(b);
+    if (va === null && vb === null) return 0;
+    if (va === null) return 1;      // nulls last, either direction
+    if (vb === null) return -1;
+    if (va < vb) return -1 * d;
+    if (va > vb) return 1 * d;
+    return 0;
+  });
+  return sorted;
+}
+// UI/UX pass: per-status tallies over the FULL (unfiltered) library,
+// feeding the status-filter chips' counts. Keys are the records'
+// status values (missing/empty -> "unknown"); the special key
+// "updates" counts records with update_available === true (the
+// attention chip). Pure.
+function statusCounts(models) {
+  const counts = { updates: 0 };
+  for (const m of models || []) {
+    const s = (typeof m.status === "string" && m.status) ? m.status : "unknown";
+    counts[s] = (counts[s] || 0) + 1;
+    if (m.update_available === true) counts.updates += 1;
+  }
+  return counts;
+}
+// UI/UX pass: one status chip as HTML (label + count, active state,
+// optional accent class). esc() at every data site — status values
+// are state-file data.
+function statusChip(status, label, n, isActive, accent) {
+  const cls = "status-chip" + (isActive ? " active" : "") + (accent ? " " + accent : "");
+  return `<button class="${cls}" data-status="${esc(status)}">${esc(label)}<span class="chip-n">${n}</span></button>`;
+}
+// UI/UX pass: the status-chips row as HTML. counts = statusCounts()
+// output; active = the applied status filter (null = none);
+// visible/total feed the trailing "N of M models" count line ("N
+// models" when nothing is filtered out). Only non-zero statuses
+// render, in a fixed attention order — error first (the state the
+// user most wants to see at a glance), then the in-flight busy
+// statuses, then done; unexpected status values trail alphabetically.
+// Pure (string building only).
+const CHIP_ORDER = ["error", "updating", "downloading", "pending", "making_hot", "deleting", "done"];
+function chipsHtml(counts, active, visible, total) {
+  const parts = [];
+  for (const s of CHIP_ORDER) {
+    if (counts[s]) parts.push(statusChip(s, s, counts[s], active === s, s === "error" ? "attention" : ""));
+  }
+  for (const s of Object.keys(counts).filter((k) => k !== "updates" && !CHIP_ORDER.includes(k)).sort()) {
+    if (counts[s]) parts.push(statusChip(s, s, counts[s], active === s, ""));
+  }
+  if (counts.updates) parts.push(statusChip("updates", "updates available", counts.updates, active === "updates", "updates"));
+  const countTxt = (total === 0)
+    ? "0 models"
+    : (visible === total ? `${total} model${total === 1 ? "" : "s"}` : `${visible} of ${total} models`);
+  parts.push(`<span class="model-count">${countTxt}</span>`);
+  return parts.join("");
+}
+// SSE watchdog decision (research-sse §5; Perf #4 review fix): the
+// EventSource onerror state machine extracted PURE into the marked
+// block so the node --test suite can pin it (the browser glue —
+// maybeStartSse()'s es.onerror — is lint-only per research-sse §6,
+// but THIS piece of it is state logic, not browser API usage).
+// readyState is EventSource.readyState: 0 = CONNECTING (a network
+// error the browser auto-retries FOREVER on its own), 2 = CLOSED
+// (terminal — the spec closes the stream PERMANENTLY on a non-2xx
+// response (the basic-mode 401), or we closed it ourselves). 1 =
+// OPEN never reaches onerror. strikes is the consecutive
+// onerror-without-onopen count BEFORE this error (0 right after a
+// successful open — the glue resets it in es.onopen). Returns one of:
+//   { action: "fallback", strikes }          CLOSED — terminal:
+//     PERMANENT polling fallback; the glue nulls eventSource and
+//     never re-opens (no es.close() needed — already closed).
+//     Strikes are moot in the terminal state and pass through.
+//   { action: "count", strikes: strikes+1 }  CONNECTING with budget
+//     left: the browser keeps retrying; the glue just counts.
+//   { action: "giveup", strikes: strikes+1 } CONNECTING with the
+//     SSE_ERROR_BUDGET exhausted: the glue calls es.close() + the
+//     polling fallback.
+const SSE_ERROR_BUDGET = 3;
+function sseErrorDecision(readyState, strikes) {
+  if (readyState === 2) return { action: "fallback", strikes };
+  const next = strikes + 1;
+  return { action: next >= SSE_ERROR_BUDGET ? "giveup" : "count",
+          strikes: next };
+}
+// Bugs LOW-2 (duplicate live-update rows): the CLIENT half of a seq
+// contract the server already keeps. Both live-update paths — the 4 s
+// poll and the SSE "logs" batch — serve ONE seq space (spec item 5 of
+// tests/api/test_sse_events.py: the SSE log batches carry the SAME seq
+// values GET /api/logs serves, so "the client cursor dedupes") and they
+// paint the SAME view. Each path read the cursor before its await and
+// committed it after, so whenever the two overlapped the later response
+// re-appended rows the earlier one had already drawn. This is the
+// decision that was missing: what a batch may render, taken against the
+// cursor as it is NOW (the caller re-reads it after the await).
+// cursor — the high-water seq already rendered. -1 is the clear-view
+//   marker, and here it simply means "older than every served row", so a
+//   LIVE batch still renders: while the stream is alive pollLogs()
+//   returns early and never consumes the marker, so swallowing the batch
+//   would lose the line for good (research-sse §5 lets the stream paint
+//   into a hidden panel). The poll's "do not replay the backlog" half of
+//   that marker stays at the call site, which passes no entries at all.
+// entries — one batch, oldest-first, from either delivery path.
+// last    — the feed's own high-water from the response (body.last /
+//           ev.last); it advances the cursor even when nothing is fresh
+//           (the documented /api/logs + /api/audit protocol).
+// Returns { entries, last }. `entries` keeps the batch's own order — the
+// other path may already have painted rows BELOW these, so re-sorting
+// here would interleave the new rows under existing ones. `last` is a
+// MAX, never a replacement: a response computed before the other path
+// advanced the cursor must not rewind it and re-admit rows already on
+// screen. A row without a numeric seq cannot take part in the contract,
+// so it renders (never silently drop server data — hf_ui/logbuf.py and
+// hf_ui/audit.py both stamp seq on every entry, so this arm is defensive
+// only) and leaves the cursor untouched.
+function takeSeqStream(cursor, entries, last) {
+  const seen = (typeof cursor === "number" && cursor > 0) ? cursor : 0;
+  const fresh = [];
+  let high = seen;
+  for (const e of Array.isArray(entries) ? entries : []) {
+    const seq = e ? e.seq : undefined;
+    if (typeof seq === "number") {
+      if (seq <= seen) continue;   // one of the two paths already drew it
+      if (seq > high) high = seq;
+    }
+    fresh.push(e);
+  }
+  return { entries: fresh,
+          last: (typeof last === "number" && last > high) ? last : high };
+}
+// The Activity tab's row formatter, moved into the marked block (the
+// pure-helper coverage gap): it is pure string building over one audit
+// entry — hf_ui/audit.py's record() writes seq, ts, actor, action, model,
+// params, changes, result, error and job at the top level — and no test
+// had ever RUN it. The move is behaviour-preserving. It is also the one
+// formatter in this file that must NOT call esc(): its sink is
+// appendActivityEvents()'s `line.textContent` (text, never innerHTML), so
+// escaping here would render literal &amp; entities in a plain-text row —
+// the sibling of rowHtml(), whose sink IS innerHTML and which must esc().
+function fmtActivityEvent(e) {
+  const who = e.actor || "anonymous";
+  const target = (e.model && e.model.id)
+    ? ` ${e.model.name || e.model.id}`
+    : (e.job ? ` [${e.job}]` : "");
+  const bits = [`${e.ts || "?"} ${who} ${e.action || "?"}${target}`];
+  if (e.changes && Object.keys(e.changes).length) {
+    const none = (v) => (v === null || v === undefined || v === "") ? "(none)" : v;
+    bits.push(Object.entries(e.changes)
+      .map(([k, v]) => `${k}: ${none(v.before)} \u2192 ${none(v.after)}`)
+      .join(", "));
+  }
+  if (e.params && Object.keys(e.params).length) {
+    bits.push(Object.entries(e.params)
+      .filter(([, v]) => v !== null && v !== undefined)
+      .map(([k, v]) => `${k}=${v}`).join(", "));
+  }
+  if (e.result && e.result !== "ok") bits.push(`result=${e.result}`);
+  if (e.error) bits.push(`error=${e.error}`);
+  return bits.join("  ");
 }
 /* hf-ui:end-pure-helpers */
 /* hf-ui:begin-glue */
@@ -744,6 +1074,22 @@ const post = (path, body) =>
 
 // --------------------------------------------------------------- refresh
 let refreshing = false;  // HP-3: in-flight guard (no overlapping polls)
+let refreshPending = false;   // Perf #4: an event arrived mid-refresh —
+                              // the finally fires ONE immediate
+                              // follow-up refresh (see refresh())
+// SSE live updates (research-sse §5): true while the EventSource stream
+// is open + delivering. While true the adaptive models poll relaxes to
+// SSE_SAFETY_NET_MS (a coarse self-heal timer — the stream already
+// delivers mutations immediately); on SSE death the EXACT current
+// adaptive behavior resumes (pollMs keeps tracking via the untouched,
+// pinned pickPollIntervalMs). Basic-auth deployments never set this:
+// EventSource cannot carry the Authorization header, so the gate 401s
+// the stream and the browser closes it permanently.
+let sseAlive = false;
+const SSE_SAFETY_NET_MS = 60000;   // models poll interval while SSE alive
+// (the watchdog budget literal + decision logic live in the marked
+// pure-helpers block: SSE_ERROR_BUDGET / sseErrorDecision() — pinned
+// by the node --test suite)
 // L-1: adaptive interval — 5 s while the payload changes (a job in
 // flight mutates status/message each step), backing off to 15 s once
 // consecutive polls return identical data (idle library). Resets to
@@ -753,12 +1099,30 @@ let pollMs = POLL_ACTIVE_MS;
 let pollTimer = null;
 function scheduleRefresh() {
   if (pollTimer) clearTimeout(pollTimer);   // one chain only, even when
-  pollTimer = setTimeout(refresh, pollMs);  // user actions also call refresh()
+  // SSE-alive relaxation (research-sse §5): fixed 60 s safety-net timer
+  // while the stream delivers; on SSE death the exact adaptive behavior
+  // resumes (pollMs untouched — pickPollIntervalMs stays pinned by
+  // tests/frontend/helpers.test.mjs).
+  pollTimer = setTimeout(refresh, sseAlive ? SSE_SAFETY_NET_MS : pollMs);
+  // user actions also call refresh()
 }
 
 async function refresh() {
   if (document.hidden) { scheduleRefresh(); return; }
-  if (refreshing) return;
+  if (refreshing) {
+    // Perf #4 (themed review): an SSE "model" event (or safety-net
+    // tick) that lands while a refresh() is already in flight used to
+    // be DROPPED here — the next catch-up was the 60 s safety-net
+    // tick, so a burst of events (a job's queued/started/finished
+    // trio, or the final `done` settle of a long job) could leave the
+    // table stale for up to a minute. Remember the drop; the finally
+    // below fires ONE immediate follow-up refresh so the last event
+    // in the burst lands promptly (the follow-up's own drops set the
+    // flag again — the chain is bounded by the event rate, never a
+    // busy loop).
+    refreshPending = true;
+    return;
+  }
   refreshing = true;
   try {
     // R11-M1 (Bugs M-1): accept the poll payload only when
@@ -792,6 +1156,14 @@ async function refresh() {
   finally {
     refreshing = false;
     scheduleRefresh();          // L-1: self-rescheduling, adaptive delay
+    // Perf #4: an SSE model event dropped on the `refreshing` guard
+    // above is caught up NOW instead of waiting for the next tick —
+    // ONE immediate follow-up refresh (the flag is consumed before the
+    // follow-up starts, so its own drops are what decide the next hop
+    // of the chain).
+    const pending = refreshPending;
+    refreshPending = false;
+    if (pending) refresh();
   }
 }
 
@@ -857,11 +1229,28 @@ async function probeAuthStatus() {
 // hf-ui:begin/end-pure-helpers block above so the node --test suite can
 // execute them against hostile records.
 function render() {
-  const models = filterModels(lastData.models, filter, searchQuery);
+  const all = lastData.models;
+  // UI/UX pass: an applied status filter for a state no record carries
+  // anymore (the last error model just settled / the last available
+  // update was applied) is cleared here so the table can never sit
+  // behind a dead filter showing "no models match".
+  const counts = statusCounts(all);
+  if (statusFilter && !(statusFilter === "updates" ? counts.updates : counts[statusFilter])) statusFilter = null;
+  const models = sortModels(filterModels(all, filter, searchQuery, statusFilter), sortKey, sortDir);
   const disc = lastData.discovered || [];
+  // UI/UX pass (zero-match state): an EMPTY RESULT over a non-empty
+  // library says the FILTER matched nothing — only a truly empty
+  // library gets the add-one prompt (the old single message made a
+  // bad filter look like an empty library).
   $("rows").innerHTML = models.length
-    ? models.map((m) => rowHtml(m, disc)).join("")
-    : '<tr class="empty"><td colspan="8">No models tracked yet. Add one above.</td></tr>';
+    ? models.map((m) => rowHtml(m, disc, checkingIds)).join("")
+    : (all.length
+      ? '<tr class="empty"><td colspan="8">No models match the current filter.</td></tr>'
+      : '<tr class="empty"><td colspan="8">No models tracked yet. Add one above.</td></tr>');
+  // UI/UX pass: status chips + attention counts + the "N of M models"
+  // count line (over the FULL library — chips describe the library,
+  // the table shows the filtered slice).
+  $("status-chips").innerHTML = chipsHtml(counts, statusFilter, models.length, all.length);
   $("discovered").innerHTML = disc.length
     ? disc.map(discItemHtml).join("")
     : '<span class="disc-empty">none — every model on disk is tracked</span>';
@@ -922,8 +1311,18 @@ async function addModel() {
   }
 }
 
+// Focus bookkeeping for the Escape-to-close path (UI/UX pass): the
+// element that opened a modal gets focus back when Escape closes it.
+let lastFocusedEl = null;
+function rememberFocus() { lastFocusedEl = document.activeElement || null; }
+function restoreFocus() {
+  if (lastFocusedEl && document.contains(lastFocusedEl)) lastFocusedEl.focus();
+  lastFocusedEl = null;
+}
+
 // --------------------------------------------------------------- candidates modal
 function showCand(cands) {
+  rememberFocus();
   candListData = cands;
   candChoice = cands.length ? cands[0].id : null;
   $("cand-list").innerHTML = cands.map((c, i) => `
@@ -982,7 +1381,26 @@ async function callOp(url, id) {
 }
 async function checkOne(id) {
   toast(`Checking ${id} for updates...`);
-  const { status, body } = await post(`/api/models/${encodeURIComponent(id)}/check-updates`);
+  // UI/UX pass (in-flight indicator): the check is a synchronous
+  // server-side call that changes NO record field until it completes,
+  // so mark the row client-side from the REQUEST LIFECYCLE — this
+  // works in SSE mode AND polling-fallback mode (it depends on no
+  // event; the SSE "model" event only delivers the result). The
+  // checkingIds set survives table re-renders mid-check (rowHtml
+  // reads it), so a refresh() triggered by another model's event
+  // cannot erase the indicator.
+  checkingIds.add(id);
+  render();
+  let status = 0, body = null;
+  try {
+    const r = await post(`/api/models/${encodeURIComponent(id)}/check-updates`);
+    status = r.status; body = r.body;
+  } finally {
+    checkingIds.delete(id);
+    // restore the button even when the payload didn't change
+    // (refresh() below skips render() on an unchanged payload)
+    render();
+  }
   if (status === 0) return;   // R8-Archm4: fetch rejected; api() toasted
   if (status >= 400) toast((body && (body.error || body.detail)) || "check failed", true);
   refresh();
@@ -1063,6 +1481,7 @@ function askDelete(id) {
   // R8-T1: the item list is buildDeleteItems(m) in the marked block.
   $("del-list").innerHTML = buildDeleteItems(m).map((i) => `<li>${i}</li>`).join("");
   delId = id;
+  rememberFocus();
   $("del-modal").classList.add("open");
 }
 async function confirmDelete() {
@@ -1089,6 +1508,7 @@ function openNote(id) {
   noteId = id;
   $("note-modal-model").textContent = `Note — ${m.name || m.id}`;
   $("note-text").value = m.note || "";
+  rememberFocus();
   $("note-modal").classList.add("open");
 }
 async function putNote(note) {
@@ -1191,13 +1611,107 @@ $("model-search").addEventListener("input", (e) => {
   render();
 });
 
+// --------------------------------------------------------------- UI/UX pass wiring
+// Sortable headers: first click sorts that column ascending, the
+// second click flips to descending, clicking a different column
+// resets to ascending. The indicator arrows live in the static thead
+// (render() only rewrites the tbody + chips, so the indicators
+// persist across re-renders).
+function updateSortIndicators() {
+  document.querySelectorAll("th[data-sort] .sort-ind").forEach((el) => { el.textContent = ""; });
+  if (sortKey) {
+    const ind = document.querySelector(`th[data-sort="${sortKey}"] .sort-ind`);
+    if (ind) ind.textContent = (sortDir === 1) ? "\u25B2" : "\u25BC";
+  }
+}
+document.querySelectorAll("th[data-sort]").forEach((th) => {
+  th.addEventListener("click", () => {
+    const key = th.dataset.sort;
+    if (sortKey === key) sortDir = (sortDir === 1) ? -1 : 1;
+    else { sortKey = key; sortDir = 1; }
+    updateSortIndicators();
+    render();
+  });
+});
+
+// Status chips: delegated (the chips row is re-rendered on every
+// render(), so per-chip listeners would leak); clicking the ACTIVE
+// chip clears the status filter again.
+$("status-chips").addEventListener("click", (e) => {
+  const chipEl = e.target.closest(".status-chip");
+  if (!chipEl) return;
+  const s = chipEl.dataset.status;
+  statusFilter = (statusFilter === s) ? null : s;
+  render();
+});
+
+// Three-tab bar (UI/UX pass): exclusive tabs — Models is the base
+// view (both panels hidden), Logs / Activity open ONE panel each.
+// Replaces the two independent toggle handlers below their old
+// sections (same catch-up + lazy-interval semantics: the poll
+// intervals keep running while hidden and idle out via the
+// hidden-panel guards, so re-showing keeps the live tail).
+function setTab(tab) {
+  const logsOn = (tab === "logs"), actOn = (tab === "activity");
+  $("logs-panel").hidden = !logsOn;
+  $("activity-panel").hidden = !actOn;
+  $("models-toggle").classList.toggle("active", tab === "models");
+  $("logs-toggle").classList.toggle("active", logsOn);
+  $("activity-toggle").classList.toggle("active", actOn);
+  if (logsOn) {
+    // Bugs LOW-3: the lazy interval is armed FIRST. The catch-up poll
+    // used to run above this line, and pollLogs() opens with
+    // `if (!logsTimer ...) return` — with logsTimer still null (it is
+    // assigned on this very line) that call was rejected by its own idle
+    // guard, so "catch up immediately" was dead code on a tab's first
+    // open and the panel stayed empty until the first 4 s tick.
+    if (!logsTimer) logsTimer = setInterval(pollLogs, 4000);
+    pollLogs();                          // catch up immediately
+  }
+  if (actOn) {
+    // Bugs LOW-3: same ordering, and this is the half users SAW: audit
+    // events are not streamed, so this catch-up is the ONLY route to any
+    // content on open (the SSE stream covers the Logs tab, which is why
+    // the dead call survived there unnoticed).
+    if (!activityTimer) activityTimer = setInterval(pollActivity, 4000);
+    pollActivity();                      // catch up immediately
+  }
+}
+$("models-toggle").onclick = () => setTab("models");
+$("logs-toggle").onclick = () => setTab("logs");
+$("activity-toggle").onclick = () => setTab("activity");
+
+// Keyboard path for a large library (UI/UX pass): "/" focuses the
+// model search from anywhere outside a form field (the keyboard
+// route to finding a model in a large list); Escape closes the open
+// modal (at most one is ever open — full-screen backdrops) and
+// returns focus to the element that opened it.
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape") {
+    let closed = false;
+    if ($("note-modal").classList.contains("open")) { closeNote(); closed = true; }
+    else if ($("del-modal").classList.contains("open")) { closeDel(); closed = true; }
+    else if ($("cand-modal").classList.contains("open")) { closeCand(); closed = true; }
+    if (closed) { e.preventDefault(); restoreFocus(); }
+    return;
+  }
+  if (e.key === "/") {
+    const t = e.target;
+    const tag = (t && t.tagName) || "";
+    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || (t && t.isContentEditable)) return;
+    e.preventDefault();
+    $("model-search").focus();
+  }
+});
+
 // --------------------------------------------------------------- logs tab
 // Incremental mirror of GET /api/logs (the server's hf_ui.* ring
-// buffer): a seq cursor dedupes the 4 s poll, the view caps at ~2000
-// lines, and auto-scroll only follows when the user is already at the
-// bottom (reading history must not be yanked around). Started lazily on
-// first toggle so the node --test evaluation of this script block never
-// schedules a real timer.
+// buffer): rows reach the view through ONE gate — ingestLogBatch() —
+// which dedupes them against the seq cursor AT APPEND TIME (Bugs LOW-2),
+// the view caps at ~2000 lines, and auto-scroll only follows when the
+// user is already at the bottom (reading history must not be yanked
+// around). Started lazily on first toggle so the node --test evaluation
+// of this script block never schedules a real timer.
 let lastLogSeq = 0;
 let logsTimer = null;
 let logsOut = null;
@@ -1214,26 +1728,40 @@ function appendLogEntries(entries) {
   if (nearBottom) logsOut.scrollTop = logsOut.scrollHeight;
 }
 
+// The ONE way a log row reaches the view (Bugs LOW-2). Both delivery
+// paths — pollLogs() and the SSE "logs" batch in maybeStartSse() — come
+// through here, so the seq cursor is consulted exactly once, at append
+// time, and one event paints at most one row. The decision itself is the
+// pure takeSeqStream() (node --test pinned; the two paths interleaved
+// against a real cursor run in tests/frontend/glue.test.mjs).
+function ingestLogBatch(entries, last) {
+  const batch = takeSeqStream(lastLogSeq, entries, last);
+  if (batch.entries.length) appendLogEntries(batch.entries);
+  lastLogSeq = batch.last;
+}
+
 async function pollLogs() {
   if (!logsTimer || $("logs-panel").hidden) return;   // panel closed -> idle
+  // SSE-alive: the stream appends live lines through the SAME
+  // ingestLogBatch() gate, so this poll stands down (research-sse §5).
+  if (sseAlive) return;
   const resync = lastLogSeq < 0;   // clear-view marker: skip, just re-sync
   const { status, body } = await api(`/api/logs?after=${lastLogSeq}`);
   if (status !== 200 || !body || !Array.isArray(body.entries)) return;
-  if (!resync && body.entries.length) appendLogEntries(body.entries);
-  lastLogSeq = body.last || lastLogSeq;
+  // Bugs LOW-2: this response was built from the cursor read BEFORE the
+  // await, so what it may render is decided NOW — the stream opening (or
+  // an overlapping interval tick) can have advanced the cursor while we
+  // were in flight, and appending the body as-is would draw those rows
+  // twice. `resync` passes no entries at all: a cleared view re-baselines
+  // onto `last` without replaying the backlog below it.
+  ingestLogBatch(resync ? [] : body.entries, body.last);
 }
 
-$("logs-toggle").onclick = () => {
-  const panel = $("logs-panel");
-  panel.hidden = !panel.hidden;
-  $("logs-toggle").classList.toggle("active", !panel.hidden);
-  if (!panel.hidden) {
-    pollLogs();                          // catch up immediately
-    if (!logsTimer) logsTimer = setInterval(pollLogs, 4000);
-  }
-  // Deliberately keep the interval running after hide: it idles out via
-  // the hidden-panel guard above, and re-showing keeps the live tail.
-};
+// (UI/UX pass) the old independent Logs toggle handler is replaced
+// by setTab("logs") in the UI/UX pass wiring section above — same
+// catch-up + lazy-interval semantics, but the tabs are now
+// EXCLUSIVE (clicking Activity hides Logs and vice versa; Models
+// hides both).
 
 $("logs-clear").onclick = () => {
   // Clears the VIEW only (the server ring buffer keeps filling); the
@@ -1244,7 +1772,197 @@ $("logs-clear").onclick = () => {
   pollLogs();
 };
 
-probeAuthStatus();   // OIDC wave 2: mode probe, in parallel with refresh()
+// --------------------------------------------------------------- activity tab
+// Mirror of GET /api/audit — the persistent task/audit log
+// (hf_ui.audit's JSONL next to state.json). Same incremental protocol
+// as the logs tab, with one twist: the server file ROTATES (audit.jsonl
+// -> audit.jsonl.1) past its byte cap, and the high-water `last` then
+// DROPS back to the new generation's count — if that drop goes below
+// our cursor, the cursor re-baselines onto the current generation
+// (rotation semantics documented at the detection site below). The
+// view caps at ~2000 events; auto-scroll only follows when already at
+// the bottom.
+let lastActivitySeq = 0;
+let activityTimer = null;
+let activityOut = null;
+
+// fmtActivityEvent() moved into the hf-ui:begin/end-pure-helpers block
+// above (pure-helper coverage gap: it is pure string building and no test
+// had ever executed it). Its SINK stays down here — the function below,
+// appendActivityEvents(), writes each formatted line through
+// textContent, which is why this formatter is the one in the file that
+// must not call esc().
+
+function appendActivityEvents(entries) {
+  activityOut = activityOut || $("activity-out");
+  const nearBottom = activityOut.scrollHeight - activityOut.scrollTop - activityOut.clientHeight < 40;
+  // textContent is the XSS-safe sink — audit fields are data (model
+  // names are user-supplied; rendering them as HTML would be the
+  // stored-XSS vector the pure-helpers block exists to close).
+  const parts = entries.map(fmtActivityEvent);
+  activityOut.textContent += (activityOut.textContent ? "\n" : "") + parts.join("\n");
+  const lines = activityOut.textContent.split("\n");
+  if (lines.length > 2000) activityOut.textContent = lines.slice(-2000).join("\n");
+  if (nearBottom) activityOut.scrollTop = activityOut.scrollHeight;
+}
+
+async function pollActivity() {
+  if (!activityTimer || $("activity-panel").hidden) return;   // panel closed -> idle
+  const resync = lastActivitySeq < 0;   // clear-view marker: skip, just re-sync
+  const { status, body } = await api(`/api/audit?after=${lastActivitySeq}`);
+  if (status !== 200 || !body || !Array.isArray(body.entries)) return;
+  // Rotation re-baseline (review fix #5: VERIFIED + DOCUMENTED — not
+  // pinned in the node tests because it is glue, not pure state
+  // logic: the decision is entangled with the fetch, the module
+  // cursor, and the DOM view). A high-water LOWER than our cursor
+  // means the generation our cursor belongs to was rotated away. The
+  // request above already ran with after=<old cursor>, so the response
+  // carries no current-generation entries (every seq there is below
+  // the old cursor) — this poll appends nothing, and the final line
+  // below re-baselines the cursor onto the current generation's
+  // high-water (`lastActivitySeq = body.last`). Net effect: the
+  // generation's tail events that landed before detection are
+  // deliberately SKIPPED — the view is a capped ~2000-line TAIL
+  // mirror, not a full replay (the rotated generation stays on disk
+  // for manual inspection; it is never served).
+  if (body.last < lastActivitySeq) lastActivitySeq = 0;
+  // Bugs LOW-2: the same append-time cursor gate the logs tab uses (see
+  // ingestLogBatch()). This tab has no SSE path at all, so its duplicate
+  // rows came from the other half of the same bug: the 4 s interval fires
+  // while an earlier poll is still awaiting (neither poll has an
+  // in-flight guard), both request the same `after=`, and both appended
+  // the whole window. Filtering against the CURRENT cursor is cheaper
+  // than adding a guard and also covers the poll/stream pair. Rotation
+  // is handled first: re-baselining above is what lets the new
+  // generation's rows through the gate at all.
+  const batch = takeSeqStream(lastActivitySeq, body.entries, body.last);
+  if (!resync && batch.entries.length) appendActivityEvents(batch.entries);
+  lastActivitySeq = batch.last;
+}
+
+// (UI/UX pass) the old independent Activity toggle handler is
+// replaced by setTab("activity") in the UI/UX pass wiring section
+// above — see the note at the former Logs toggle site.
+
+$("activity-clear").onclick = () => {
+  // Clears the VIEW only (the server file keeps filling); the cursor
+  // marker (-1) makes the next poll re-sync without replaying.
+  activityOut = activityOut || $("activity-out");
+  activityOut.textContent = "";
+  lastActivitySeq = -1;
+  pollActivity();
+};
+
+// --------------------------------------------------------------- SSE live updates
+// docs/research-sse.md §5. Open mode: the gate passes through. OIDC
+// mode: the hfui_oidc_token cookie is same-origin + samesite=lax, so
+// EventSource sends it automatically (zero extra work). Basic mode:
+// EventSource cannot set an Authorization header -> the gate 401s ->
+// per the WHATWG spec the browser closes the stream PERMANENTLY
+// (readyState CLOSED, no reconnect attempts) -> we fall back to the
+// existing polling paths forever (documented in the README — today's
+// behavior, not a regression).
+//
+// Double-update avoidance (research-sse §5):
+//  - models: refresh() is already deduped (refreshing in-flight guard,
+//    lastRenderKey no-change skip, document.hidden deferral) — a SSE
+//    "model" event is just another refresh() trigger; while SSE is
+//    alive the poll chain relaxes to SSE_SAFETY_NET_MS instead of the
+//    5 s/15 s adaptive cadence (scheduleRefresh above).
+//  - logs: both delivery paths append through ONE gate,
+//    ingestLogBatch(), which filters every row against the shared
+//    lastLogSeq cursor AT APPEND TIME. Bugs LOW-2: the cursor was always
+//    one value, but reading it before the await and committing it after
+//    let a poll that was in flight while the stream opened re-append
+//    rows the stream had already painted. pollLogs() is additionally
+//    gated on !sseAlive so the two are not fetching at once.
+let eventSource = null;   // the live EventSource (null = not open)
+let sseErrors = 0;        // consecutive onerror without onopen (watchdog)
+
+function maybeStartSse() {
+  if (_authMode === "basic") return;      // cannot authenticate -> polling
+  if (typeof EventSource === "undefined") return;   // non-browser context
+  if (eventSource !== null) return;       // one stream per page
+  const es = new EventSource("/api/events");
+  eventSource = es;
+  es.onopen = () => {
+    sseAlive = true;
+    sseErrors = 0;
+    // Reconnect catch-up (replaces Last-Event-ID replay — research-
+    // sse §4): a full refetch heals anything missed while the stream
+    // was down.
+    refresh();
+  };
+  es.onmessage = (e) => {
+    let ev;
+    try { ev = JSON.parse(e.data); } catch { return; }
+    if (ev.type === "model") {
+      // Coalesced: refresh() is a no-op while one is in flight (the
+      // `refreshing` guard) — the next event / safety-net tick catches
+      // up.
+      refresh();
+    } else if (ev.type === "logs") {
+      // Same seq values as GET /api/logs -> the SAME gate pollLogs()
+      // uses (ingestLogBatch() -> takeSeqStream()), so one event paints
+      // at most one row no matter which path delivers it first. Appended
+      // even while the panel is hidden: re-showing it fetches
+      // after=lastLogSeq, so a line the cursor already passed would
+      // never surface otherwise.
+      ingestLogBatch(Array.isArray(ev.entries) ? ev.entries : [], ev.last);
+    }
+  };
+  // SSE stream errors — the STATE LOGIC is the pure
+  // sseErrorDecision(readyState, strikes) from the marked block
+  // (node --test pinned; Perf #4 review fix); this arm only wires
+  // the browser glue. readyState semantics per the WHATWG spec:
+  //   0 = CONNECTING — network failure; the browser auto-retries
+  //   the fetch FOREVER (a stream that never opens is never
+  //   "failed"). Count for the watchdog: the models poll has
+  //   already reverted to adaptive (sseAlive is false) and
+  //   pollLogs() is ungated, so the page is fully functional —
+  //   the watchdog only closes the stream that will never open
+  //   (Perf #4: a server that never recovers must not be re-polled
+  //   by the browser in the background).
+  //   2 = CLOSED — a response arrived but was not 2xx (the spec
+  //   closes the stream PERMANENTLY; the browser will never reopen
+  //   it). That is the basic-mode 401 (the auth-probe gate should
+  //   have prevented us from opening here — this arm is defensive)
+  //   or the 503 subscriber-cap response. Terminal -> fall back to
+  //   polling PERMANENTLY: the adaptive models poll keeps
+  //   self-rescheduling (refresh() always reschedules in its
+  //   finally), and pollLogs() is ungated on !sseAlive.
+  // (readyState 1 = OPEN never reaches onerror.)
+  es.onerror = () => {
+    const d = sseErrorDecision(es.readyState, sseErrors);
+    sseAlive = false;
+    if (d.action === "fallback") {
+      // Terminal (CLOSED): never re-open — permanent polling
+      // fallback. No es.close() needed — already closed.
+      eventSource = null;
+      return;
+    }
+    // CONNECTING (0): the browser keeps retrying — count the strike.
+    sseErrors = d.strikes;
+    if (d.action === "giveup") {
+      es.close();   // close() fires no event — state set explicitly
+      eventSource = null;
+    }
+  };
+}
+
+// Hidden tabs: the EventSource stream is NOT subject to tab-timer
+// throttling (it stays connected; the server buffers then drops per
+// the bus's drop policy) — on re-show do ONE resync (research-sse §5).
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden) refresh();
+});
+
+// SSE live updates (research-sse §5): wait for the auth-mode probe to
+// RESOLVE (it never rejects — probeAuthStatus() catches internally)
+// before opening the stream: basic mode refuses to open (EventSource
+// cannot carry the Authorization header -> permanent polling
+// fallback), open + OIDC modes open out of the box.
+probeAuthStatus().then(() => maybeStartSse());
 refresh();
 </script>
 </body>

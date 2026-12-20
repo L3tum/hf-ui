@@ -10,7 +10,6 @@ import base64
 import json
 import logging
 import os
-import time
 
 import huggingface_hub
 
@@ -18,24 +17,10 @@ from hf_ui import config, server
 from hf_ui import state as state_mod
 from hf_ui.sources.huggingface import HuggingFaceSource
 
-
-def _wait_runner_settled(mid, timeout=10):
-    """P1 (themed project-wide review): the worker thread does
-    post-status work (_persist_job_success / size persistence) after
-    the status wait returns — wait for the runner to settle so no
-    thread outlives the test and touches state after fixture teardown.
-
-    A Future completes exactly when the job-wrapper function has fully
-    returned (hf_ui/jobs.py), so `mid not in runner.running_keys()` is
-    the "worker settled" condition (same idiom as
-    tests/e2e/test_e2e_offline.py::_wait_runner_settled)."""
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        if mid not in server.runner.running_keys():
-            return
-        time.sleep(0.02)
-    raise AssertionError(f"{mid}: runner still holds an in-flight job "
-                         f"({server.runner.running_keys()})")
+# Tests #9 (themed review): ONE set of job-wait helpers for the suite —
+# the strictest semantics of the ~7 former copies, documented in
+# tests/_helpers.py (and the deletion table in this round's report).
+from tests._helpers import wait_job_settled, wait_record_status, wait_runner_settled
 
 
 # ------------------------------------------------------------------- open mode
@@ -157,22 +142,14 @@ def test_add_model_safe_local_dir_accepted_202(client, monkeypatch):
     # fake above settles the job to 'error' deterministically, offline,
     # so no live job outlives this test (the old loop stopped at
     # 'started' and leaked the still-running job into the next test).
-    deadline = time.time() + 10
-    started = False
-    terminal = None
-    while time.time() < deadline:
-        rec = st.get(mid)
-        if rec:
-            if rec["status"] == "downloading":
-                started = True
-            if rec["status"] in ("done", "error"):
-                terminal = rec["status"]
-                break
-        time.sleep(0.05)
-    assert started or terminal is not None, \
-        "R6-T3: the accepted job must have started (status left 'pending')"
-    assert terminal == "error", \
-        f"the raising fake must settle the job to 'error', got {terminal!r}"
+    # Tests #9: consolidated wait — REACHING the terminal state is the
+    # "job started (left 'pending')" proof the deleted `started` flag
+    # used to assert, and a timeout now fails IN the helper with the
+    # last-seen record instead of falling through to the bare asserts.
+    rec = wait_record_status(mid)
+    assert rec["status"] == "error", \
+        ("R6-T3: the accepted job must start and the raising fake must "
+         f"settle it to 'error', got {rec['status']!r}")
     assert st.get(mid)["local_dir"] == local_dir, \
         "local_dir must survive the job lifecycle (the job never rewrites it)"
 
@@ -196,14 +173,7 @@ def test_add_model_happy_path_end_to_end(client, monkeypatch):
     mid = r.json()["id"]
     assert mid == "org--e2e"
 
-    deadline = time.time() + 10
-    st = state_mod.store()
-    rec = None
-    while time.time() < deadline:
-        rec = st.get(mid)
-        if rec and rec["status"] in ("done", "error"):
-            break
-        time.sleep(0.05)
+    rec = wait_record_status(mid)
     assert rec is not None
     assert calls == ["org/e2e"], "the queued job must have run exactly once"
     assert rec["status"] == "done", f"F1 via API: stuck in {rec['status']!r}"
@@ -223,8 +193,11 @@ def test_health_exempt_from_auth(client, monkeypatch):
 
 
 def test_add_model_hf_token_redacted_in_error(client, monkeypatch):
-    """L-NEW-5 + F6: a malformed upstream response (missing 'id') yields
-    a clean 400 — not a 500 — and no secrets in the error body."""
+    """L-NEW-5 + F6 + Arch #7 completion: a malformed upstream response
+    (missing 'id') yields a clean 502 — never a 500, and never the 400
+    this used to pin (a broken Civitai payload is class (b) upstream, not
+    a client error; see tests/api/test_error_taxonomy.py) — with no
+    secrets in the error body."""
 
     import hf_ui.sources.civitai as civ
 
@@ -254,7 +227,8 @@ def test_add_model_hf_token_redacted_in_error(client, monkeypatch):
     r = client.post("/api/models",
                     headers={"Authorization": f"Basic {creds}"},
                     json={"source": "civitai.com", "name": "12345"})
-    assert r.status_code == 400, f"F6: expected 400, got {r.status_code}: {r.text}"
+    assert r.status_code == 502, \
+        f"F6/Arch#7: expected 502, got {r.status_code}: {r.text}"
     assert "sekrit-token-123" not in r.text
 
 
@@ -442,13 +416,12 @@ def test_update_route_settles_record_and_clears_badge(client, monkeypatch):
     r = client.post("/api/models/org--upd/update")
     assert r.status_code == 202, r.text
 
-    deadline = time.time() + 10
-    while time.time() < deadline:
-        rec = st.get("org--upd")
-        if rec and rec["status"] in ("done", "error"):
-            break
-        time.sleep(0.05)
-    rec = st.get("org--upd")
+    # The record STARTS at status="done", so terminal status alone
+    # is not proof the update job ran (it settles back to "done")
+    # — require the fake download to have been called too. Tests #9:
+    # this is exactly the also= hook (the test_redownload.py
+    # semantics) on the consolidated wait.
+    rec = wait_record_status("org--upd", also=lambda rec: calls)
     assert calls == ["org/upd"], "the queued update job must have run once"
     assert rec["status"] == "done", f"stuck in {rec['status']!r}: {rec.get('message')}"
     assert rec["update_available"] is False, \
@@ -494,13 +467,7 @@ def test_add_duplicate_is_409(client, monkeypatch):
     assert "already tracked" in r2.json()["error"]
 
     # the first POST's job must have run exactly once, offline
-    st = state_mod.store()
-    deadline = time.time() + 10
-    while time.time() < deadline:
-        rec = st.get("org--dup")
-        if rec and rec["status"] in ("done", "error"):
-            break
-        time.sleep(0.05)
+    wait_record_status("org--dup")
     assert calls == ["org/dup"], \
         f"the queued download job must have run once offline, got {calls}"
 
@@ -695,7 +662,7 @@ def test_add_model_note_at_cap_is_accepted(client, monkeypatch):
     # teardown. The 202 above proves the job was QUEUED, not that it
     # ran — without this wait the test ended with the download job
     # still in flight in the runner's worker pool.
-    _wait_runner_settled(r.json()["id"])
+    wait_runner_settled(r.json()["id"])
 
 
 
@@ -728,7 +695,7 @@ def test_add_model_relative_local_dir_resolves_under_model_root(client,
                                             "gguf/my-model"), \
         ("a relative local_dir must be persisted as an absolute path "
          "under $MODEL_ROOT")
-    _wait_runner_settled(rec["id"])
+    wait_runner_settled(rec["id"])
 
 
 # ---------------------------------------------------------------------------
@@ -820,17 +787,14 @@ def test_add_model_second_record_same_local_dir_409(client, monkeypatch):
     assert mid_a == "org--ld-own-a"
 
     # Settle the first record's doomed job to a terminal state so no
-    # live job outlives the test (Tests M-1 hygiene).
+    # live job outlives the test (Tests M-1 hygiene). Tests #9: the
+    # former terminal-wait loop + the separate _wait_runner_settled()
+    # call are one wait_job_settled (terminal AND key release; the
+    # 'error' assert below still judges the settled record).
     st = state_mod.store()
-    deadline = time.time() + 10
-    while time.time() < deadline:
-        rec = st.get(mid_a)
-        if rec and rec["status"] in ("done", "error"):
-            break
-        time.sleep(0.05)
-    assert st.get(mid_a)["status"] == "error", \
+    rec = wait_job_settled(mid_a)
+    assert rec["status"] == "error", \
         "the raising fake must settle the job to 'error'"
-    _wait_runner_settled(mid_a)
 
     # Second record with the SAME local_dir -> 409, naming the owner --
     r2 = client.post("/api/models",
@@ -887,15 +851,10 @@ def test_add_model_traversal_revision_refused_400(client, monkeypatch):
     assert rec["revision"] == "main", \
         "the shape-valid revision must be stored on the record"
     # Settle the queued (failing) job so no live job outlives the test.
-    deadline = time.time() + 10
-    while time.time() < deadline:
-        rec = state_mod.store().get(mid)
-        if rec and rec["status"] in ("done", "error"):
-            break
-        time.sleep(0.05)
-    assert state_mod.store().get(mid)["status"] == "error", \
+    # Tests #9: loop + _wait_runner_settled merged into wait_job_settled.
+    rec = wait_job_settled(mid)
+    assert rec["status"] == "error", \
         "the raising fake must settle the control job to 'error'"
-    _wait_runner_settled(mid)
 
 
 def test_models_list_200_after_null_byte_local_dir_load_heal(

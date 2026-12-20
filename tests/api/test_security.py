@@ -7,11 +7,60 @@ import os
 import shutil
 import time
 
+import pytest
+
 # Arch Major-3 + Ponytail D1 (themed project-wide review): the runner
 # is lifespan-scoped — read it at CALL time via server_mod.runner (the
 # import-time slot is None).
 import hf_ui.server as server_mod
 from hf_ui import config
+from hf_ui.sources.civitai import CivitaiSource
+from hf_ui.sources.huggingface import HuggingFaceSource
+
+
+@pytest.fixture(autouse=True)
+def _offline_source_boundaries(monkeypatch):
+    """Tests #4 (themed review): the GENUINE FINDING this file exposed.
+
+    Every guard test here seeds a record via a VALID POST /api/models
+    (the CSRF/Origin guards must see the route actually answer), the
+    pass-the-guard tests also POST /hot, and the civitai import test
+    imports a pre-existing model dir. None of them faked the source
+    boundary, so the queued jobs ran the REAL download paths: worker
+    threads doing live DNS to huggingface.co:443 (HF start_download /
+    make_hot) and civitai.com:443 (the import route's best-effort
+    metadata fetch). The suite stayed green ONLY because dev machines
+    are offline — the egress failed, the app's own best-effort
+    handlers swallowed it, and no assertion ever looked at those
+    records. The Tests #4 socket guard (tests/conftest.py) made that
+    silent pass loud; this is the loud finding's fix.
+
+    The fake is the one every other API test already uses (idiom:
+    tests/api/test_redownload.py; boom-fake idiom:
+    tests/unit/test_import_one.py). No existing assertion here is
+    weakened: no test in this file reads the seeded records' settled
+    status, and boom_fetch_model reproduces EXACTLY the documented
+    best-effort fallback the import test settles on (previously the
+    offline DNS failure, now an explicit faked raise)."""
+
+    def fake_start_download(_self, record, on_progress=None):
+        record["status"] = "done"
+        record["message"] = ""
+
+    def fake_make_hot(_self, record, on_progress=None):
+        record["hot"] = True
+        record["status"] = "done"
+        record["message"] = ""
+
+    def boom_fetch_model(_self, model_id, **kwargs):
+        raise RuntimeError("offline by design (Tests #4): civitai "
+                           "metadata fetch faked — import settles on "
+                           "the documented fallback")
+
+    monkeypatch.setattr(HuggingFaceSource, "start_download",
+                        fake_start_download)
+    monkeypatch.setattr(HuggingFaceSource, "make_hot", fake_make_hot)
+    monkeypatch.setattr(CivitaiSource, "fetch_model", boom_fetch_model)
 
 
 # ---------------------------------------------------------------- C1: civitai import/delete wipe

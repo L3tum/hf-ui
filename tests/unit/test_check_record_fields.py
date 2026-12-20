@@ -181,12 +181,27 @@ def test_discover_head_commit_negative_ttl(monkeypatch):
     assert calls["n"] == 1, \
         "R8-L2: the second call must be a negative-cache hit"
 
-    with sizes.discover_cache_lock:
-        ts, val = sizes.discover_cache[("hf-head", "org/x")]
-        # Round-13 H-2: the cached miss answer is the raw None itself.
-        assert val is None
-        sizes.discover_cache[("hf-head", "org/x")] = (
-            time.time() - (discovery_mod.HEAD_MISS_TTL_SECONDS + 1), val)
+    # Arch #6 (themed review): time moves through the cache's own clock
+    # seam. The pre-Arch-#6 test rewrote the stored (timestamp, value)
+    # tuple inside sizes' cache dict by hand — the cache keeps its
+    # storage to itself now, which is the point of the finding.
+    shift = {"s": 0.0}
+    monkeypatch.setattr(sizes.discover_cache, "clock",
+                        lambda: time.time() + shift["s"])
+
+    def age(seconds):
+        shift["s"] += seconds
+
+    # Round-13 H-2: the cached miss answer is the raw None itself — the
+    # cache answers None (a hit), never the TTL_MISS sentinel.
+    assert sizes.discover_cache.get(("hf-head", "org/x")) is None
+
+    age(discovery_mod.HEAD_MISS_TTL_SECONDS - 1)
+    assert discovery_mod.discover_head_commit("org/x") is None
+    assert calls["n"] == 1, \
+        "R8-L2: the None answer lives the whole short window"
+
+    age(2)
     assert discovery_mod.discover_head_commit("org/x") is None
     assert calls["n"] == 2, \
         "a miss-cache entry past its short TTL must re-read"
@@ -201,11 +216,9 @@ def test_discover_head_commit_negative_ttl(monkeypatch):
     assert calls["n"] == 3
     assert discovery_mod.discover_head_commit("org/y") == "a" * 40
     assert calls["n"] == 3, "a fresh success must be cached"
+    assert sizes.discover_cache.get(("hf-head", "org/y")) == "a" * 40
 
-    with sizes.discover_cache_lock:
-        ts, val = sizes.discover_cache[("hf-head", "org/y")]
-        sizes.discover_cache[("hf-head", "org/y")] = (
-            time.time() - (discovery_mod.DISCOVER_TTL_SECONDS + 1), val)
+    age(discovery_mod.DISCOVER_TTL_SECONDS + 1)
     assert discovery_mod.discover_head_commit("org/y") == "a" * 40
     assert calls["n"] == 4, \
         "a success entry past DISCOVER_TTL_SECONDS must re-read"

@@ -29,9 +29,13 @@ per mechanism):
 
 Dependency direction (one-way, deliberately acyclic): THIS module
 imports from `hf_ui/oidc.py` (gate -> flow) — `verify_id_token`,
-`OIDCError`, `COOKIE_NAME`, and `_scrub` (the gate's backstop log
-needs the same scrubbing guarantee — imported rather than
-duplicated). `hf_ui/oidc.py` NEVER imports this module (grep-verifiable).
+`OIDCError`, `COOKIE_NAME`, and `scrub_oidc_message` (the gate's
+backstop log needs the same scrubbing guarantee — imported rather than
+duplicated, and shared LEGITIMATELY since Ponytail S2 renamed it from
+`_scrub`: an underscore name says "private", and duplicating the
+sanitizer is the drift the rename avoids). `hf_ui/oidc.py` NEVER
+imports this module (grep-verifiable; tests/unit/test_arch_leaves.py
+pins the no-underscore-import rule repo-wide).
 
 Wiring: server.py registers `auth_middleware` in the slot the old
 Basic-only `_auth_middleware` used to occupy; server.py's CSRF
@@ -54,11 +58,10 @@ from . import config
 # Gate -> flow (one-way, Arch Major-1): the gate verifies the session
 # cookie through the flow's verify_id_token, treats OIDCError as the
 # expected failure class, reuses the flow's COOKIE_NAME, and logs
-# through _scrub so the backstop warning carries the same scrubbing
-# guarantee as every message that escapes the flow (a private
-# cross-module import is acceptable here — duplicating the sanitizer
-# would drift).
-from .oidc import COOKIE_NAME, OIDCError, _scrub, verify_id_token
+# through scrub_oidc_message so the backstop warning carries the same
+# scrubbing guarantee as every message that escapes the flow. The
+# sanitizer is shared by NAME (public since Ponytail S2), not copied.
+from .oidc import COOKIE_NAME, OIDCError, scrub_oidc_message, verify_id_token
 
 log = logging.getLogger("hf_ui.auth")
 
@@ -77,7 +80,7 @@ def _basic_header_ok(request: Request) -> bool:
         ).decode()
         provided = request.headers.get("Authorization", "")
         return hmac.compare_digest(provided, expected)
-    except Exception:
+    except Exception:  # noqa: BLE001 — fail closed (Security L-3), never a 500
         return False
 
 
@@ -92,45 +95,69 @@ def _is_exempt(path: str) -> bool:
     return path == "/api/health" or path.startswith("/api/auth/")
 
 
-def is_authenticated(request: Request) -> bool:
+def is_authenticated(request: Request) -> str | None:
     """The middleware's own acceptance check — only MEANINGFUL in OIDC
     mode (config.oidc_configured() true): its sole caller is the auth
     gate, which consults it exclusively in the OIDC branch (the former
     server.index() caller was deleted with the gate-issued 302 —
     themed review). Non-OIDC modes have no OIDC session to check.
 
-    In OIDC mode: True when the hfui_oidc_token cookie VERIFIES
-    (verify_id_token against the issuer's JWKS — TTL-cached, so no
-    per-request network call), or, when the Basic vars are ALSO set,
-    when the `Authorization: Basic` header matches (the same
+    Returns the authenticated identity — the "actor" the audit log
+    attributes to the request (audit.py) — or None when
+    unauthenticated:
+    - OIDC cookie verifies -> the id_token's `sub` claim (OIDC's
+      stable user subject); a verified token WITHOUT a `sub` claim is
+      attributed to the sentinel `oidc-nosub` (themed review,
+      finding 6d: an authenticated user whose identity never reached
+      the app must not be conflated with open-mode `anonymous`
+      activity in the audit log);
+    - when the Basic vars are ALSO set, a matching
+      `Authorization: Basic` header (the escape-hatch path
+      auth_middleware accepts) -> the configured HF_UI_USERNAME.
+
+    In OIDC mode: authenticated when the hfui_oidc_token cookie
+    VERIFIES (verify_id_token against the issuer's JWKS — TTL-cached,
+    so no per-request network call), or, when the Basic vars are ALSO
+    set, when the `Authorization: Basic` header matches (the same
     escape-hatch path auth_middleware accepts).
 
     Gate-level backstop (themed review): ANY exception escaping the
     verification path that the OIDCError normalizers did not catch — a
     malformed IdP-served input, a raw library bug — fails CLOSED to
-    False (unauthenticated -> the gate's 401) instead of escaping to a
+    None (unauthenticated -> the gate's 401) instead of escaping to a
     500-class crash. The logged message is SCRUBBED: exception text may
     embed secrets (the same reason workflows.py runs util.scrub_error
     over its job-failure logs)."""
     token = request.cookies.get(COOKIE_NAME)
     if token:
         try:
-            verify_id_token(token,
-                            client_id=config.HF_UI_OIDC_CLIENT_ID,
-                            issuer=config.HF_UI_OIDC_ISSUER)
-            return True
+            claims = verify_id_token(token,
+                                    client_id=config.HF_UI_OIDC_CLIENT_ID,
+                                    issuer=config.HF_UI_OIDC_ISSUER)
+            # Finding 6d (themed review): an id_token that VERIFIES but
+            # carries no `sub` claim is not "anonymous" — that's an
+            # authenticated user whose identity never reached the app
+            # (token validation is intact, so this is a
+            # mis-attribution, not a security bypass). Attribute it to
+            # a distinct sentinel so audit.log entries are never
+            # conflated with open-mode anonymous activity.
+            sub = claims.get("sub")
+            return str(sub) if sub else "oidc-nosub"
         except OIDCError:
             pass   # invalid/expired cookie -> Basic fallback below
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 — fail closed, never a 500
             # Backstop for the UNEXPECTED failure classes only:
             # OIDCError above keeps the escape-hatch fall-through for
             # the expected ones. Fails closed -> no bypass, and no
             # exception may escape to a 500-class crash.
             log.warning("id_token verification raised unexpectedly "
-                        "(treated as unauthenticated): %s", _scrub(e))
-            return False
-    return bool(config.HF_UI_USERNAME and config.HF_UI_PASSWORD
-                and _basic_header_ok(request))
+                        "(treated as unauthenticated): %s",
+                        scrub_oidc_message(e))
+            return None
+    if config.HF_UI_USERNAME and config.HF_UI_PASSWORD \
+            and _basic_header_ok(request):
+        return config.HF_UI_USERNAME
+    return None
 
 
 async def auth_middleware(request: Request, call_next: Callable) -> Response:
@@ -177,8 +204,13 @@ async def auth_middleware(request: Request, call_next: Callable) -> Response:
         # in-flight request included) for up to ~20-40 s against a slow
         # or unreachable IdP. anyio is already a dependency via
         # FastAPI.
-        if await anyio.to_thread.run_sync(
-                lambda: is_authenticated(request)):
+        actor = await anyio.to_thread.run_sync(
+                lambda: is_authenticated(request))
+        if actor:
+            # Audit attribution: the identity the gate just accepted
+            # (the OIDC `sub` claim or the Basic username) rides along
+            # on the request for the audit emissions in server.py.
+            request.state.actor = actor
             return await call_next(request)
         # Unauthenticated `GET /`: the redirect IS the UX — the
         # browser's entry point gets the login flow (the IdP flow entry
@@ -200,4 +232,9 @@ async def auth_middleware(request: Request, call_next: Callable) -> Response:
         return JSONResponse(status_code=401,
                             content={"error": "authentication required"},
                             headers={"WWW-Authenticate": 'Basic realm="hf-ui"'})
+    # Audit attribution: the configured user in Basic mode, "anonymous"
+    # in open mode (the documented attribution for unattributable
+    # commands — see audit.py).
+    request.state.actor = (config.HF_UI_USERNAME
+                          if config.HF_UI_USERNAME else "anonymous")
     return await call_next(request)

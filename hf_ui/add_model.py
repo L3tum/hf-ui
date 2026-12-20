@@ -10,6 +10,7 @@ lifespan-scoped runner slot, exactly like
 discovery.import_one(st, ...) receives its StateStore).
 """
 import logging
+import traceback
 from dataclasses import dataclass
 
 from . import discovery
@@ -65,7 +66,8 @@ class AddRefusal:
 def add_one(*, source: str, name: str | None, local_dir: str | None,
             include: str | None, revision: str | None,
             note: str | None,
-            runner: JobRunner) -> tuple[dict | None, AddRefusal | None]:
+            runner: JobRunner,
+            actor: str = "anonymous") -> tuple[dict | None, AddRefusal | None]:
     """Add (track + queue the download of) ONE model — the operation
     core POST /api/models delegates to (Arch Major-2, themed
     project-wide review).
@@ -215,15 +217,59 @@ def add_one(*, source: str, name: str | None, local_dir: str | None,
         return None, AddRefusal(reason="", status_code=409,
                                 candidates=e.candidates)
     except RemoteLookupError as e:
-        # Arch Minor 3: sources surface remote lookup failures as
-        # RemoteLookupError (one exception type, library-agnostic).
+        # Arch Minor 3 + Arch #7 completion (themed review): sources
+        # surface remote failures as RemoteLookupError (one exception
+        # type, library-agnostic), and MalformedUpstreamError — its
+        # subclass — covers an unusable payload (non-JSON body, non-JSON
+        # object, missing `id`). Both are taxonomy class (b) UPSTREAM:
+        # the client did nothing wrong and a retry can succeed, so this
+        # answers 502, NOT the 400 it used to. A Civitai outage wearing a
+        # 400 told the operator their model name was bad and taught
+        # clients not to retry an outage; the table above the static dir
+        # (hf_ui/server.py) is the contract, tests/api/
+        # test_error_taxonomy.py pins it, and the body stays the single
+        # {"error"} envelope with the message scrubbed + truncated.
         log.warning("resolve failed (remote): %s", e)
         return None, AddRefusal(
             reason=scrub_error(f"remote lookup failed: {e}")[:ERR_RESPONSE_MAX],
-            status_code=400)
-    except (ValueError, RuntimeError, KeyError) as e:
-        # F6: KeyError = malformed upstream response (e.g. Civitai JSON
-        # missing `id`) -> clean 400, not a 500.
+            status_code=502)
+    except (KeyError, IndexError, TypeError) as e:
+        # F6 (kept) + Arch #7 completion: these three are what reading an
+        # unexpected upstream PAYLOAD raises — Civitai returning an
+        # object without `id`, an `items` element that is not an object,
+        # a list where an object was expected. The payload is theirs,
+        # so this is class (b) -> 502, never a 400 that blames the
+        # client's search string and never the 500 it was before the F6
+        # catch. The named guards in sources/civitai.py resolve() /
+        # _search() cover the known shapes with a readable reason; this
+        # arm catches the surprise, and the warning below carries the
+        # traceback so a genuine bug in OUR parsing stays findable
+        # (class (c) would be a 500 — see the reconciliation note; no
+        # reachable KeyError in src.resolve() reads our own dict).
+        log.warning("resolve raised a payload-shape error: %s",
+                    scrub_error(traceback.format_exc()))
+        return None, AddRefusal(
+            reason=scrub_error(
+                f"malformed upstream response: {e}")[:ERR_RESPONSE_MAX],
+            status_code=502)
+    except RuntimeError as e:
+        # Class (b): a source adapter raises RuntimeError for UPSTREAM
+        # STATE a client cannot fix (e.g. "Civitai model N has no
+        # versions"); our own validation raises ValueError, so a
+        # RuntimeError reaching here is never the client's fault. Kept
+        # separate from ValueError so the (a) arm below stays exactly as
+        # strict as it looks.
+        log.warning("resolve failed (upstream state): %s", e)
+        return None, AddRefusal(
+            reason=scrub_error(str(e))[:ERR_RESPONSE_MAX], status_code=502)
+    except ValueError as e:
+        # Class (a) CLIENT — and after the split above this arm really
+        # does mean "you can fix this by changing your request": the
+        # HF repo-id shape ("expected '<org>/<repo>'") and Civitai's
+        # "no Civitai model found for 'X'". MalformedUpstreamError is
+        # ALSO a ValueError, but the RemoteLookupError arm above is
+        # listed first, so the more specific class wins (that ordering
+        # is pinned in tests/api/test_error_taxonomy.py).
         return None, AddRefusal(
             reason=scrub_error(str(e))[:ERR_RESPONSE_MAX], status_code=400)
     finally:
@@ -294,7 +340,10 @@ def add_one(*, source: str, name: str | None, local_dir: str | None,
         **meta,
     )
     st.upsert(rec)
-    if not runner.submit(mid, job_download, mid):
+    # `actor` (the requester's audit identity, from the route) rides
+    # through submit() into job_download's job-lifecycle + state-change
+    # audit events.
+    if not runner.submit(mid, job_download, mid, actor=actor):
         # F3: submit() returns False for TWO reasons — runner closed
         # (terminal) vs a job with the same key already in flight (two
         # concurrent adds of the same NEW model both passed the

@@ -3,9 +3,12 @@
 The Logs tab in the UI reads this buffer — it is a mirror of what the
 process already writes to stdout/stderr via the root StreamHandler
 (server.py's logging.basicConfig), NOT a second logging pipeline: a
-RingBufferHandler is attached to the "hf_ui" package logger at server
-import time, so every hf_ui.* record that propagates (propagate=True is
-the logging default) lands here too.
+RingBufferHandler is attached to the "hf_ui" package logger at app
+lifespan startup (server._configure_logging — Arch #8, themed review:
+moved off module import so importing the app object no longer mutates
+the host process's logging), so every hf_ui.* record that propagates
+(propagate=True is the logging default) lands here too. install()
+itself stays idempotent for direct/test use.
 
 Bounded by design: MAX_ENTRIES lines, then oldest-drop. Memory-only —
 a restart clears it (the docker logs remain the durable copy).
@@ -14,6 +17,7 @@ import logging
 import threading
 from collections import deque
 
+from . import events
 from .util import scrub_error
 
 # ~1000 formatted lines; a line is short (formatter caps nothing, but
@@ -54,17 +58,40 @@ class RingBufferHandler(logging.Handler):
             return
         with _lock:
             _seq += 1
-            _buf.append({"seq": _seq, "ts": ts,
-                         "level": record.levelname, "src": record.name,
-                         "msg": msg})
+            # SSE (research-sse §2 point B): build the entry FIRST and
+            # hand the SAME dict to the event bus after the append —
+            # it is immutable from here on (no copy needed). The bus
+            # never raises (events.enqueue_log contract), so this
+            # preserves emit()'s "logging must never raise into the
+            # app" contract.
+            entry = {"seq": _seq, "ts": ts,
+                     "level": record.levelname, "src": record.name,
+                     "msg": msg}
+            _buf.append(entry)
+        events.enqueue_log(entry)
 
 
 def install() -> logging.Handler:
     """Attach the ring-buffer handler to the "hf_ui" logger (idempotent —
-    module import must be repeatable under test re-imports). Returns the
-    handler so the caller can attach extra filters (server.py adds its
-    log-injection filter)."""
+    module import must be repeatable under test re-imports; Arch #8's
+    lifespan startup may re-run it, and a second lifespan cycle in one
+    process must not double-capture). Returns the handler so the caller
+    can attach extra filters (server.py adds its log-injection filter).
+
+    Pin the "hf_ui" logger level to at most INFO while attaching.
+    Before Arch #8 (themed review) that visibility came for free from
+    server.py's import-time ``basicConfig(level=INFO)`` on the ROOT
+    logger; with logging setup now behind app startup (where
+    basicConfig is a no-op if the host process — e.g. pytest's
+    capturing plugin — already has root handlers), the ring could
+    otherwise silently capture NOTHING. Setting "hf_ui" itself (not
+    root) is the narrower choice: the buffer's contract is to mirror
+    hf_ui.* records, and host-process logger levels stay untouched.
+    NOTSET or anything above INFO would drop INFO records, so both are
+    raised to INFO; a deliberately deeper (DEBUG) setting is kept."""
     logger = logging.getLogger("hf_ui")
+    if logger.level == logging.NOTSET or logger.level > logging.INFO:
+        logger.setLevel(logging.INFO)
     for h in logger.handlers:
         if isinstance(h, RingBufferHandler):
             return h

@@ -549,9 +549,12 @@ def test_search_non_dict_items_entries_filtered_or_malformed(monkeypatch):
 
 def test_api_get_non_dict_json_raises_malformed_value_error(monkeypatch):
     """m5: a 200 response whose JSON is NOT an object (e.g. a list) must
-    raise ValueError mentioning 'malformed upstream' — the add route
-    maps it to a clean 400. Pre-fix it blew up later as
-    AttributeError: 'list' object has no attribute 'get' -> 500."""
+    raise ValueError mentioning 'malformed upstream' — pre-fix it blew up
+    later as AttributeError: 'list' object has no attribute 'get' -> 500.
+    Arch #7 completion: the class is still a ValueError (this pin holds
+    unchanged) but it is now the NAMED MalformedUpstreamError subclass, so
+    the add route answers 502 (upstream payload) instead of the 400 this
+    docstring used to promise."""
     import hf_ui.sources.civitai as civ
 
     class _ListResponse:
@@ -609,14 +612,15 @@ def test_startup_roots_conflict_still_starts_without_cli_warning(monkeypatch,
     """Ponytail D1 (themed review, round 4): with MODEL_ROOT and
     HOT_MODEL_ROOT the SAME directory, main() no longer prints the
     warning on the CLI startup path — the CLI-side duplicate print
-    was deleted because the SERVER MODULE owns that print
-    (hf_ui/server.py's module-level log.warning at import time;
-    main() only passes the 'hf_ui.server:app' STRING to uvicorn, so
-    this in-process pin cannot observe it — and must not). The
-    server-side print stays pinned by the subprocess-import suite:
-    tests/api/test_oidc_auth.py's TestStartupWarning pins
-    test_roots_conflict_warns_at_import (the warning fires on
-    server import) + test_distinct_roots_no_conflict_warning
+    was deleted because the SERVER MODULE owns that print through its
+    single startup function (hf_ui/server.py's _startup_warnings, run
+    at app lifespan startup — Arch #8, themed review: moved off
+    module import; main() only passes the 'hf_ui.server:app' STRING
+    to uvicorn, so this in-process pin cannot observe it — and must
+    not). The server-side print stays pinned by the subprocess-
+    startup suite: tests/api/test_oidc_auth.py's TestStartupWarning
+    pins test_roots_conflict_warns_at_startup (the warning fires once
+    per lifespan boot) + test_distinct_roots_no_conflict_warning
     (control). This pin: main() STILL starts in the conflicting
     configuration (code None, uvicorn.run reached — serving
     local_dir records directly from $HOT_MODEL_ROOT is an approved

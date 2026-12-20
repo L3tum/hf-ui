@@ -301,3 +301,224 @@ test("glue: probe failure falls back to open mode -> Basic prompt still fires on
   assert.equal(r.status, 401, "the single retry (fresh header) is still 401");
   assert.equal(h.state.windowLocationHref, "", "no navigation in open mode");
 });
+
+// ---------------- Bugs LOW-2 / LOW-3: the live-update wiring harness
+// setTab() / pollLogs() / pollActivity() and the SSE log-delivery path
+// sit OUTSIDE both marked regions (they are DOM-, timer- and fetch-bound),
+// so the extraction above cannot reach them — which is exactly how the
+// two live-update defects survived: Bugs LOW-2 (the poll and the stream
+// both append the same rows) and Bugs LOW-3 (the first-open catch-up
+// poll can never run). This harness slices those top-level functions out
+// of the SAME extracted script and evaluates them over the pure block
+// with a fake $/fetch/clock, so the interleaving of the two delivery
+// paths and the tab-bar catch-up run AS WRITTEN. The view sinks
+// (appendLogEntries/appendActivityEvents) are recorded rather than
+// rendered: they are pure DOM, and what is under test is who may append,
+// in what order, with what cursor.
+// Convention the slice relies on: a top-level function in this file
+// closes with `}` at column 0 — asserted through brace balance, so an
+// edit that breaks the convention fails LOUDLY instead of running a
+// truncated body.
+const scriptSrc = html.match(/<script>([\s\S]*?)<\/script>/)[1];
+
+function sliceTopLevel(name) {
+  const at = scriptSrc.search(new RegExp(`^(?:async )?function ${name}\\(`, "m"));
+  assert.ok(at >= 0, `${name}() is gone from index.html — the wiring harness cannot run it`);
+  const close = scriptSrc.indexOf("\n}", at);
+  assert.ok(close > at, `${name}() has no column-0 closing brace — the slice convention broke`);
+  const body = scriptSrc.slice(at, close + 2);
+  const opened = (body.match(/\{/g) || []).length;
+  const closed = (body.match(/\}/g) || []).length;
+  assert.equal(opened, closed, `${name}() slice is brace-imbalanced — wrong span sliced`);
+  return body;
+}
+
+// Returns { h, calls, logRows, activityRows, intervals, settle, flush }.
+// `h` is the wiring scope (the sliced functions + closure accessors for
+// logsTimer/activityTimer/lastLogSeq/lastActivitySeq/sseAlive). api()
+// PARKS each request, so a test decides WHEN a response lands — the whole
+// point of the interleaving pins. `flush()` drains the poll's
+// continuation (its await resumes as a microtask).
+function buildWiring(names = ["setTab", "pollLogs", "pollActivity", "ingestLogBatch"]) {
+  const slices = names.map(sliceTopLevel).join("\n\n");
+  const calls = [];
+  const logRows = [];
+  const activityRows = [];
+  const intervals = [];
+  const parked = [];
+  const els = new Map();
+  const $ = (id) => {
+    if (!els.has(id)) els.set(id, { hidden: false, textContent: "", classList: { toggle: () => {} } });
+    return els.get(id);
+  };
+  const api = (url) => {
+    calls.push(url);
+    return new Promise((resolve) => parked.push(resolve));
+  };
+  const settle = (body, status = 200) => {
+    const resolve = parked.shift();
+    assert.ok(resolve, "settle(): no in-flight request to answer");
+    resolve({ status, body });
+  };
+  const h = new Function(
+    "$", "api", "setInterval", "appendLogEntries", "appendActivityEvents",
+    pureBlock + "\n\n" + slices + `
+  let logsTimer = null, activityTimer = null;
+  let lastLogSeq = 0, lastActivitySeq = 0, sseAlive = false;
+  return { ${names.join(", ")},
+    get logsTimer() { return logsTimer; },
+    get activityTimer() { return activityTimer; },
+    get lastLogSeq() { return lastLogSeq; }, set lastLogSeq(v) { lastLogSeq = v; },
+    get lastActivitySeq() { return lastActivitySeq; }, set lastActivitySeq(v) { lastActivitySeq = v; },
+    get sseAlive() { return sseAlive; }, set sseAlive(v) { sseAlive = v; } };`,
+  )(
+    $, api,
+    (fn, ms) => { intervals.push({ fn, ms, id: intervals.length + 1 }); return intervals[intervals.length - 1]; },
+    (entries) => { logRows.push(...entries); },
+    (entries) => { activityRows.push(...entries); },
+  );
+  return {
+    h, calls, logRows, activityRows, intervals, settle,
+    flush: () => new Promise((resolve) => setTimeout(resolve, 0)),
+  };
+}
+
+const logEntry = (seq) => ({ seq, ts: "00:00:00", level: "info", src: "hf_ui", msg: `line ${seq}` });
+const auditEntry = (seq) => ({ seq, ts: "00:00:00", actor: "tom", action: `act${seq}`, result: "ok" });
+
+// The defect: both delivery paths read the cursor for their `after=`
+// BEFORE the await and committed it AFTER, so whenever they overlapped the
+// second one re-appended rows the first had already painted. The server
+// guarantees both speak ONE seq space (tests/api/test_sse_events.py spec
+// item 5: the SSE log batches carry the same seq values GET /api/logs
+// serves, "the client cursor dedupes") — it is the client that never
+// honoured it.
+test("Bugs LOW-2: a poll that lands after the SSE batch already rendered its rows adds nothing", async () => {
+  const w = buildWiring();
+  w.h.sseAlive = false;                 // polling fallback (basic mode)
+  w.h.setTab("logs");                   // arms the interval + the catch-up poll
+  assert.match(w.calls[0], /\/api\/logs\?after=0$/, "the poll asks for the cursor it read");
+  w.h.sseAlive = true;                  // the stream opens while the poll is in flight
+  w.h.ingestLogBatch([logEntry(1), logEntry(2), logEntry(3)], 3);
+  w.settle({ entries: [logEntry(1), logEntry(2), logEntry(3), logEntry(4)], last: 4 });
+  await w.flush();
+  assert.deepEqual(w.logRows.map((e) => e.seq), [1, 2, 3, 4],
+    "exactly one row per event, in order — the stale poll body may only contribute seq 4");
+  assert.equal(w.h.lastLogSeq, 4);
+});
+
+test("Bugs LOW-2: the same interleave the other way round (poll first, stream second) stays one row per event", async () => {
+  const w = buildWiring();
+  w.h.sseAlive = false;
+  w.h.setTab("logs");
+  w.settle({ entries: [logEntry(1), logEntry(2), logEntry(3), logEntry(4)], last: 4 });
+  await w.flush();
+  w.h.ingestLogBatch([logEntry(1), logEntry(2), logEntry(3)], 3);
+  assert.deepEqual(w.logRows.map((e) => e.seq), [1, 2, 3, 4],
+    "the stream's re-delivery of 1..3 must be dropped, not appended");
+  assert.equal(w.h.lastLogSeq, 4, "an entirely-old batch must not rewind the cursor");
+});
+
+test("Bugs LOW-2: a stale poll response cannot rewind the cursor and re-admit rendered rows", async () => {
+  const w = buildWiring();
+  w.h.sseAlive = false;
+  w.h.setTab("logs");                   // in flight: after=0
+  w.h.ingestLogBatch([logEntry(1), logEntry(2)], 2);
+  w.settle({ entries: [], last: 1 });   // a response from the OLD high-water
+  await w.flush();
+  assert.equal(w.h.lastLogSeq, 2, "the cursor stays at the stream's 2, not the stale 1");
+  w.h.sseAlive = true;
+  w.h.ingestLogBatch([logEntry(3)], 3);
+  assert.deepEqual(w.logRows.map((e) => e.seq), [1, 2, 3]);
+});
+
+test("Bugs LOW-2: two overlapping Activity polls for the same window render one row per event", async () => {
+  // Activity has no SSE path at all, so its duplicates come from the 4 s
+  // interval firing while an earlier poll is still awaiting (neither poll
+  // has an in-flight guard): both request the same `after=`, both append.
+  const w = buildWiring();
+  w.h.setTab("activity");
+  const tick = w.intervals.find((i) => i.ms === 4000);
+  assert.ok(tick, "the Activity interval must be armed lazily by the first open");
+  tick.fn();                            // overlapping tick, same cursor
+  assert.equal(w.calls.filter((c) => c.startsWith("/api/audit")).length, 2);
+  w.settle({ entries: [auditEntry(1), auditEntry(2)], last: 2 });
+  w.settle({ entries: [auditEntry(1), auditEntry(2)], last: 2 });
+  await w.flush();
+  assert.deepEqual(w.activityRows.map((e) => e.seq), [1, 2],
+    "the second copy of the same window must render nothing");
+  assert.equal(w.h.lastActivitySeq, 2);
+});
+
+test("the clear-view -1 marker still re-baselines without replaying (now through the dedupe)", async () => {
+  const w = buildWiring();
+  w.h.setTab("logs");
+  w.settle({ entries: [logEntry(1)], last: 1 });
+  await w.flush();
+  w.h.lastLogSeq = -1;                  // what $("logs-clear") does
+  const poll = w.h.pollLogs();
+  assert.match(w.calls[1], /\/api\/logs\?after=-1$/, "the marker goes out as the cursor");
+  w.settle({ entries: [logEntry(2), logEntry(3)], last: 3 });
+  await poll;
+  assert.deepEqual(w.logRows.map((e) => e.seq), [1],
+    "the backlog below the marker is NOT replayed into the cleared view");
+  assert.equal(w.h.lastLogSeq, 3, "the cursor re-baselines onto the server high-water");
+});
+
+// The dead code: setTab() called pollLogs()/pollActivity() BEFORE
+// assigning the lazy interval, and both polls open with
+// `if (!logsTimer || …) return` — so on the FIRST open of a tab the
+// "catch up immediately" call was rejected by its own idle guard and the
+// panel stayed empty until the first 4 s tick. Made reachable (not
+// deleted): for Activity that tick is the only path to any content at
+// all (audit events are not streamed), so the dead call was 4 s of empty
+// panel, not a duplicate-fetch optimisation.
+test("Bugs LOW-3: the first open of the Activity tab catches up immediately, not on the first tick", async () => {
+  const w = buildWiring(["setTab", "pollLogs", "pollActivity"]);
+  w.h.setTab("activity");
+  assert.equal(w.calls.length, 1,
+    "setTab('activity') must issue its catch-up request at once — a poll that "
+    + "cannot get past its own idle guard is dead code (it ran before activityTimer existed)");
+  assert.match(w.calls[0], /^\/api\/audit\?after=0$/);
+  assert.ok(w.h.activityTimer, "the lazy interval is still armed on first open");
+  assert.equal(w.intervals.length, 1, "exactly one interval armed, lazily");
+  w.settle({ entries: [auditEntry(1)], last: 1 });
+  await w.flush();
+  assert.deepEqual(w.activityRows.map((e) => e.seq), [1], "the catch-up really renders");
+});
+
+test("Bugs LOW-3: opening the Logs tab catches up immediately too (and arms one lazy interval)", async () => {
+  const w = buildWiring();
+  w.h.setTab("logs");
+  assert.equal(w.calls.length, 1, "setTab('logs') must catch up immediately");
+  assert.match(w.calls[0], /^\/api\/logs\?after=0$/);
+  assert.ok(w.h.logsTimer, "the lazy interval is still armed on first open");
+  assert.equal(w.intervals.length, 1);
+  w.settle({ entries: [], last: 0 });
+  await w.flush();
+});
+
+test("Bugs LOW-3: re-opening a tab still catches up and does NOT arm a second interval", async () => {
+  const w = buildWiring(["setTab", "pollLogs", "pollActivity"]);
+  w.h.setTab("activity");
+  w.settle({ entries: [], last: 0 });
+  await w.flush();
+  w.h.setTab("models");                 // hides both panels (the interval idles out)
+  w.h.setTab("activity");               // second open: the timer already exists
+  assert.equal(w.intervals.length, 1, "the lazy guard still arms the interval only once");
+  assert.equal(w.calls.filter((c) => c.startsWith("/api/audit")).length, 2, "both opens caught up");
+});
+
+test("Bugs LOW-3: the catch-up keeps the idle guard honest — no request while the panel is closed", async () => {
+  const w = buildWiring(["setTab", "pollLogs", "pollActivity"]);
+  w.h.setTab("activity");
+  w.settle({ entries: [], last: 0 });
+  await w.flush();
+  w.h.setTab("models");                 // both panels hidden
+  const tick = w.intervals.find((i) => i.ms === 4000);
+  tick.fn();
+  tick.fn();
+  await w.flush();
+  assert.equal(w.calls.filter((c) => c.startsWith("/api/audit")).length, 1,
+    "the interval keeps running while hidden but must idle out (no fetch)");
+});

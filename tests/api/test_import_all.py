@@ -393,9 +393,15 @@ def test_import_all_runner_shutdown_refusal_returns_shutdown_message(
     # rest of the suite never sees this closed instance.
     server.runner.shutdown(wait=False)
     r = client.post("/api/discovered/import-all")
-    assert r.status_code == 202, r.text
-    assert r.json() == {"queued": False,
-                        "reason": "server is shutting down"}
+    # FINDING 2 (Arch nit, themed review): the shutdown-window contract is
+    # 503 + {"error": ...} on EVERY queue route now — the same envelope
+    # add_one already used for "not accepting work". The old pin asserted
+    # 202 + {"queued": false, "reason": ...}, which told a client "your
+    # request was accepted and merely did nothing" when the truth is that
+    # no work will ever be accepted again; the full reasoning lives in
+    # tests/api/test_error_envelope.py's shutdown decision note.
+    assert r.status_code == 503, r.text
+    assert r.json() == {"error": "server is shutting down"}
     # The refusal came from the _closed branch, not the key-held branch:
     # the jobs.py log line names it.
     assert "runner is shut down, rejecting job: import-all" in caplog.text

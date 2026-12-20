@@ -1,10 +1,32 @@
-"""Record schema + status vocabulary for the model state file."""
-from typing import TypedDict
+"""Record schema + status vocabulary for the model state file.
+
+Arch #4 (themed review, High): this module keeps the STATIC shape (the
+`ModelRecord` annotation mypy reads) and the status vocabulary, and is a
+deliberate zero-dependency leaf (imports only `typing`) because ~a dozen
+modules need those. The RUNTIME rules for the same fields — type,
+nullability, required/optional, default, allowed keys — are declared
+once in hf_ui/schema.py `FIELDS`, which imports this module (never the
+other way round) and is read by BOTH state edges: `StateStore._load`
+(heal untrusted/hand-edited values) and `upsert`/`update` (refuse to
+persist what the store cannot vouch for). Keeping a TypedDict next to a
+runtime table is the one duplication Python forces here (a TypedDict
+cannot be synthesised from data in a way a type checker understands), so
+the agreement of the two is pinned by a test, not by discipline:
+tests/unit/test_followup_pins.py::test_record_schema_owners_agree.
+"""
+from typing import Any, TypedDict
 
 
 # Arch Major 4: single typed owner of the record schema — state.new_record()
 # fills these fields with their defaults; server._enrich adds `busy` for
 # the UI (not persisted). TypedDict: zero runtime cost.
+#
+# Arch #4 caveat, so nobody reads this as enforcement: `total=False` makes
+# EVERY field optional to the type checker, and `StateStore.update(**
+# fields)` takes **fields: Any, so no static check could ever see a
+# wrong-typed or misspelled write. That is why the enforcement below lives
+# in hf_ui/schema.py at RUNTIME (the store's read and write edges) — the
+# annotation here documents the shape, the schema defends it.
 class ModelRecord(TypedDict, total=False):
     id: str | None
     source: str | None
@@ -24,7 +46,13 @@ class ModelRecord(TypedDict, total=False):
     # User's free-form note about the model; editable at any time, even
     # while a job is running; None = no note.
     note: str | None
-    files: list[dict]
+    # Per-file manifests, built by this app from a remote payload
+    # (`sources/civitai.version_files_as_records`): {"name", "api_name",
+    # "size_bytes", "sha256"}. `dict[str, Any]` because the VALUES are
+    # the API's — each of those four can arrive as None (a missing hash)
+    # — so the honest rule for this field, on both schema edges, is "a
+    # list of objects" (schema.py `elem=(dict,)`), not a nested shape.
+    files: list[dict[str, Any]]
     hot: bool
     status: str
     message: str
@@ -65,7 +93,9 @@ BUSY_STATUSES = {"pending", "downloading", "updating", "making_hot", "deleting"}
 # app ever writes: BUSY_STATUSES + the terminal "done"/"error". Records
 # carrying anything else in state.json (missing key, list/dict/int/
 # None, unknown string — hand-edited file) are healed to "error" at
-# load time by StateStore._load.
+# load time by StateStore._load, through the `status` entry of
+# hf_ui/schema.py FIELDS (Arch #4: the vocabulary is declared here, the
+# heal rule is declared there and imports this constant).
 KNOWN_STATUSES = BUSY_STATUSES | {"done", "error"}
 
 # Statuses in which files are actively being written — check-all skips

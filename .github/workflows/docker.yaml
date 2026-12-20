@@ -91,6 +91,14 @@ jobs:
       - name: Lint with ruff
         run: ruff check hf_ui/ tests/
 
+      # Arch #4 (themed review, High): static enforcement of the state
+      # boundary. mypy (pinned in requirements-dev.txt) runs `mypy.ini`,
+      # which checks hf_ui/schema.py + hf_ui/state.py + hf_ui/records.py
+      # under `strict` — the three modules that own state.json, the
+      # app's only library record. Scope and the 3.13 note: see mypy.ini.
+      - name: Type-check the state boundary (mypy)
+        run: python -m mypy
+
       # Tests M1: pin the client-side esc()/humanSize/fmtDate helpers
       # with the built-in Node runner (ubuntu-latest ships Node.js
       # preinstalled, so no setup-node action is needed). The test file
@@ -100,8 +108,15 @@ jobs:
       # Node.js v22, `node --test` treats positional args as globs (a
       # bare directory fails with MODULE_NOT_FOUND), and Node's docs
       # recommend quoting the pattern to keep Node doing the matching.
-      - name: Frontend helper pins (node --test)
-        run: node --test "tests/frontend/*.test.mjs"
+      # Themed review (Tests suggestion: JS coverage): the npm script is
+      # the same `node --test` run PLUS the built-in V8 coverage gate, so
+      # the frontend suite cannot rot into "green but unmeasured". The
+      # thresholds are in package.json and sit just under today's
+      # measured 100 lines / 97.0 branch / 97.8 funcs; the gate exits 1 on
+      # a drop. Coverage is attributed to the .test.mjs harnesses (they
+      # eval the extracted inline JS), not to index.html itself.
+      - name: Frontend helper pins (node --test + coverage gate)
+        run: npm run test:js:coverage
 
       # R11-LintM1 (Lint M1): eslint gate over the inline <script> in
       # index.html (eslint.config.mjs + scripts/lint-js.mjs; the script
@@ -153,6 +168,14 @@ jobs:
 
       - name: Lint with ruff
         run: ruff check hf_ui/ tests/
+
+      # Arch #4: same state-boundary type gate as the 3.12 leg. Both
+      # legs must agree, so mypy.ini pins `python_version = 3.12` (the
+      # Docker image's version) — otherwise a typeshed difference
+      # between the two interpreters could make one leg fail on code
+      # neither commit touched. Verified with the 3.12 and 3.13 targets.
+      - name: Type-check the state boundary (mypy)
+        run: python -m mypy
 
   docker-image:
     name: Build and smoke-run the Docker image

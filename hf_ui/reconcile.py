@@ -13,8 +13,7 @@ import os
 from . import config
 from . import state as state_mod
 from .records import BUSY_STATUSES
-from .sources.civitai import model_dirname
-from .util import part_leftovers
+from .sources import SOURCES
 
 log = logging.getLogger("hf_ui.reconcile")
 
@@ -41,71 +40,29 @@ def _reconcile_interrupted_jobs() -> None:
 
 
 def _clean_stale_part_files() -> None:
-    """Remove *.part files (and their .part.meta resume sidecars) left by
-    an interrupted Civitai download.
+    """Remove the temp leftovers an interrupted download left in each
+    provider's cold root (Arch #3, themed review, Medium).
 
-    Civitai downloads stream to <dest>.part then os.replace(); at startup
-    no job is running, so any .part file is from a dead process. Keeping
-    the partial file across a restart would let a stale byte-prefix from
-    a DIFFERENT server lifetime poison a resumed download, so we clean
-    both at boot (resume only works within one server lifetime).
+    This used to hardcode Civitai's *.part + .part.meta convention and
+    import model_dirname from sources/civitai.py — reconcile's weld to
+    the concrete class (the same Arch #3 problem as discovery.py's seven
+    concrete imports). The policy is the PROVIDER's now: every
+    registered source sweeps its own root through the
+    ModelSource.sweep_stale_temp_files hook (CivitaiSource carries the
+    full R11-BugsL2/F-A recorded-file protection there; sources without
+    download residue default to a no-op), and `records` is passed in so
+    no source touches the state singleton (Arch M3).
 
-    R11-BugsL2: mirrors the R10-H2 rule from CivitaiSource's
-    _prune_stale_files — a remote file LEGITIMATELY named *.part (e.g.
-    weights.bin.part, which _sanitize_filename allows) is a COMPLETED
-    file recorded in some record's files[]; the startup sweep must not
-    unlink it. The recorded-file-name set is keyed by the SAME on-disk
-    dir the download path resolves to — model_dirname(): the
-    record's civitai_dir when present, else the
-    {civitai_model_id}-{slugify(name)} fallback (F-A (themed
-    project-wide review): keying ONLY on civitai_dir left records
-    lacking that field — legacy or hand-edited state.json — out of
-    the index entirely, so their completed file legitimately named
-    *.part in the fallback dir was unlinked at every boot, silently).
-    A .part file whose basename appears in its own dir's recorded set
-    is skipped entirely (no unlink of the file AND no unlink of P +
-    '.meta' — sidecars belong to temp files only; a completed file
-    named x.part has no resume sidecar). A genuine temp file (X.part
-    whose FINAL file would be X) is never in the recorded set, so it
-    and its sidecar are still deleted as before (weights.bin.part is
-    recorded, but weights.bin.part.part — the temp file of a download
-    of a file NAMED weights.bin.part — is not, and is swept).
+    The pass order and the function NAME are pinned by the startup
+    tests (tests/unit/test_startup_recovery.py, test_round11_pins.py)
+    and by run_startup_reconciliation below — both keep calling THIS
+    wrapper. The two Civitai hosts share one root, so Civitai's sweep
+    runs twice; it is idempotent (the second pass sees only the
+    recorded *.part files it deliberately keeps).
     """
-    if not os.path.isdir(config.CIVITAI_DIR_COLD):
-        return
-    # R11-BugsL2 / F-A (themed project-wide review): per-on-disk-dir
-    # set of recorded (completed) file names — keyed by model_dirname()
-    # (civitai_dir when present, else the
-    # {civitai_model_id}-{slugify(name)} fallback the download path
-    # resolves to), from every record that CAN have a Civitai on-disk
-    # dir (civitai_dir or civitai_model_id — a plain HF record must
-    # not pollute the index with a bogus "None-<slug>" key) and a
-    # files list (a hand-edited state.json can hold anything else —
-    # skip it).
-    recorded_by_dir: dict[str, set[str]] = {}
-    for rec in state_mod.store().models().values():
-        if not (rec.get("civitai_dir") or rec.get("civitai_model_id")):
-            continue
-        files = rec.get("files")
-        if isinstance(files, list):
-            recorded_by_dir.setdefault(model_dirname(rec), set()).update(
-                f.get("name") for f in files if isinstance(f, dict))
-    for part in glob.glob(os.path.join(config.CIVITAI_DIR_COLD, "*", "*.part")):
-        # The glob is <COLD>/<civitai-dir>/<name>.part — the civitai dir
-        # is the parent dir's basename.
-        civ_dir = os.path.basename(os.path.dirname(part))
-        # R11-BugsL2 (judgment now shared via util.part_leftovers —
-        # Ponytail S3): a recorded completed file legitimately named
-        # *.part is NOT a leftover — skip it entirely (do NOT unlink P
-        # and do NOT unlink P + '.meta': a completed file has no
-        # sidecar of its own).
-        if not part_leftovers([os.path.basename(part)],
-                              recorded_by_dir.get(civ_dir, set())):
-            continue
-        for p in (part, part + ".meta"):
-            with contextlib.suppress(OSError):
-                os.unlink(p)
-                log.info("removed stale partial download: %s", p)
+    records = state_mod.store().models()
+    for src in SOURCES.values():
+        src.sweep_stale_temp_files(records)
 
 
 def _clean_stale_state_tmp() -> None:
@@ -135,7 +92,20 @@ def _gc_orphaned_hot_blobs() -> None:
     delete was treated as orphan -> dangling symlink in a just-made-hot
     model) and it walked the entire hot library on the synchronous
     request path (multi-second stalls on NFS/CIFS roots). Orphaned
-    blobs accumulate until the next restart — accepted trade-off."""
+    blobs accumulate until the next restart — accepted trade-off.
+
+    Arch #3 (why this one provider-shaped pass STAYS inline): it needs
+    NO concrete import (it walks $HF_HOME_HOT/hub generically — the
+    models--/blobs/symlink layout is spelled out here, not imported
+    from sources/huggingface.py), and relocating the emit site into
+    HuggingFaceSource would move these INFO records off the
+    "hf_ui.reconcile" logger that tests/unit/test_branch_pins.py pins
+    with caplog.at_level(logger="hf_ui.reconcile") — green pins
+    outside this change set. It also blocks nothing for a third
+    provider: the sweep owns only HF's shared-blob leak. When a
+    provider WITH its own shared hot-blob store lands, the hook is
+    gc_orphaned_hot_artifacts() on ModelSource, called per source from
+    here exactly like sweep_stale_temp_files above."""
     hub = os.path.join(config.HF_HOME_HOT, "hub")
     blobs_root = os.path.join(hub, "blobs")
     if not os.path.isdir(blobs_root):

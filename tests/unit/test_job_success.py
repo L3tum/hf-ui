@@ -198,9 +198,10 @@ def test_download_success_persists_sizes_before_done(temp_store, monkeypatch):
     _persist_job_success() on the download success path."""
     calls = []
     monkeypatch.setattr(workflows, "_persist_sizes",
-                        lambda mid: calls.append("sizes"))
+                        lambda mid, **kw: calls.append("sizes"))
     monkeypatch.setattr(workflows, "_persist_job_success",
-                        lambda mid, record, extra=None: calls.append("done"))
+                        lambda mid, record, extra=None, **kw:
+                        calls.append("done"))
 
     st = state_mod.store()
     st.upsert(state_mod.new_record(

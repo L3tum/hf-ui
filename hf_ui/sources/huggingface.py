@@ -2,6 +2,7 @@
 copytree + shared-blob repair + a hot-cache snapshot_download run
 (destination-dir records get their own plain model dir under
 $HOT_MODEL_ROOT, verified with a local_dir-mode snapshot_download)."""
+import contextlib
 import logging
 import os
 import shutil
@@ -10,14 +11,14 @@ from typing import TYPE_CHECKING
 
 from .. import config
 from ..local_dir import (
-    _remove_hot_local_dir_artifact,
     check_persisted_local_dir,
     find_reserved_infra_in,
     hot_local_dir_copy,
     hot_local_dir_for,
+    remove_hot_local_dir_artifact,
     reserved_infra_collision,
 )
-from ..records import ModelRecord
+from ..records import ModelRecord, record_id_for
 
 # R6-Arch-1: now_iso() moved to util.py (leaf clock utility).
 from ..util import (
@@ -29,7 +30,7 @@ from ..util import (
     scrub_secrets,
     valid_git_ref_name,
 )
-from .base import ModelSource, repo_dir_name
+from .base import DiscoverMeasure, ImportRefusal, ImportServices, ModelSource, repo_dir_name
 
 if TYPE_CHECKING:  # annotation only — the real import happens lazily in _hf_api()
     from huggingface_hub import HfApi
@@ -1105,7 +1106,7 @@ class HuggingFaceSource(ModelSource):
             # strict=False: a policy refusal LOGS A WARNING and SKIPS
             # the artifact removal — unhot is a synchronous
             # request-path op and still settles hot=False below.
-            _remove_hot_local_dir_artifact(repo_id, local_dir,
+            remove_hot_local_dir_artifact(repo_id, local_dir,
                                            strict=False)
         record["hot"] = False
         # Arch Minor 9: same bookkeeping as CivitaiSource.unhot — a stale
@@ -1162,7 +1163,7 @@ class HuggingFaceSource(ModelSource):
             # Security-LOW-1 (themed review, round 3): the
             # artifact-side pure-config refusals (re-run AFTER this
             # rmtree by the strict backstop inside
-            # _remove_hot_local_dir_artifact) now ALSO run BEFORE the
+            # remove_hot_local_dir_artifact) now ALSO run BEFORE the
             # source-dir rmtree — pre-round-3 they could only fire
             # after local_dir was already gone ("destroyed files,
             # then refused"). Unreachable via the API today (the
@@ -1190,7 +1191,7 @@ class HuggingFaceSource(ModelSource):
                 shutil.rmtree(local_dir)
             # The make-hot ARTIFACT (the plain model dir under
             # $HOT_MODEL_ROOT) is part of 'delete everything' too.
-            # S2: shared with unhot() via _remove_hot_local_dir_artifact
+            # S2: shared with unhot() via remove_hot_local_dir_artifact
             # (strict=True keeps this site's RAISE-on-refusal semantics
             # with the pre-existing exact messages). The helper
             # re-runs the policy gate on the SAME local_dir — double-
@@ -1198,7 +1199,7 @@ class HuggingFaceSource(ModelSource):
             # where it is (before rmtree(local_dir) itself) because a
             # refusal must precede BOTH rmtrees; the helper's gate
             # only protects the artifact step.
-            _remove_hot_local_dir_artifact(repo_id or "?", local_dir,
+            remove_hot_local_dir_artifact(repo_id or "?", local_dir,
                                            strict=True)
         # R10-H1: remove EVERY case variant on both sides — the
         # lowercased-only rmtree left orphaned bytes next to the
@@ -1221,17 +1222,34 @@ class HuggingFaceSource(ModelSource):
             # entries behind, and a same-repo re-import would share
             # stale locks with the deleted generation. Non-critical —
             # a failure here must not fail the delete.
+            #
+            # Tests #7 observation, fixed this round: that sentence now
+            # covers the ENUMERATION itself, not just the rmtree under
+            # it. Pre-fix os.listdir(locks_root) was unguarded (its
+            # sibling hf_repo_dirs_on_disk has guarded its own listdir
+            # since R10-H1), so one unreadable .locks raised out of
+            # start_delete AFTER local_dir and the cache dirs were
+            # already removed: the job settled status="error", the
+            # record stayed hot, and every retry failed identically —
+            # a failed delete for the cleanup the comment calls
+            # non-critical. Degrade per-directory: an unreadable lock
+            # root makes THAT home's sweep a no-op (the stale locks
+            # survive, invisible to a sweep that cannot see them) while
+            # the other home's sweep still runs. Pinned by
+            # test_refused_not_crashed.
+            # test_unreadable_locks_root_must_not_fail_the_delete.
             for home in (config.HF_HOME_HOT, config.HF_HOME_COLD):
                 locks_root = os.path.join(home, "hub", ".locks")
                 if not os.path.isdir(locks_root):
                     continue
                 target = repo_dir_name(repo_id).lower()
-                for entry in os.listdir(locks_root):
-                    if entry.lower() != target:
-                        continue
-                    p = os.path.join(locks_root, entry)
-                    log.info("%s: removing lock dir %s", repo_id, p)
-                    shutil.rmtree(p, ignore_errors=True)
+                with contextlib.suppress(OSError):
+                    for entry in os.listdir(locks_root):
+                        if entry.lower() != target:
+                            continue
+                        p = os.path.join(locks_root, entry)
+                        log.info("%s: removing lock dir %s", repo_id, p)
+                        shutil.rmtree(p, ignore_errors=True)
         record["hot"] = False
 
     # -- size -------------------------------------------------------------
@@ -1298,3 +1316,141 @@ class HuggingFaceSource(ModelSource):
         head = record.get("remote_sha") or hf_head_commit(repo_id)
         return hf_repo_size(hf_repo_cache_dir(config.HF_HOME_HOT, repo_id),
                             head)
+
+    # ------------------------------------------------------------------
+    # Discovery contract (Arch #3, themed review, Medium): the HF cache
+    # layout — hub listing, 'models--' identity, refs head, per-head
+    # size — answered behind the ABC. discovery.py used to import
+    # hf_head_commit / hf_head_commit_dir / hf_repo_cache_dir /
+    # hf_repo_dir_on_disk / hf_repo_size / remote_head_commit directly
+    # (six of its seven concrete imports); a third provider now needs
+    # only ModelSource, and these methods are where the poll/list/import
+    # path reaches HF knowledge. `measure` / `services` are the
+    # caller-supplied bags (base.py docstrings) — the TTL/patched seams
+    # stay on the caller's side, the LAYOUT stays here.
+    # ------------------------------------------------------------------
+
+    def discover_roots(self) -> tuple[str, str] | None:
+        # The two hub roots discover_untracked() lists (read from config
+        # at call time — the same values the inline loop used).
+        return (os.path.join(config.HF_HOME_COLD, "hub"),
+                os.path.join(config.HF_HOME_HOT, "hub"))
+
+    def owns_dir_entry(self, name: str) -> bool:
+        return name.startswith("models--")
+
+    def is_tracked_dir(self, name: str, tracked: dict) -> bool:
+        # Review Arch m8 / Security L-4: match tracked record-ids FIRST.
+        # The naive inverse ("--" -> "/") is lossy for repo names that
+        # contain "--" themselves; reversing such a dir fabricates a
+        # repo id that imports "successfully" as a permanently dead
+        # record.
+        # R10-H1: a case-variant on-disk dir (original-case download on
+        # a case-sensitive FS, the flow R8-F4's import now enables)
+        # would otherwise stay listed as discovered next to its tracked
+        # twin forever — re-import -> 409, and a "deleted" model
+        # resurrects on the next poll (ghost loop). tracked ids and
+        # repo_ids are lowercase by construction -> lowercase the
+        # on-disk side.
+        if name[len("models--"):].lower() in tracked.get("ids", ()):
+            return True
+        repo_id = name[len("models--"):].replace("--", "/", 1)
+        return repo_id.lower() in tracked.get("repo_ids", ())
+
+    def discover_row(self, name: str, *, cold_root: str, hot: bool,
+                     measure: DiscoverMeasure) -> dict:
+        repo_id = name[len("models--"):].replace("--", "/", 1)
+        # R6-P1: TTL-cached — re-reading every untracked repo's refs
+        # head on every 5-15 s poll was the one uncached per-poll disk
+        # access that scales with library size (NFS/SMB $MODEL_ROOT).
+        head = measure.head_commit(repo_id)
+        return {
+            "source": "huggingface",
+            "cache_dir": name,
+            "repo_id": repo_id,
+            # HP-3: TTL-cached so the 5 s poll does not re-walk
+            # untracked repos every cycle.
+            "size_bytes": measure.repo_size(config.HF_HOME_COLD,
+                                            repo_id, head),
+            # Round-13 Perf F-2: the flag rides in the cached tuple.
+            "hot": hot,
+        }
+
+    def import_discovered(self, *, source: str, repo_id: str | None,
+                          model_dir: str | None,
+                          services: ImportServices,
+                          ) -> tuple[dict | None, str | None,
+                                     ImportRefusal | None]:
+        """Cache-mode import: track a repo already present in the cold
+        HF cache (import_one's destination-dir `local_dir` variant is a
+        documented exception that stays in discovery.py — a local_dir
+        record is an HF serving-mode schema feature, not a layout
+        claim). import_one has already format-checked + lowercased
+        `repo_id` for the local_dir dispatch; re-checked here so the
+        hook is correct standalone."""
+        if not repo_id or "/" not in repo_id:
+            return None, None, ImportRefusal("repo_id 'org/repo' required",
+                                             400)
+        # R6-B5: HF repo ids are case-insensitive — canonicalize after
+        # the format check so a client cannot fabricate a case-variant
+        # twin of a tracked repo (record id + cache dir are
+        # case-sensitive).
+        repo_id = repo_id.lower()
+        # Arch m10: verify the repo actually exists in the local cold
+        # cache before tracking it — otherwise a client could fabricate
+        # status="done" records for repos that are not on disk.
+        cache_dir = hf_repo_cache_dir(config.HF_HOME_COLD, repo_id)
+        if not os.path.isdir(cache_dir):
+            # R8-F4: on a case-sensitive FS the on-disk dir keeps the
+            # ORIGINAL case (a download outside hf-ui) — match it the
+            # way discovery lists it, then track the canonical
+            # (lowercased) id.
+            cache_dir = hf_repo_dir_on_disk(config.HF_HOME_COLD, repo_id)
+            if cache_dir is None:
+                return None, None, ImportRefusal(
+                    f"repo {repo_id} not found in the local HF "
+                    f"cache", 400)
+        mid = record_id_for("huggingface", repo_id=repo_id)
+        if services.get_record(mid):
+            return None, None, ImportRefusal(
+                f"model already tracked: {mid}", 409)
+        return (
+            {"id": mid, "source": "huggingface", "name": repo_id,
+             "repo_id": repo_id, "status": "done",
+             "message": "imported (pre-existing model)",
+             # R8-F4: read the refs head from the ACTUAL on-disk dir (the
+             # lowercased path may not exist on a case-sensitive FS) —
+             # through the caller's bag, whose binding of discovery's
+             # hf_head_commit_dir is the green pins' monkeypatch point
+             # (ImportServices docstring, base.py).
+             "remote_sha": services.head_commit_at_dir(cache_dir)},
+            f"HF model: {repo_id}",
+            None,
+        )
+
+    # -- dispatcher surface ------------------------------------------------
+    # Arch #3: discovery.py's five remaining hf_*/remote_head_commit
+    # module-level NAMES are compatibility shims whose green pins
+    # (tests/api/test_poll_perf.py, test_import_all.py,
+    # tests/unit/test_round12_pins.py, test_dest_dirs.py — all patch
+    # THOSE names on the discovery module) replace the SHIM, so the
+    # unpatched path only reaches the functions above through these
+    # methods + the registry. When those pins move onto hook-level
+    # patches the shims and this surface retire together.
+
+    def local_head_commit(self, repo_id: str) -> str | None:
+        return hf_head_commit(repo_id)
+
+    def local_head_commit_at_dir(self, repo_dir: str) -> str | None:
+        return hf_head_commit_dir(repo_dir)
+
+    def repo_cache_dir(self, home: str, repo_id: str) -> str:
+        return hf_repo_cache_dir(home, repo_id)
+
+    def repo_size_at(self, repo_dir: str,
+                     head_commit: str | None) -> int | None:
+        return hf_repo_size(repo_dir, head_commit)
+
+    def remote_head(self, repo_id: str,
+                    revision: str | None = None) -> str | None:
+        return remote_head_commit(repo_id, revision)

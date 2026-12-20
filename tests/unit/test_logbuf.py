@@ -10,7 +10,11 @@ Pins here:
   buffer is unchanged (no entry appended, seq not advanced).
 
 The ring buffer is process-global, so every test starts from
-logbuf.clear().
+logbuf.clear() and seeds through logbuf.install() — the explicit
+install is required since Arch #8 (themed review): the ring attach
+moved off hf_ui.server's module import to app lifespan startup, so a
+module running before any lifespan boot must attach it itself (the
+same call the lifespan makes; it stays idempotent).
 """
 import logging
 
@@ -28,6 +32,7 @@ def test_snapshot_invalid_after_falls_back_to_zero():
     every buffered entry (seq > 0 = all) comes back, so a garbage cursor
     from the UI re-fetches from the start instead of returning an empty
     response forever."""
+    logbuf.install()  # Arch #8: the ring attaches at startup, not import
     logbuf.clear()
     _seed_entry("logbuf-pin-A")
     _seed_entry("logbuf-pin-B")

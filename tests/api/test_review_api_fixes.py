@@ -283,9 +283,13 @@ def test_make_hot_local_dir_record_accepted_and_settles(client, monkeypatch):
 
     deadline = time.time() + 10
     rec = {}
+    # The record STARTS at status="done" + hot=False, so terminal
+    # status alone is not proof the make-hot job ran (it settles back
+    # to "done") — wait for the job's own observable: hot=True (success
+    # settle) or status="error" (failure settle).
     while time.time() < deadline:
         rec = state_mod.store().get("org--localdir")
-        if rec["status"] in ("done", "error"):
+        if rec and (rec.get("hot") is True or rec["status"] == "error"):
             break
         time.sleep(0.05)
     assert rec.get("hot") is True, f"make-hot must settle hot: {rec}"
@@ -295,9 +299,12 @@ def test_make_hot_local_dir_record_accepted_and_settles(client, monkeypatch):
 
 
 def test_make_hot_runner_shutting_down_says_why(client, monkeypatch):
-    """Arch m6b: when the runner refuses because it is shut down, the 202
-    body says WHY ('server is shutting down') instead of the generic
-    'job already running'."""
+    """Arch m6b + FINDING 2 (Arch nit): when the runner refuses because it
+    is shut down, every queue route answers 503 + {"error": "server is
+    shutting down"} — the same "not accepting work" envelope add_one uses
+    (the old pin asserted 202 + a {"queued": false, "reason": ...} body;
+    decision note in tests/api/test_error_envelope.py). The WHY still has
+    to be in the message: 'job already running' would be a lie."""
     monkeypatch.setattr(server.runner, "_closed", True)
     state_mod.store().upsert(
         state_mod.new_record(id="org--shutdown", source="huggingface",
@@ -305,8 +312,8 @@ def test_make_hot_runner_shutting_down_says_why(client, monkeypatch):
                              status="done"))
 
     r = client.post("/api/models/org--shutdown/hot")
-    assert r.status_code == 202, r.text
-    assert r.json() == {"queued": False, "reason": "server is shutting down"}
+    assert r.status_code == 503, r.text
+    assert r.json() == {"error": "server is shutting down"}
 
 
 def test_make_hot_busy_says_job_already_running(client):

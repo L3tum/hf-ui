@@ -33,6 +33,7 @@ the same relative target is left untouched (idempotent re-runs report
 """
 import contextlib
 import fnmatch
+import glob
 import logging
 import os
 import re
@@ -64,19 +65,40 @@ def gguf_root() -> str:
     return os.path.join(config.MODEL_ROOT, "gguf")
 
 
-def _compile_pattern(pattern: str) -> re.Pattern[str] | None:
-    """Compile one glob pattern against RELATIVE paths.
+# Constructs the module's path-glob dialect treats as LITERAL but
+# fnmatch (and therefore glob.translate) treats as magic.
+_LITERAL_IN_PATH_GLOB = re.compile(r"[?\[]")
 
-    A pattern containing '/' matches the path relative to the model dir;
-    within it a single '*' stays inside one path segment ("MTP/*.gguf"
-    matches only a DIRECT MTP child) while a '**' segment crosses
-    segments ("MTP/**/*.gguf" matches any depth under MTP/). A bare
-    pattern (no '/') matches the basename at any depth (find -iname).
-    Case-insensitive throughout (the script's find -i* flags).
-    """
-    pat = pattern.lower()
-    if "/" not in pat:
-        return None   # bare pattern -> matched with fnmatch on the basename
+
+def _translate_faithful(pat: str) -> bool:
+    """True when glob.translate reproduces this module's path-glob
+    dialect exactly for `pat` (lowercased, known to contain '/').
+
+    It does not, for three constructs — each of which therefore keeps
+    the hand-rolled translation (_legacy_regex):
+    - '?' or '[': magic for translate, literal here;
+    - a '**' segment that is NOT the last one: translate's means "zero
+      or more directories" (it would match a direct MTP child), this
+      module's means "one or more". A LAST '**' is '.*' in both, so it
+      stays with translate;
+    - a segment that is exactly '*': translate needs at least one
+      character there, this module allows the empty segment (so '*/x'
+      matches '/x')."""
+    if _LITERAL_IN_PATH_GLOB.search(pat):
+        return False
+    segments = pat.split("/")
+    return not any(seg == "**" for seg in segments[:-1]) and "*" not in segments
+
+
+def _legacy_regex(pat: str) -> str:
+    """The hand-rolled translation, kept for the constructs
+    _translate_faithful rejects: only '*' is magic (a '**' segment ->
+    '.*'), every other character is escaped literally.
+
+    Returns a '^...$' pattern string — the '$' anchor is why a candidate
+    name ending in a newline matches one extra time versus
+    glob.translate's '\\Z' (the one accepted divergence, pinned in
+    tests/unit/test_gguf_normalize.py::KNOWN_DIVERGENCES)."""
     regex = ""
     segments = pat.split("/")
     for i, seg in enumerate(segments):
@@ -86,7 +108,39 @@ def _compile_pattern(pattern: str) -> re.Pattern[str] | None:
             regex += re.escape(seg).replace(r"\*", "[^/]*")
         if i < len(segments) - 1:
             regex += "/"
-    return re.compile("^" + regex + "$", re.DOTALL)
+    return "^" + regex + "$"
+
+
+def _compile_pattern(pattern: str) -> re.Pattern[str] | None:
+    """Compile one glob pattern against RELATIVE paths.
+
+    A pattern containing '/' matches the path relative to the model dir;
+    within it a single '*' stays inside one path segment ("MTP/*.gguf"
+    matches only a DIRECT MTP child) while a '**' segment crosses
+    segments ("MTP/**/*.gguf" matches any depth under MTP/). A bare
+    pattern (no '/') matches the basename at any depth (find -iname).
+    Case-insensitive throughout (the script's find -i* flags): the
+    pattern is lowered here and the candidate path is lowered by
+    _match_candidates before matching.
+
+    The regex comes from glob.translate (public since 3.13; Lint N1
+    replaced this function's hand-rolled builder) for every pattern
+    _translate_faithful accepts — include_hidden=True because this
+    dialect matches dot-prefixed segments, and seps="/" because pattern
+    separators are '/' regardless of platform, as in the retired
+    builder. Patterns outside that faithful set use _legacy_regex, so
+    the swap changed no match decision (table-driven equivalence pin:
+    tests/unit/test_gguf_normalize.py).
+    """
+    pat = pattern.lower()
+    if "/" not in pat:
+        return None   # bare pattern -> matched with fnmatch on the basename
+    if _translate_faithful(pat):
+        src = glob.translate(pat, recursive=True, include_hidden=True,
+                             seps="/")
+    else:
+        src = _legacy_regex(pat)
+    return re.compile(src, re.DOTALL)
 
 
 # One compiled entry per pattern: (compiled-regex-or-None, raw pattern).

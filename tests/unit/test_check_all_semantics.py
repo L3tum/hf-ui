@@ -40,9 +40,10 @@ def test_check_all_skips_mutating_but_checks_pending_and_error(monkeypatch):
     checked = []
     # Round-13 (Arch Medium-2): check_record now receives the
     # canonical store key as its second argument (workflows passes
-    # the models-dict key); the spy pins the record only.
+    # the models-dict key); the spy pins the record only. The audit
+    # rework added an actor keyword the spy ignores.
     monkeypatch.setattr(workflows, "check_record",
-                        lambda r, mid: checked.append(r["id"]))
+                        lambda r, mid, **kw: checked.append(r["id"]))
 
     workflows.job_check_all(force=True)
 
@@ -73,9 +74,10 @@ def test_check_all_throttle_skips_recent_unless_forced(monkeypatch):
                                    repo_id="org/never", status="done"))
 
     checked = []
-    # Round-13 (Arch Medium-2): 2-arg call (record + store key).
+    # Round-13 (Arch Medium-2): 2-arg call (record + store key);
+    # the audit rework added an actor keyword the spy ignores.
     monkeypatch.setattr(workflows, "check_record",
-                        lambda r, mid: checked.append(r["id"]))
+                        lambda r, mid, **kw: checked.append(r["id"]))
 
     workflows.job_check_all(force=False)
     assert sorted(checked) == ["never", "stale"], \
@@ -97,9 +99,10 @@ def test_check_all_unparseable_timestamp_is_checked(monkeypatch):
                                    last_update_check="yesterday-ish"))
 
     checked = []
-    # Round-13 (Arch Medium-2): 2-arg call (record + store key).
+    # Round-13 (Arch Medium-2): 2-arg call (record + store key);
+    # the audit rework added an actor keyword the spy ignores.
     monkeypatch.setattr(workflows, "check_record",
-                        lambda r, mid: checked.append(r["id"]))
+                        lambda r, mid, **kw: checked.append(r["id"]))
 
     workflows.job_check_all(force=False)   # must not raise ValueError
     assert checked == ["garbled"]
@@ -115,8 +118,9 @@ def test_check_all_one_failing_record_does_not_stop_others(monkeypatch):
 
     checked = []
 
-    # Round-13 (Arch Medium-2): 2-arg call (record + store key).
-    def flaky(r, mid):
+    # Round-13 (Arch Medium-2): 2-arg call (record + store key);
+    # the audit rework added an actor keyword the spy ignores.
+    def flaky(r, mid, **kw):
         if r["id"] == "org--f1":
             raise RuntimeError("remote exploded")
         checked.append(r["id"])

@@ -359,7 +359,7 @@ def test_check_all_throttle_and_force(monkeypatch, tmp_path):
     calls = []
     # Round-13 (Arch Medium-2): 2-arg call (record + store key).
     monkeypatch.setattr(workflows, "check_record",
-                        lambda rec, mid: calls.append(rec["id"]))
+                        lambda rec, mid, **kw: calls.append(rec["id"]))
 
     path = os.path.join(str(tmp_path), "s.json")
     import hf_ui.state as s_mod

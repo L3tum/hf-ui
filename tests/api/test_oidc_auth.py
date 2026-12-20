@@ -20,8 +20,10 @@ through the real app (the conftest `client` fixture):
   (and for a Basic header when both mechanisms are configured);
 - the CSRF origin guard covering POST /api/auth/logout;
 - the startup warning firing only when NEITHER mechanism is
-  configured (subprocess-import tests of hf_ui.server, since the
-  warning runs at module import).
+  configured (subprocess-startup tests: the warning belongs to app
+  lifespan startup since Arch #8 (themed review) made module import
+  side-effect-free, so each branch boots the lifespan in a fresh
+  process).
 
 Everything is offline: the IdP's metadata / JWKS / token endpoints
 are monkeypatched onto hf_ui.oidc.requests (same technique as
@@ -137,19 +139,18 @@ class _FakeIdP:
 
 @pytest.fixture(autouse=True)
 def _clean_oidc_module_state():
-    """oidc.py keeps a process-wide state store + a single TTL cache
-    dict; reset them before and after each test so state mints from
+    """oidc.py keeps a process-wide state store + the shared TTL cache
+    (Arch #6: a ttlcache.TtlCache, which locks inside clear()); reset
+    them before and after each test so state mints from
     one test (and metadata/JWKS cache entries) never leak into the
     next — the app-level clients share one process."""
     with oidc_mod._state_store_lock:
         oidc_mod._state_store.clear()
-    with oidc_mod._oidc_cache_lock:
-        oidc_mod._oidc_cache.clear()
+    oidc_mod._oidc_cache.clear()
     yield
     with oidc_mod._state_store_lock:
         oidc_mod._state_store.clear()
-    with oidc_mod._oidc_cache_lock:
-        oidc_mod._oidc_cache.clear()
+    oidc_mod._oidc_cache.clear()
 
 
 @pytest.fixture()
@@ -496,17 +497,30 @@ class TestLogoutCsrf:
 
 
 # ---------------------------------------------------------------------------
-# The startup warning's branching (subprocess imports of hf_ui.server)
+# The startup warning's branching (subprocess boots of the app lifespan)
 # ---------------------------------------------------------------------------
 
 class TestStartupWarning:
-    """The module-level warning in server.py fires only when NEITHER
-    mechanism is configured. It runs at module import, so each branch
-    is exercised in a fresh subprocess that imports hf_ui.server with
-    a controlled environment."""
+    """The server module's startup warnings fire only when NEITHER
+    mechanism is configured (no-auth), when the roots collide, or when
+    the OIDC issuer is not https://.
+
+    Arch #8 (themed review, Medium) CONTRACT MOVE, deliberately
+    re-pinned here: these warnings used to run at module IMPORT; they
+    now run at app LIFESPAN STARTUP (hf_ui/server.py _startup_warnings,
+    called from _lifespan) because merely importing the app object must
+    not mutate the host process or print "is running WITHOUT
+    authentication" when nothing is running. Import purity itself is
+    pinned by tests/unit/test_import_purity.py (which also pins that a
+    bare import prints NONE of these warnings). Each branch is
+    therefore exercised in a fresh subprocess that BOOTS the lifespan
+    once (TestClient's context enter/exit runs the same _lifespan
+    uvicorn drives) with a controlled environment — same emission
+    owner, same content, now formatted by the lifespan's basicConfig
+    exactly like production docker logs."""
 
     @staticmethod
-    def _import_stderr(extra_env: dict) -> subprocess.CompletedProcess:
+    def _boot_stderr(extra_env: dict) -> subprocess.CompletedProcess:
         env = {k: v for k, v in os.environ.items()
                if k not in ("HF_UI_USERNAME", "HF_UI_PASSWORD",
                             "HF_UI_OIDC_ISSUER", "HF_UI_OIDC_CLIENT_ID",
@@ -516,24 +530,28 @@ class TestStartupWarning:
         repo_root = os.path.dirname(os.path.dirname(
             os.path.dirname(os.path.abspath(__file__))))
         return subprocess.run(
-            [sys.executable, "-c", "import hf_ui.server"],
+            [sys.executable, "-c",
+             "from fastapi.testclient import TestClient\n"
+             "import hf_ui.server as s\n"
+             "with TestClient(s.app):\n"
+             "    pass\n"],
             env=env, cwd=repo_root, capture_output=True, text=True,
             timeout=60)
 
     def test_open_mode_warns(self):
-        proc = self._import_stderr({})
+        proc = self._boot_stderr({})
         assert "WITHOUT authentication" in proc.stderr
         # The warning names BOTH mechanisms as remediation.
         assert "HF_UI_USERNAME" in proc.stderr
         assert "HF_UI_OIDC_ISSUER" in proc.stderr
 
     def test_basic_configured_suppresses_warning(self):
-        proc = self._import_stderr({"HF_UI_USERNAME": "tom",
+        proc = self._boot_stderr({"HF_UI_USERNAME": "tom",
                                     "HF_UI_PASSWORD": "s3cret"})
         assert "WITHOUT authentication" not in proc.stderr
 
     def test_oidc_configured_suppresses_warning(self):
-        proc = self._import_stderr({"HF_UI_OIDC_ISSUER": ISSUER,
+        proc = self._boot_stderr({"HF_UI_OIDC_ISSUER": ISSUER,
                                     "HF_UI_OIDC_CLIENT_ID": CLIENT_ID,
                                     "HF_UI_OIDC_CLIENT_SECRET":
                                         CLIENT_SECRET})
@@ -544,9 +562,9 @@ class TestStartupWarning:
         means exactly TWO of the three HF_UI_OIDC_* vars is
         half-configured = UNAUTHENTICATED — the same convention as
         Basic's both-vars rule — so the startup warning must STILL
-        fire (subprocess-import pin, same technique as the siblings).
+        fire (subprocess-startup pin, same technique as the siblings).
         Themed review (test-gap pin)."""
-        proc = self._import_stderr({"HF_UI_OIDC_ISSUER": ISSUER,
+        proc = self._boot_stderr({"HF_UI_OIDC_ISSUER": ISSUER,
                                     "HF_UI_OIDC_CLIENT_ID": CLIENT_ID})
         assert "WITHOUT authentication" in proc.stderr
 
@@ -554,10 +572,10 @@ class TestStartupWarning:
         """Security L3 (themed review): a non-https:// OIDC issuer
         makes the issuer metadata/JWKS fetches — the OIDC trust
         anchor — MITM-able over plaintext, so startup names that
-        risk (subprocess-import pin, same technique as the siblings).
+        risk (subprocess-startup pin, same technique as the siblings).
         The mechanism IS configured -> the no-auth warning stays
         suppressed; the issuer warning fires instead."""
-        proc = self._import_stderr({
+        proc = self._boot_stderr({
             "HF_UI_OIDC_ISSUER": "http://idp.example.com",
             "HF_UI_OIDC_CLIENT_ID": CLIENT_ID,
             "HF_UI_OIDC_CLIENT_SECRET": CLIENT_SECRET})
@@ -565,25 +583,28 @@ class TestStartupWarning:
         assert "not https://" in proc.stderr
         assert "trust anchor" in proc.stderr
 
-    def test_roots_conflict_warns_at_import(self, tmp_path):
+    def test_roots_conflict_warns_at_startup(self, tmp_path):
         """Arch Major-1 (themed review round 3): MODEL_ROOT ==
         HOT_MODEL_ROOT (a misconfigured env) used to let the gate's
         reserved-ancestor check refuse EVERY local_dir assignment —
         every user dir now 'contains' the reserved cold/hot HF home.
-        Startup now names the contradiction at import time
-        (config.roots_conflict(): the two roots' realpaths are equal)
-        (subprocess-import pin, same technique as the siblings).
+        Startup now names the contradiction (config.roots_conflict():
+        the two roots' realpaths are equal). Renamed from
+        *_warns_at_import by Arch #8 (themed review): the emission
+        moment moved from module import to lifespan startup; content,
+        owner and the once-per-boot guarantee are unchanged
+        (subprocess-startup pin, same technique as the siblings).
         tmp_path (round-5 hygiene) keeps the fixture dir inside
         pytest's cleanup — the pre-round-5 tempfile.mkdtemp dir
         leaked."""
-        proc = self._import_stderr({"MODEL_ROOT": str(tmp_path),
-                                    "HOT_MODEL_ROOT": str(tmp_path)})
+        proc = self._boot_stderr({"MODEL_ROOT": str(tmp_path),
+                                  "HOT_MODEL_ROOT": str(tmp_path)})
         assert "roots conflict" in proc.stderr
 
     def test_distinct_roots_no_conflict_warning(self, tmp_path):
         """Arch Major-1 (themed review round 3) control: two DISTINCT
         root directories are the normal layout — the 'roots conflict'
-        startup warning must NOT fire (subprocess-import pin, same
+        startup warning must NOT fire (subprocess-startup pin, same
         technique as the siblings). tmp_path (round-5 hygiene) keeps
         the fixture dirs inside pytest's cleanup — the pre-round-5
         tempfile.mkdtemp dirs leaked."""
@@ -591,6 +612,6 @@ class TestStartupWarning:
         b = tmp_path / "root-b"
         a.mkdir()
         b.mkdir()
-        proc = self._import_stderr({"MODEL_ROOT": str(a),
-                                    "HOT_MODEL_ROOT": str(b)})
+        proc = self._boot_stderr({"MODEL_ROOT": str(a),
+                                  "HOT_MODEL_ROOT": str(b)})
         assert "roots conflict" not in proc.stderr

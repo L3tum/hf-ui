@@ -7,7 +7,7 @@ location was deleted once every import site moved here.
 import copy
 import logging
 
-from . import state
+from . import audit, state
 from .records import ModelRecord
 from .sources import SOURCES
 from .util import env_int
@@ -54,8 +54,8 @@ CHECK_INTERVAL_SECONDS = _check_interval_seconds()
 # All other tunables are env vars (Arch m15) — check throttle now too.
 
 
-def check_record(record: ModelRecord, store_key: str | None = None
-                 ) -> ModelRecord:
+def check_record(record: ModelRecord, store_key: str | None = None,
+                 actor: str = "anonymous") -> ModelRecord:
     """Run the update check for one record, persist the result, return it.
 
     R8-F3: persist ONLY the fields the check actually changed. The
@@ -95,4 +95,13 @@ def check_record(record: ModelRecord, store_key: str | None = None
         return record
     st = state.store()
     key = store_key if store_key is not None else record["id"]
-    return st.update(key, **changed) or record
+    updated = st.update(key, **changed) or record
+    # state-change audit event: `changed` maps field -> NEW value;
+    # `pre` (the pre-check snapshot) is the before side. A check that
+    # changed nothing (the `return record` above) emits no event.
+    model = {"id": key}
+    if pre.get("name"):
+        model["name"] = pre["name"]
+    audit.record("state-change", "fields.changed", actor=actor, model=model,
+                 changes={k: (pre.get(k), v) for k, v in changed.items()})
+    return updated

@@ -63,6 +63,11 @@ def _port_default() -> int:
 
 
 def main() -> None:
+    """`python -m hf_ui` entry point: parse --host/--port, refuse a
+    non-loopback bind while no auth is configured (prints the reason +
+    remediation and exits 2 — the refusal rule lives in
+    bind_refusal_reason), then block serving hf_ui.server:app on the
+    accepted bind via uvicorn."""
     parser = argparse.ArgumentParser(
         description="Run the hf-ui server (python -m hf_ui)")
     parser.add_argument("--host", default="127.0.0.1",
@@ -95,11 +100,13 @@ def main() -> None:
               "explicitly", file=sys.stderr)
         sys.exit(2)
     # Ponytail D1 (themed review, round 4): the roots-conflict startup
-    # warning used to be printed HERE too — deleted because the
-    # server-module-level warning (hf_ui/server.py, emitted on import)
-    # is the single owner: main() calls uvicorn.run("hf_ui.server:app"),
-    # which imports that module, so the CLI path already emits it once
-    # (pre-round-4 every CLI startup printed the warning twice).
+    # warning used to be printed HERE too — deleted because the server
+    # module owns that print through its single startup function
+    # (hf_ui/server.py _startup_warnings, run at app lifespan startup —
+    # Arch #8, themed review: moved off module import). main() calls
+    # uvicorn.run("hf_ui.server:app"), which imports the module and
+    # serves its lifespan, so the CLI path already emits the warning
+    # once (pre-round-4 every CLI startup printed the warning twice).
     uvicorn.run("hf_ui.server:app", host=args.host, port=args.port)
 
 

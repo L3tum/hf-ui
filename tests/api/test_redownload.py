@@ -2,29 +2,20 @@
 re-call snapshot_download to confirm everything is downloaded).
 
 Contract: 202 + {"queued": true} through the shared _queue_model_job
-guard (409 busy / 202 queued:false with the runner's reason); HF-only
+guard (409 busy / 202 queued:false when the key is already held / 503
+{"error": "server is shutting down"} when the runner is closed); HF-only
 400 for Civitai records (the Civitai downloader re-STREAMS every file —
 a verify click there would silently move gigabytes). The job is the
 PLAIN download job (updating=False): no update check runs, the
 update_available badge is left alone, and the record passes through
 status='downloading' (not 'updating').
 """
-import time
-
 from hf_ui import server
 from hf_ui import state as state_mod
 from hf_ui.sources.huggingface import HuggingFaceSource
 
-
-def _wait_terminal(st, mid, deadline_s=10.0):
-    deadline = time.time() + deadline_s
-    while time.time() < deadline:
-        rec = st.get(mid)
-        if rec and rec["status"] in ("done", "error"):
-            return rec
-        time.sleep(0.05)
-    raise AssertionError(f"{mid}: job never settled (status "
-                         f"{rec['status']!r})")
+# Tests #9 (themed review): consolidated job-wait helper (tests/_helpers.py).
+from tests._helpers import wait_record_status
 
 
 def test_redownload_queues_plain_download_job(client, monkeypatch):
@@ -47,7 +38,13 @@ def test_redownload_queues_plain_download_job(client, monkeypatch):
     assert r.status_code == 202, r.text
     assert r.json()["queued"] is True
 
-    rec = _wait_terminal(st, "org--re")
+    # The record STARTS at status="done", so terminal-status alone is
+    # not proof the job ran (it settles back to "done") — the also=
+    # hook additionally waits for the fake to have been called (the job
+    # may not have dequeued yet when the first poll happens). Tests #9:
+    # this is the also= hook's home semantics, now on the shared
+    # helper instead of a private copy of the loop.
+    rec = wait_record_status("org--re", also=lambda rec: calls)
     assert rec["status"] == "done"
     assert calls == ["org/re"], "the download must re-run exactly once"
     # A re-download is NOT an update: the badge must be untouched.
@@ -80,13 +77,15 @@ def test_redownload_unknown_record_404(client):
 
 
 def test_redownload_runner_shut_down_says_why(client, monkeypatch):
-    """Same 202 {'queued': false, reason} envelope as the sibling
-    routes when the runner refuses."""
+    """The shutdown-window contract shared by every queue route: 503 +
+    {"error": "server is shutting down"} (FINDING 2, Arch nit — this used
+    to be 202 + {"queued": false, "reason": ...}; see the decision note in
+    tests/api/test_error_envelope.py)."""
     monkeypatch.setattr(server.runner, "_closed", True)
     state_mod.store().upsert(
         state_mod.new_record(id="org--redown", source="huggingface",
                              name="org/redown", repo_id="org/redown",
                              status="done"))
     r = client.post("/api/models/org--redown/redownload")
-    assert r.status_code == 202, r.text
-    assert r.json() == {"queued": False, "reason": "server is shutting down"}
+    assert r.status_code == 503, r.text
+    assert r.json() == {"error": "server is shutting down"}
