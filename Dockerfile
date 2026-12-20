@@ -1,16 +1,18 @@
-# Pinned distro series (bookworm) instead of floating `python:3.12-slim`,
+# Pinned distro series (bookworm) instead of floating `python:3.15-slim`,
 # which tracks the newest Debian release. R12-SecL5 (round-12 review,
 # Security L-5, queued pass): digest-pinned for full reproducibility —
-# the tag `python:3.12-slim-bookworm` still floats the 3.12.x patch
+# the tag `python:3.15-slim-bookworm` still floats the 3.15.x patch
 # level upstream, but THIS build always uses exactly the image below.
-# To intentionally adopt a newer 3.12.x patch release, re-fetch the
+# To intentionally adopt a newer 3.15.x patch release, re-fetch the
 # current multi-arch index digest and paste it here:
 #   TOKEN=$(curl -s "https://auth.docker.io/token?service=registry.docker.io&scope=repository:library/python:pull" | jq -r .token)
-#   curl -sI "https://registry-1.docker.io/v2/library/python/manifests/3.12-slim-bookworm" \
+#   curl -sI "https://registry-1.docker.io/v2/library/python/manifests/3.15-slim-bookworm" \
 #     -H "Authorization: Bearer $TOKEN" \
 #     -H "Accept: application/vnd.oci.image.index.v1+json" \
 #     | grep -i docker-content-digest
-FROM python:3.12-slim-bookworm@sha256:44cf1793efa7c7a476bb0f2cff81443f4a072c90c1cb127e2924933daa3e8c64
+# (2026-12: bumped 3.12.13 -> 3.15.3 line; digest re-fetched with the
+# command above. 3.15 = the latest stable major, python.org.)
+FROM python:3.15-slim-bookworm@sha256:d774b04182cb28e408cc2857045ca7de23fcd4e813e901ea7c7038c0f43c8017
 
 # The server writes to /models and /hot_models (bind mounts) and /app.
 # Run as an unprivileged user. TWO ways to control which uid/gid:

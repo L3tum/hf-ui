@@ -33,6 +33,7 @@ the same relative target is left untouched (idempotent re-runs report
 """
 import contextlib
 import fnmatch
+import glob
 import logging
 import os
 import re
@@ -110,50 +111,6 @@ def _legacy_regex(pat: str) -> str:
     return "^" + regex + "$"
 
 
-def _faithful_regex(pat: str) -> str:
-    """Translate a faithful-set pattern to a regex string.
-
-    Byte-identical to CPython's glob.translate(pat, recursive=True,
-    include_hidden=True, seps="/") — the branch Lint N1 switched this
-    module to — but available on Python 3.12 too, where glob.translate
-    does not exist (it is new in 3.13; the Docker base image and one CI
-    leg run 3.12). The segment assembly below mirrors CPython's
-    translate() verbatim (PSF license) with its include_hidden=True
-    constants inlined; the per-segment fnmatch._translate call reduces,
-    for the faithful set (no '?' / '['), to escaping literals and
-    mapping each '*' run to '[^/]*'. Equivalence is pinned on 3.13+ by
-    tests/unit/test_glob_translate_compat.py.
-    """
-    results: list[str] = []
-    parts = pat.split("/")
-    last = len(parts) - 1
-    for idx, part in enumerate(parts):
-        if part == "*":
-            # one_segment / one_last_segment ('[^/]+' + sep); the
-            # faithful gate excludes bare '*' segments, kept for parity.
-            results.append("[^/]+/" if idx < last else "[^/]+")
-        elif part == "**":
-            if idx < last:
-                if parts[idx + 1] != "**":
-                    results.append("(?:.+/)?")  # any_segments
-            else:
-                results.append(".*")            # any_last_segments
-        else:
-            if part:
-                piece = re.escape(part).replace(r"\*", "[^/]*")
-                # fnmatch merges consecutive '*' into one wildcard.
-                while "[^/]*[^/]*" in piece:
-                    piece = piece.replace("[^/]*[^/]*", "[^/]*")
-                results.append(piece)
-            # Separator belongs to the literal branch only: the wildcard
-            # pieces above already end with their separator (this is
-            # where CPython's translate() appends any_sep — misreading
-            # that indentation produced 'a//b' here once).
-            if idx < last:
-                results.append("/")
-    return fr"(?s:{''.join(results)})\Z"
-
-
 def _compile_pattern(pattern: str) -> re.Pattern[str] | None:
     """Compile one glob pattern against RELATIVE paths.
 
@@ -166,15 +123,25 @@ def _compile_pattern(pattern: str) -> re.Pattern[str] | None:
     pattern is lowered here and the candidate path is lowered by
     _match_candidates before matching.
 
-    The regex comes from _faithful_regex for every pattern
-    _translate_faithful accepts, _legacy_regex for the rest — so the
-    swap changed no match decision (table-driven equivalence pin:
+    The regex comes from glob.translate (a 3.13+ stdlib API) for every
+    pattern _translate_faithful accepts — include_hidden=True because
+    this dialect matches dot-prefixed segments, seps="/" because
+    pattern separators are '/' regardless of platform. Direct use is
+    safe because the project floor is Python 3.15 (Dockerfile base and
+    CI); under the old 3.12 floor it crashed the container at import
+    (CI 51ef9cc) — do not lower the floor without restoring a
+    fallback. Patterns outside the faithful set use _legacy_regex, so
+    the swap changed no match decision (table-driven equivalence pin:
     tests/unit/test_gguf_normalize.py).
     """
     pat = pattern.lower()
     if "/" not in pat:
         return None   # bare pattern -> matched with fnmatch on the basename
-    src = _faithful_regex(pat) if _translate_faithful(pat) else _legacy_regex(pat)
+    if _translate_faithful(pat):
+        src = glob.translate(pat, recursive=True, include_hidden=True,
+                             seps="/")
+    else:
+        src = _legacy_regex(pat)
     return re.compile(src, re.DOTALL)
 
 

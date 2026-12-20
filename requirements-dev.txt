@@ -8,11 +8,11 @@ pytest==9.1.1 \
 ruff==0.16.1 \
     --hash=sha256:39897739f112253ee4fdd2e8aa9a4f9ded99fb2be367d5f31dfa4ded6025584c
 # S-1: coverage gate (see .coveragerc, fail_under=95).
-# coverage ships CPython-specific wheels: cp312 hash = Docker image / CI,
-# cp313 hash = local dev (Python 3.12/3.13 per requirements.txt header).
+# coverage ships CPython-specific wheels: cp315 hash = Docker image / CI,
+# cp313 hash = local dev (Python 3.15 per requirements.txt header).
 coverage==7.17.5 \
-    --hash=sha256:f3c892bf8861acd9e8fe18060672ad736d0ec983ad1f64c12eb0abd6cf17b02e \
-    --hash=sha256:94d743e8431478a96291cdf2de4ff38458a4d3ffb008fb056d6d70493a9c82f8
+    --hash=sha256:94d743e8431478a96291cdf2de4ff38458a4d3ffb008fb056d6d70493a9c82f8 \
+    --hash=sha256:647de3a0c079fd2c104dd49ecb2cb903af4c3733a9ef774a4b782f65e8f7471e
 
 # Tests m3 (round-13 review): hang protection — pytest.ini sets
 # --timeout=30 (the offline suite runs in ~5 s; a 30 s test is a hang,
@@ -33,15 +33,16 @@ pygments==2.21.0 \
 # Arch #4 (themed review, High): static type checking of the state
 # boundary in CI (see mypy.ini for the scope and .github/workflows/
 # docker.yaml for the job step). mypy and librt ship CPython-specific
-# wheels: cp312 hash = Docker image / CI, cp313 hash = local dev
-# (Python 3.12/3.13 per the requirements.txt header) — same convention
-# as `coverage` above.
+# wheels: cp313 hash = local dev, cp315 = Docker image / CI (Python 3.15
+# per the requirements.txt header) — same convention as `coverage`
+# above. mypy 2.1.0 has no cp315 build yet, so 3.15 resolves the
+# pure-py3-none-any wheel (slower import, identical checks).
 mypy==2.1.0 \
-    --hash=sha256:bf03e12003084a67395184d3eb8cbd6a489dc3655b5664b28c210a9e2403ab0b \
-    --hash=sha256:e195b817c13f02352a9c124301f9f30f078405444679b6753c1b96b6eed37285
+    --hash=sha256:e195b817c13f02352a9c124301f9f30f078405444679b6753c1b96b6eed37285 \
+    --hash=sha256:a663814603a5c563fb87a4f96fb473eeb30d1f5a4885afcf44f9db000a366289
 librt==0.17.0 \
-    --hash=sha256:afa8a6a1916f155e6f35c48d6cb547849af79e07060e36b6aaec1d1c63dc3c7e \
-    --hash=sha256:e3dad4792d84979f5f1aaa46d22cd062b15f4551bcadc7d2b695d42aac971bf5
+    --hash=sha256:e3dad4792d84979f5f1aaa46d22cd062b15f4551bcadc7d2b695d42aac971bf5 \
+    --hash=sha256:dfbee84c9e0bf961781e45201e1ad110dc4e85d9ad3bad266193300d61f842ef
 # mypy's transitive deps, pinned + hashed for pip's hash-checking mode
 # (every package in the resolution needs a hash, including these).
 # `tomli` is deliberately absent: mypy requires it only on python<3.11.

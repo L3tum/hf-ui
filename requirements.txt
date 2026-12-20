@@ -1,5 +1,5 @@
 # Pinned to the versions the app was developed and smoke-tested against
-# (Python 3.12/3.13).
+# (Python 3.15; cp313 hashes kept so the 3.13 dev machine installs too).
 huggingface-hub==1.31.0 \
     --hash=sha256:9dbb6a503cbe2494ea666695207e7262d410659e09134059deb83e5480864667
 fastapi==0.165.0 \
@@ -30,18 +30,17 @@ pyjwt==2.15.1 \
 # cp313 (local dev), so the hash pair below replaces the "one hash per
 # minor version" pattern pydantic-core uses for per-minor cp wheels.
 cryptography==50.0.2 \
-    --hash=sha256:630ebfea3bf689d075f82316324ff7433dc447fe6bc1bfc76524b74b4a9567d2 \
-    --hash=sha256:ee247f5c245c9a2fe7c8e2214e295918838e44e00a45a6718451e4004219e767
+    --hash=sha256:630ebfea3bf689d075f82316324ff7433dc447fe6bc1bfc76524b74b4a9567d2
 
 # --- transitive dependencies, fully pinned + hashed (Security L-2c) -----
 # Any --hash line in a requirements file puts pip into hash-checking mode
 # (--require-hashes semantics), which demands EVERY installed requirement
 # — transitive ones included — be ==-pinned AND hash-verified. So the full
 # resolved dependency set is locked here (versions as resolved by pip for
-# Python 3.12/3.13, glibc x86_64). Hashes = sha256 of the wheel files as
+# Python 3.15, glibc x86_64). Hashes = sha256 of the wheel files as
 # published on PyPI, computed with `python -m pip hash`. Packages with
 # CPython-specific wheels carry one hash per relevant minor version
-# (cp312 = Docker image / CI, cp313 = local dev).
+# (cp315 = Docker image / CI, cp313 = local dev).
 anyio==4.16.0 \
     --hash=sha256:c66ae634e0b8228396b801741beb3294326d4b6102f7bba4041c0dfb58c29026
 annotated-doc==0.0.7 \
@@ -54,12 +53,12 @@ certifi==2026.11.20 \
 # OIDC id_token verification above. C extension, so one hash per
 # relevant CPython minor version (cp312 = Docker image / CI,
 # cp313 = local dev), like pydantic-core.
-cffi==2.0.0 \
-    --hash=sha256:3e17ed538242334bf70832644a32a7aae3d83b57567f9fd60a26257e992b79ba \
-    --hash=sha256:c8d3b5532fc71b7a77c09192b4a5a200ea992702734a2e9279a37f2478236f26
+cffi==2.1.1 \
+    --hash=sha256:a931079504ecc49efed7744c476a5c343a92fabf66dec2db95edb1b2fdc770e2 \
+    --hash=sha256:aeae0e330c9f6acd681f647d46cefd30c29f93e3392882e792e82080c9691399
 charset-normalizer==3.5.3 \
-    --hash=sha256:e5e4785d8a0adeadfbdf75f4efc357911842674651cbafd7e97f69b11ec3cbc6 \
-    --hash=sha256:656b9744bac4493561d28b56d7d646afd7a8471254ef7004d849aa8368020037
+    --hash=sha256:656b9744bac4493561d28b56d7d646afd7a8471254ef7004d849aa8368020037 \
+    --hash=sha256:ef8b925f2b331a1f17d6fb32625e09fd571cf41844f578379f934dab0067cf0d
 click==8.5.1 \
     --hash=sha256:8bb5376d2006950386f8c6427613334a2acadc5f559cb80e638d00b4df957e37
 filelock==4.3.2 \
@@ -87,11 +86,11 @@ pycparser==3.0 \
 pydantic==2.14.4 \
     --hash=sha256:653a2ad9f6d8858529c77c72717d0ea991d6c6837fe683246b2f4b2bbfc3fadc
 pydantic-core==2.50.5 \
-    --hash=sha256:470bbc2495367f60d3ca849a8039e4c164701d10637e7743f4427d92651bdb6d \
-    --hash=sha256:cbfde3ad127786f1dea1a6cd89a5eb824a16203f24743ad2b4e07506f43bc844
+    --hash=sha256:cbfde3ad127786f1dea1a6cd89a5eb824a16203f24743ad2b4e07506f43bc844 \
+    --hash=sha256:0d6e614776c8c99495dcfc6ce8f826277fb4388a5e5cbee23c199cbe39e6dcb3
 PyYAML==6.0.4 \
-    --hash=sha256:93bfb2459195406a518e2f487a9bbf01df240175f31e06f5a252ac6734c7bbf0 \
-    --hash=sha256:50588147ab2c6a59b5f990a4905db80899a6c2bd197e046a6201f1e67587e794
+    --hash=sha256:50588147ab2c6a59b5f990a4905db80899a6c2bd197e046a6201f1e67587e794 \
+    --hash=sha256:c57e40928738c4a202852759f9e1ee2c7063429a9469ee1ac15651bbf7d69963
 tqdm==4.70.1 \
     --hash=sha256:c293e525e6fef9c20e8728fd4612df02a0aa31bb5fe91ecd93e123b1b7bffa73
 typing-extensions==4.16.0 \

@@ -8,7 +8,7 @@ Where the spec defers a detail to implementation, it says so explicitly.
 
 Repo: `/home/tom/workspace/hf-ui` — FastAPI + JSON-state model download manager
 (HF + Civitai). Single static frontend `hf_ui/static/index.html` (~1251 lines
-vanilla JS). Auth: HTTP Basic **or** OIDC (or open mode). Python 3.12/3.13;
+vanilla JS). Auth: HTTP Basic **or** OIDC (or open mode). Python 3.15;
 pinned deps `fastapi==0.165.0`, `starlette==1.10.0` (explicit pin ≥1.0.1 for
 CVE-2026-48710), `uvicorn==0.30.0`, `httpx==0.29.0`, `anyio==4.16.0`.
 
