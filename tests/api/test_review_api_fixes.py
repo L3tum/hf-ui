@@ -18,6 +18,7 @@ from hf_ui.sources.huggingface import HuggingFaceSource
 
 # R6-Arch-1: now_iso() moved to hf_ui.util (leaf clock module).
 from hf_ui.util import now_iso
+from tests._helpers import wait_record_status
 
 
 def test_unhot_unknown_source_is_400_not_500(client):
@@ -281,18 +282,15 @@ def test_make_hot_local_dir_record_accepted_and_settles(client, monkeypatch):
     r = client.post("/api/models/org--localdir/hot")
     assert r.status_code == 202, r.text
 
-    deadline = time.time() + 10
-    rec = {}
     # The record STARTS at status="done" + hot=False, so terminal
     # status alone is not proof the make-hot job ran (it settles back
-    # to "done") — wait for the job's own observable: hot=True (success
-    # settle) or status="error" (failure settle).
-    while time.time() < deadline:
-        rec = state_mod.store().get("org--localdir")
-        if rec and (rec.get("hot") is True or rec["status"] == "error"):
-            break
-        time.sleep(0.05)
-    assert rec.get("hot") is True, f"make-hot must settle hot: {rec}"
+    # to "done") — the `also` predicate is the job-ran proof (Tests #9
+    # semantics, tests/_helpers.py). Waiting on hot=True ALONE was the
+    # flake: hot=True lands in the job's INTERMEDIATE save while the
+    # status is still "making_hot", microseconds before the terminal
+    # "done" write lands, so the wait must require both.
+    rec = wait_record_status("org--localdir", also=lambda r: (
+        r.get("hot") is True or r["status"] == "error"))
     assert rec["status"] == "done", f"make-hot must settle done: {rec}"
     assert os.path.isfile(os.path.join(local_dir, "model.safetensors")), \
         "the user's local_dir must survive make-hot (copy, never move)"

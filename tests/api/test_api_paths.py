@@ -20,7 +20,7 @@ from hf_ui.sources.huggingface import HuggingFaceSource
 # Tests #9 (themed review): ONE set of job-wait helpers for the suite —
 # the strictest semantics of the ~7 former copies, documented in
 # tests/_helpers.py (and the deletion table in this round's report).
-from tests._helpers import wait_job_settled, wait_record_status, wait_runner_settled
+from tests._helpers import wait_job_settled, wait_record_status, wait_runner_settled, wait_until
 
 
 # ------------------------------------------------------------------- open mode
@@ -538,6 +538,13 @@ def test_add_hf_case_variant_is_409_already_tracked(client, monkeypatch):
                      json={"source": "huggingface", "name": "org/repo"})
     assert r2.status_code == 409, r2.text
     assert "already tracked" in r2.json()["error"]
+    # The 202 returns BEFORE the worker picks the job up (submit =
+    # Future + queue.put, jobs.py), so `calls` is populated by another
+    # thread — waiting on the job's own observable instead of asserting
+    # immediately (CI flakes: under container load the worker loses the
+    # race and the leaked job then outlives the per-test root wipe).
+    wait_until(lambda: calls,
+               "the queued download job to run (fake_start_download call)")
     assert calls == ["org/repo"], \
         f"the download job must have run once, for the canonical id: {calls}"
     assert state_mod.store().get("Org--Repo") is None, \

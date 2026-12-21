@@ -4,6 +4,7 @@ import os
 import shutil
 import socket
 import tempfile
+import time
 
 import pytest
 
@@ -247,7 +248,34 @@ from hf_ui.server import app  # noqa: E402
 @pytest.fixture()
 def client():
     with TestClient(app) as c:
+        runner = server.runner
+        # Bind the REAL running_keys before the test body: some tests
+        # monkeypatch the runner instance's running_keys/submit (e.g.
+        # test_concurrent_add fakes a same-key-in-flight runner) and
+        # monkeypatch restores only AFTER this fixture finalizes — the
+        # bound original keeps the drain honest.
+        real_keys = runner.running_keys
         yield c
+    # Test-hygiene drain (CI flake fix, round-14): lifespan shutdown
+    # deliberately ABANDONS in-flight jobs (the daemon-thread design for
+    # fast `docker stop`) — fine for the server, not for the suite. A
+    # leaked `job_download` still holds the PREVIOUS test's StateStore
+    # instance on the session-shared root path, so it can keep writing
+    # state.json (or crash with ENOENT on os.replace) while the NEXT
+    # test's autouse _clean_state wipes those roots — last-writer-wins
+    # silently reverts the fresh test's records, and the leaked crash
+    # traceback lands in the innocent next test's log. Jobs in tests are
+    # faked and settle in ms; wait (bounded) so every test ends with its
+    # jobs done, roots wiped only after.
+    deadline = time.time() + 10.0
+    while real_keys() and time.time() < deadline:
+        time.sleep(0.05)
+    leftover = real_keys()
+    if leftover:
+        raise RuntimeError(
+            "test left job(s) running past lifespan shutdown: "
+            f"{leftover} — wait for the job's own observable (terminal "
+            "status / hot flag) before the test body ends")
 
 
 @pytest.fixture()
