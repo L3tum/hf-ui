@@ -3,8 +3,8 @@
   "license": "GPL-3.0-or-later",
   "type": "module",
   "devDependencies": {
-    "eslint": "^9.39.5",
-    "globals": "^17.15.0"
+    "eslint": "9.39.5",
+    "globals": "17.15.0"
   },
   "scripts": {
     "lint:js": "node scripts/lint-js.mjs",
