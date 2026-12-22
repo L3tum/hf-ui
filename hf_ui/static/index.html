@@ -124,8 +124,11 @@
   .model-count { font-family: var(--mono); font-size: 11px; color: var(--muted); margin-left: auto; }
 
   /* Three-tab bar (UI/UX pass): Models / Logs / Activity as an
-     explicit segmented control (one active at a time — Models is the
-     base view, Logs and Activity open the toggle panels below it).
+     explicit segmented control — THREE EXCLUSIVE VIEWS: Models shows
+     the base view (#models-view) and hides both log panels; Logs and
+     Activity hide the base view and open one panel each. Hiding the
+     base view is what keeps an open log from sitting below the
+     full-length models table (you had to scroll to see it).
      Replaces the old #logs-toggle.active / #activity-toggle.active
      pair. */
   .tab-group { display: inline-flex; border: 1px solid var(--border); border-radius: 6px; overflow: hidden; }
@@ -292,8 +295,10 @@
   <span class="sub">model download manager &mdash; Hugging Face + Civitai</span>
   <span class="spacer"></span>
   <!-- Three-tab bar (UI/UX pass): Models = the base view (add form +
-       models table + discovery panel), Logs = the server-log mirror,
-       Activity = the persistent audit log. One active at a time. -->
+       models table + discovery panel, wrapped in #models-view),
+       Logs = the server-log mirror, Activity = the persistent audit
+       log. One active at a time, and the tabs are exclusive: opening
+       a log tab hides the base view (setTab). -->
   <div class="tab-group">
     <button class="tab-btn active" id="models-toggle">Models</button>
     <button class="tab-btn" id="logs-toggle" title="Show/hide the server log">Logs</button>
@@ -307,6 +312,11 @@
 <div id="authbanner">hf-ui requires authentication &mdash; API calls are being rejected (401). Reload the page to enter credentials again.</div>
 
 <main>
+
+  <!-- The Models tab's base view: these three panels are shown/hidden
+       as ONE unit by setTab() (see the tab bar in the header), so the
+       Logs / Activity panels are never stranded below a long table. -->
+  <div id="models-view">
 
   <div class="panel">
     <h2>Add model</h2>
@@ -369,6 +379,8 @@
     </div>
     <div id="discovered"><span class="disc-empty">none</span></div>
   </div>
+
+  </div><!-- /#models-view -->
 
   <!-- Logs tab (UI request): incremental mirror of the server's
        hf_ui.* log output via GET /api/logs (a seq cursor dedupes the
@@ -1645,14 +1657,19 @@ $("status-chips").addEventListener("click", (e) => {
   render();
 });
 
-// Three-tab bar (UI/UX pass): exclusive tabs — Models is the base
-// view (both panels hidden), Logs / Activity open ONE panel each.
+// Three-tab bar (UI/UX pass): three EXCLUSIVE views — Models shows
+// the base view (#models-view: add form + models table + discovery
+// panel) and hides both log panels; Logs / Activity hide the base
+// view and open ONE panel each. (The base view used to stay visible
+// under the open log panel, which sat below the full-length table —
+// users had to scroll past the whole list to see the log.)
 // Replaces the two independent toggle handlers below their old
 // sections (same catch-up + lazy-interval semantics: the poll
 // intervals keep running while hidden and idle out via the
 // hidden-panel guards, so re-showing keeps the live tail).
 function setTab(tab) {
   const logsOn = (tab === "logs"), actOn = (tab === "activity");
+  $("models-view").hidden = logsOn || actOn;
   $("logs-panel").hidden = !logsOn;
   $("activity-panel").hidden = !actOn;
   $("models-toggle").classList.toggle("active", tab === "models");
@@ -1683,8 +1700,12 @@ $("activity-toggle").onclick = () => setTab("activity");
 
 // Keyboard path for a large library (UI/UX pass): "/" focuses the
 // model search from anywhere outside a form field (the keyboard
-// route to finding a model in a large list); Escape closes the open
-// modal (at most one is ever open — full-screen backdrops) and
+// route to finding a model in a large list); since the tabs became
+// exclusive views it first switches to the Models tab — otherwise the
+// search lives in the hidden base view and the keystroke silently
+// no-oped. setTab("models") is idempotent there (no fetch, just
+// visibility), so the common path costs nothing. Escape closes the
+// open modal (at most one is ever open — full-screen backdrops) and
 // returns focus to the element that opened it.
 document.addEventListener("keydown", (e) => {
   if (e.key === "Escape") {
@@ -1700,6 +1721,7 @@ document.addEventListener("keydown", (e) => {
     const tag = (t && t.tagName) || "";
     if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || (t && t.isContentEditable)) return;
     e.preventDefault();
+    setTab("models");                    // the search lives in the base view
     $("model-search").focus();
   }
 });

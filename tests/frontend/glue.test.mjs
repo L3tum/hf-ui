@@ -378,7 +378,7 @@ function buildWiring(names = ["setTab", "pollLogs", "pollActivity", "ingestLogBa
     (entries) => { activityRows.push(...entries); },
   );
   return {
-    h, calls, logRows, activityRows, intervals, settle,
+    h, calls, logRows, activityRows, intervals, els, settle,
     flush: () => new Promise((resolve) => setTimeout(resolve, 0)),
   };
 }
@@ -507,6 +507,76 @@ test("Bugs LOW-3: re-opening a tab still catches up and does NOT arm a second in
   w.h.setTab("activity");               // second open: the timer already exists
   assert.equal(w.intervals.length, 1, "the lazy guard still arms the interval only once");
   assert.equal(w.calls.filter((c) => c.startsWith("/api/audit")).length, 2, "both opens caught up");
+});
+
+// The defect (UI request): the tab bar toggled ONLY the two log
+// panels, so with Logs/Activity open the base view (add form + models
+// table + discovery, now wrapped in #models-view) stayed painted above
+// them — you had to scroll past the whole model list to see the log.
+// The tabs are now three exclusive views.
+test("tabs are exclusive views: Logs/Activity hide the Models base view, Models restores it", async () => {
+  const w = buildWiring(["setTab", "pollLogs", "pollActivity"]);
+  const hidden = (id) => w.els.get(id).hidden;
+  w.h.setTab("logs");
+  assert.equal(hidden("models-view"), true, "base view must hide under Logs — it used to tower over the panel");
+  assert.equal(hidden("logs-panel"), false);
+  assert.equal(hidden("activity-panel"), true);
+  w.h.setTab("activity");
+  assert.equal(hidden("models-view"), true, "and under Activity");
+  assert.equal(hidden("logs-panel"), true, "the other log stays closed");
+  assert.equal(hidden("activity-panel"), false);
+  w.h.setTab("models");
+  assert.equal(hidden("models-view"), false, "Models restores the base view");
+  assert.equal(hidden("logs-panel"), true);
+  assert.equal(hidden("activity-panel"), true);
+  await w.flush();
+});
+
+// The search input lives INSIDE the base view, so once the tabs became
+// exclusive views a "/" pressed under Logs/Activity would .focus() a
+// hidden input — a silent no-op. The handler must therefore run
+// setTab("models") FIRST. The keydown listener is DOM-bound glue (not a
+// sliceTopLevel-able function), so this slices it by its unique
+// `document.addEventListener("keydown"` opener and column-0 `});`
+// closer and runs it AS WRITTEN over fakes, recording the call order.
+test("the / key opens the Models tab BEFORE focusing the search (hidden-input focus no-ops)", () => {
+  const at = scriptSrc.indexOf('document.addEventListener("keydown"');
+  assert.ok(at >= 0, "the document keydown listener is gone from index.html");
+  const close = scriptSrc.indexOf("\n});", at);
+  assert.ok(close > at, "keydown listener has no column-0 `});` closer — slice convention broke");
+  const body = scriptSrc.slice(at, close + 3);
+  assert.equal((body.match(/\{/g) || []).length, (body.match(/\}/g) || []).length,
+    "keydown listener slice is brace-imbalanced — wrong span sliced");
+
+  const order = [];
+  const els = new Map();
+  const $ = (id) => {
+    if (!els.has(id)) els.set(id, {
+      hidden: false,
+      focus: () => order.push(`focus:${id}`),
+      classList: { toggle: () => {}, contains: () => false },   // no modal open
+    });
+    return els.get(id);
+  };
+  let docHandler = null;
+  const document = { addEventListener: (type, fn) => { if (type === "keydown") docHandler = fn; } };
+  new Function("document", "$", "setTab", "closeNote", "closeDel", "closeCand", "restoreFocus", body)(
+    document, $, (tab) => order.push(`setTab:${tab}`),
+    () => {}, () => {}, () => {}, () => {},
+  );
+  assert.ok(docHandler, "the listener registers itself on keydown");
+
+  let prevented = false;
+  docHandler({ key: "/", preventDefault: () => { prevented = true; }, target: { tagName: "BODY" } });
+  assert.ok(prevented, "the / is consumed, not typed into the page");
+  assert.deepEqual(order, ["setTab:models", "focus:model-search"],
+    "the tab switch must come before the focus — the reverse order focuses a hidden input");
+
+  order.length = 0;
+  prevented = false;
+  docHandler({ key: "/", preventDefault: () => { prevented = true; }, target: { tagName: "INPUT" } });
+  assert.deepEqual(order, [], "typing / inside a field must stay typing");
+  assert.equal(prevented, false, "and must not be preventDefault-ed");
 });
 
 test("Bugs LOW-3: the catch-up keeps the idle guard honest — no request while the panel is closed", async () => {
